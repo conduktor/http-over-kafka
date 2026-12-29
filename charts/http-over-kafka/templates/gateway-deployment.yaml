@@ -1,0 +1,160 @@
+{{- $specsCM := include "http-over-kafka.specsConfigMapName" . -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "http-over-kafka.fullname" . }}-gateway
+  labels:
+    {{- include "http-over-kafka.labels" . | nindent 4 }}
+    app.kubernetes.io/name: {{ include "http-over-kafka.name" . }}-gateway
+    app.kubernetes.io/component: gateway
+spec:
+  replicas: {{ .Values.gateway.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "http-over-kafka.name" . }}-gateway
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: gateway
+  template:
+    metadata:
+      {{- with .Values.gateway.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- include "http-over-kafka.labels" . | nindent 8 }}
+        app.kubernetes.io/name: {{ include "http-over-kafka.name" . }}-gateway
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: gateway
+    spec:
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: gateway
+          image: {{ include "http-over-kafka.image" (dict "root" . "component" "gateway" "override" .Values.gateway.imageRepository) | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: admin
+              containerPort: 9080
+              protocol: TCP
+          env:
+            - name: ADDR
+              value: ":8080"
+            - name: HOK_ADMIN_ADDR
+              value: ":9080"
+            - name: KAFKA_BROKERS
+              value: {{ .Values.kafka.brokers | quote }}
+            - name: HOK_PARTITIONS
+              value: {{ .Values.kafka.partitions | toString | quote }}
+            {{- if .Values.gateway.usePodNameAsInstance }}
+            - name: HOK_GATEWAY_INSTANCE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            {{- else }}
+            - name: HOK_GATEWAY_INSTANCE
+              value: {{ .Values.gateway.instanceId | quote }}
+            {{- end }}
+            - name: HOK_SERVICES
+              value: {{ include "http-over-kafka.servicesEnv" . | quote }}
+            - name: HOK_REQUEST_TIMEOUT
+              value: {{ .Values.gateway.requestTimeout | quote }}
+            - name: HOK_COMMAND_TTL
+              value: {{ .Values.gateway.commandTTL | quote }}
+            # D10 role isolation: gateway receives ONLY its own private key and bridge public keys.
+            - name: HOK_GATEWAY_SIGNING_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.identity.gatewaySigning.existingSecret | quote }}
+                  key: {{ .Values.identity.gatewaySigning.secretKey | quote }}
+            {{- if .Values.identity.trustedKeys.existingSecret }}
+            - name: HOK_TRUSTED_BRIDGE_KEYS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.identity.trustedKeys.existingSecret | quote }}
+                  key: HOK_TRUSTED_BRIDGE_KEYS
+            {{- else }}
+            - name: HOK_TRUSTED_BRIDGE_KEYS
+              value: {{ .Values.identity.trustedKeys.bridgePublicKeys | quote }}
+            {{- end }}
+            - name: HOK_JWT_ISSUER
+              value: {{ .Values.gateway.jwt.issuer | quote }}
+            - name: HOK_JWT_AUDIENCE
+              value: {{ .Values.gateway.jwt.audience | quote }}
+            {{- if .Values.gateway.jwt.existingSecret }}
+            - name: HOK_JWT_KEYS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.gateway.jwt.existingSecret | quote }}
+                  key: {{ .Values.gateway.jwt.secretKey | quote }}
+            {{- else }}
+            - name: HOK_JWT_KEYS
+              value: {{ .Values.gateway.jwt.keys | quote }}
+            {{- end }}
+            {{- if .Values.upstreamCredentials.existingSecret }}
+            - name: HOK_UPSTREAM_CREDENTIALS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.upstreamCredentials.existingSecret | quote }}
+                  key: {{ .Values.upstreamCredentials.secretKey | quote }}
+            {{- end }}
+            {{- if $specsCM }}
+            - name: HOK_SPEC_DIR
+              value: /etc/hok/specs
+            {{- end }}
+            {{- with .Values.kafka.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+            {{- with .Values.gateway.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.kafka.extraEnvFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: admin
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.gateway.resources | nindent 12 }}
+          {{- if $specsCM }}
+          volumeMounts:
+            - name: openapi-specs
+              mountPath: /etc/hok/specs
+              readOnly: true
+          {{- end }}
+      {{- if $specsCM }}
+      volumes:
+        - name: openapi-specs
+          configMap:
+            name: {{ $specsCM | quote }}
+      {{- end }}
+      {{- with .Values.gateway.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.gateway.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.gateway.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

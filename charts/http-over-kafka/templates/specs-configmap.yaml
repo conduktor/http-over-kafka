@@ -1,0 +1,29 @@
+{{- if not .Values.specsConfigMap.existingConfigMap }}
+{{- $hasSpecs := gt (len .Values.specsConfigMap.files) 0 -}}
+{{- range .Values.services -}}
+  {{- if .openapiSpec -}}
+    {{- $hasSpecs = true -}}
+  {{- end -}}
+{{- end -}}
+{{- if $hasSpecs }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "http-over-kafka.fullname" . }}-specs
+  labels:
+    {{- include "http-over-kafka.labels" . | nindent 4 }}
+    app.kubernetes.io/name: {{ include "http-over-kafka.name" . }}-specs
+    app.kubernetes.io/component: specs
+data:
+  {{- range $filename, $content := .Values.specsConfigMap.files }}
+  {{ $filename }}: |
+    {{- $content | nindent 4 }}
+  {{- end }}
+  {{- range .Values.services }}
+  {{- if .openapiSpec }}
+  {{ .name }}.openapi.yaml: |
+    {{- .openapiSpec | nindent 4 }}
+  {{- end }}
+  {{- end }}
+{{- end }}
+{{- end }}

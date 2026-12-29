@@ -1,0 +1,88 @@
+{{- if .Values.audit.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "http-over-kafka.fullname" . }}-audit
+  labels:
+    {{- include "http-over-kafka.labels" . | nindent 4 }}
+    app.kubernetes.io/name: {{ include "http-over-kafka.name" . }}-audit
+    app.kubernetes.io/component: audit
+spec:
+  replicas: {{ .Values.audit.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "http-over-kafka.name" . }}-audit
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: audit
+  template:
+    metadata:
+      {{- with .Values.audit.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- include "http-over-kafka.labels" . | nindent 8 }}
+        app.kubernetes.io/name: {{ include "http-over-kafka.name" . }}-audit
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: audit
+    spec:
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: audit
+          image: {{ include "http-over-kafka.image" (dict "root" . "component" "audit" "override" .Values.audit.imageRepository) | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          env:
+            - name: KAFKA_BROKERS
+              value: {{ .Values.kafka.brokers | quote }}
+            - name: HOK_AUDIT_GROUP
+              value: {{ .Values.audit.consumerGroup | quote }}
+            # D10 role isolation: audit holds ONLY public keys, never signing keys.
+            {{- if .Values.identity.trustedKeys.existingSecret }}
+            - name: HOK_TRUSTED_GATEWAY_KEYS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.identity.trustedKeys.existingSecret | quote }}
+                  key: HOK_TRUSTED_GATEWAY_KEYS
+            - name: HOK_TRUSTED_BRIDGE_KEYS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.identity.trustedKeys.existingSecret | quote }}
+                  key: HOK_TRUSTED_BRIDGE_KEYS
+            {{- else }}
+            - name: HOK_TRUSTED_GATEWAY_KEYS
+              value: {{ .Values.identity.trustedKeys.gatewayPublicKeys | quote }}
+            - name: HOK_TRUSTED_BRIDGE_KEYS
+              value: {{ .Values.identity.trustedKeys.bridgePublicKeys | quote }}
+            {{- end }}
+            {{- with .Values.kafka.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+            {{- with .Values.audit.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.kafka.extraEnvFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          resources:
+            {{- toYaml .Values.audit.resources | nindent 12 }}
+      {{- with .Values.audit.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.audit.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.audit.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

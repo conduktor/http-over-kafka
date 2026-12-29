@@ -1,0 +1,280 @@
+{{- $root := . -}}
+{{- $fullname := include "http-over-kafka.fullname" . -}}
+{{- $chartName := include "http-over-kafka.name" . -}}
+{{- $commonLabels := include "http-over-kafka.labels" . -}}
+{{- $specsCM := include "http-over-kafka.specsConfigMapName" . -}}
+{{- $bridgeImage := include "http-over-kafka.image" (dict "root" . "component" "bridge" "override" .Values.bridgeDefaults.imageRepository) -}}
+{{- $deriverImage := include "http-over-kafka.image" (dict "root" . "component" "deriver" "override" .Values.deriverDefaults.imageRepository) -}}
+
+{{- range $idx, $svc := .Values.services }}
+{{- if gt $idx 0 }}
+---
+{{- end }}
+{{- $bridgeCfg := $svc.bridge | default dict }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-bridge-{{ $svc.name }}
+  labels:
+    {{- $commonLabels | nindent 4 }}
+    app.kubernetes.io/name: {{ $chartName }}-bridge
+    app.kubernetes.io/component: bridge
+    hok.conduktor.io/service: {{ $svc.name | quote }}
+spec:
+  replicas: {{ $bridgeCfg.replicas | default 1 }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $chartName }}-bridge
+      app.kubernetes.io/instance: {{ $root.Release.Name }}
+      app.kubernetes.io/component: bridge
+      hok.conduktor.io/service: {{ $svc.name | quote }}
+  template:
+    metadata:
+      {{- with $root.Values.bridgeDefaults.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- $commonLabels | nindent 8 }}
+        app.kubernetes.io/name: {{ $chartName }}-bridge
+        app.kubernetes.io/instance: {{ $root.Release.Name }}
+        app.kubernetes.io/component: bridge
+        hok.conduktor.io/service: {{ $svc.name | quote }}
+    spec:
+      {{- with $root.Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml $root.Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: bridge
+          image: {{ $bridgeImage | quote }}
+          imagePullPolicy: {{ $root.Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml $root.Values.securityContext | nindent 12 }}
+          env:
+            - name: KAFKA_BROKERS
+              value: {{ $root.Values.kafka.brokers | quote }}
+            - name: HOK_SERVICE
+              value: {{ $svc.name | quote }}
+            - name: HOK_UPSTREAM
+              value: {{ $svc.upstream | quote }}
+            - name: HOK_BRIDGE_INSTANCE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: HOK_UPSTREAM_TIMEOUT
+              value: {{ ($bridgeCfg.upstreamTimeout | default "15s") | quote }}
+            - name: HOK_IDEMPOTENCY_RETENTION
+              value: {{ ($bridgeCfg.idempotencyRetention | default "24h") | quote }}
+            - name: HOK_SESSION_TIMEOUT
+              value: {{ ($bridgeCfg.sessionTimeout | default "10s") | quote }}
+            # D10 role isolation: bridge receives ONLY its own private key and gateway public keys.
+            - name: HOK_BRIDGE_SIGNING_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $root.Values.identity.bridgeSigning.existingSecret | quote }}
+                  key: {{ $root.Values.identity.bridgeSigning.secretKey | quote }}
+            {{- if $root.Values.identity.trustedKeys.existingSecret }}
+            - name: HOK_TRUSTED_GATEWAY_KEYS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $root.Values.identity.trustedKeys.existingSecret | quote }}
+                  key: HOK_TRUSTED_GATEWAY_KEYS
+            {{- else }}
+            - name: HOK_TRUSTED_GATEWAY_KEYS
+              value: {{ $root.Values.identity.trustedKeys.gatewayPublicKeys | quote }}
+            {{- end }}
+            {{- if $root.Values.upstreamCredentials.existingSecret }}
+            - name: HOK_UPSTREAM_CREDENTIALS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $root.Values.upstreamCredentials.existingSecret | quote }}
+                  key: {{ $root.Values.upstreamCredentials.secretKey | quote }}
+            {{- end }}
+            {{- if $specsCM }}
+            - name: HOK_SPEC_DIR
+              value: /etc/hok/specs
+            {{- end }}
+            {{- with $root.Values.kafka.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+            {{- with $root.Values.bridgeDefaults.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with $root.Values.kafka.extraEnvFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $bridgeCfg.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- if $specsCM }}
+          volumeMounts:
+            - name: openapi-specs
+              mountPath: /etc/hok/specs
+              readOnly: true
+          {{- end }}
+      {{- if $specsCM }}
+      volumes:
+        - name: openapi-specs
+          configMap:
+            name: {{ $specsCM | quote }}
+      {{- end }}
+      {{- with $root.Values.bridgeDefaults.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $root.Values.bridgeDefaults.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $root.Values.bridgeDefaults.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+
+{{- $deriverCfg := $svc.deriver | default dict }}
+{{- if $deriverCfg.enabled }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-deriver-{{ $svc.name }}
+  labels:
+    {{- $commonLabels | nindent 4 }}
+    app.kubernetes.io/name: {{ $chartName }}-deriver
+    app.kubernetes.io/component: deriver
+    hok.conduktor.io/service: {{ $svc.name | quote }}
+spec:
+  replicas: {{ $deriverCfg.replicas | default 1 }}
+  strategy:
+    # Recreate avoids overlapping instances sharing the same transactional.id during rollout.
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $chartName }}-deriver
+      app.kubernetes.io/instance: {{ $root.Release.Name }}
+      app.kubernetes.io/component: deriver
+      hok.conduktor.io/service: {{ $svc.name | quote }}
+  template:
+    metadata:
+      {{- with $root.Values.deriverDefaults.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- $commonLabels | nindent 8 }}
+        app.kubernetes.io/name: {{ $chartName }}-deriver
+        app.kubernetes.io/instance: {{ $root.Release.Name }}
+        app.kubernetes.io/component: deriver
+        hok.conduktor.io/service: {{ $svc.name | quote }}
+    spec:
+      {{- with $root.Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml $root.Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: deriver
+          image: {{ $deriverImage | quote }}
+          imagePullPolicy: {{ $root.Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml $root.Values.securityContext | nindent 12 }}
+          env:
+            - name: KAFKA_BROKERS
+              value: {{ $root.Values.kafka.brokers | quote }}
+            - name: HOK_SERVICE
+              value: {{ $svc.name | quote }}
+            - name: HOK_PARTITIONS
+              value: {{ $root.Values.kafka.partitions | toString | quote }}
+            - name: HOK_DERIVER_INSTANCE
+              value: {{ ($deriverCfg.instanceId | default (printf "deriver-%s-1" $svc.name)) | quote }}
+            - name: HOK_SESSION_TIMEOUT
+              value: {{ ($deriverCfg.sessionTimeout | default "10s") | quote }}
+            - name: HOK_DEDUP_WINDOW
+              value: {{ ($deriverCfg.dedupWindow | default "168h") | quote }}
+            # D10 role isolation: deriver receives ONLY public bridge keys (no signing keys).
+            {{- if $root.Values.identity.trustedKeys.existingSecret }}
+            - name: HOK_TRUSTED_BRIDGE_KEYS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $root.Values.identity.trustedKeys.existingSecret | quote }}
+                  key: HOK_TRUSTED_BRIDGE_KEYS
+            {{- else }}
+            - name: HOK_TRUSTED_BRIDGE_KEYS
+              value: {{ $root.Values.identity.trustedKeys.bridgePublicKeys | quote }}
+            {{- end }}
+            {{- if $root.Values.schemaRegistry.url }}
+            - name: HOK_SCHEMA_REGISTRY_URL
+              value: {{ $root.Values.schemaRegistry.url | quote }}
+            - name: HOK_SCHEMA_REGISTRY_SUBJECT_STRATEGY
+              value: {{ ($root.Values.schemaRegistry.subjectStrategy | default "auto") | quote }}
+            {{- if $root.Values.schemaRegistry.authSecret.existingSecret }}
+            - name: HOK_SCHEMA_REGISTRY_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $root.Values.schemaRegistry.authSecret.existingSecret | quote }}
+                  key: {{ $root.Values.schemaRegistry.authSecret.userKey | quote }}
+                  optional: true
+            - name: HOK_SCHEMA_REGISTRY_PASS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $root.Values.schemaRegistry.authSecret.existingSecret | quote }}
+                  key: {{ $root.Values.schemaRegistry.authSecret.passwordKey | quote }}
+                  optional: true
+            - name: HOK_SCHEMA_REGISTRY_BEARER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $root.Values.schemaRegistry.authSecret.existingSecret | quote }}
+                  key: {{ $root.Values.schemaRegistry.authSecret.bearerTokenKey | quote }}
+                  optional: true
+            {{- end }}
+            {{- end }}
+            {{- if $specsCM }}
+            - name: HOK_SPEC_DIR
+              value: /etc/hok/specs
+            {{- end }}
+            {{- with $root.Values.kafka.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+            {{- with $root.Values.deriverDefaults.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with $root.Values.kafka.extraEnvFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $deriverCfg.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- if $specsCM }}
+          volumeMounts:
+            - name: openapi-specs
+              mountPath: /etc/hok/specs
+              readOnly: true
+          {{- end }}
+      {{- if $specsCM }}
+      volumes:
+        - name: openapi-specs
+          configMap:
+            name: {{ $specsCM | quote }}
+      {{- end }}
+      {{- with $root.Values.deriverDefaults.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $root.Values.deriverDefaults.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $root.Values.deriverDefaults.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}
+{{- end }}

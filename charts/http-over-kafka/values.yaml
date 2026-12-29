@@ -1,0 +1,206 @@
+# Default values for http-over-kafka.
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  # Images built from the repository Dockerfile with --build-arg CMD=<component>:
+  # <repositoryPrefix>-gateway, <repositoryPrefix>-bridge, <repositoryPrefix>-deriver, <repositoryPrefix>-audit
+  repositoryPrefix: ghcr.io/conduktor/http-over-kafka
+  pullPolicy: IfNotPresent
+  tag: "" # Defaults to Chart.AppVersion
+  pullSecrets: []
+
+kafka:
+  # Comma-separated Kafka bootstrap servers (required).
+  brokers: "kafka:9092"
+  # Default partition count for newly provisioned service and event topics.
+  partitions: 6
+  # Additional Kafka environment variables (e.g. TLS / SASL settings) injected into every component.
+  extraEnv: []
+  extraEnvFrom: []
+
+# Role-separated Ed25519 message signing & verification keys (SPEC.md D10).
+# Generate keys with:
+#   hok keygen -role gateway
+#   hok keygen -role bridge
+identity:
+  gatewaySigning:
+    # Name of an existing Secret containing key `HOK_GATEWAY_SIGNING_KEY`.
+    # Mounted ONLY into gateway pods (never bridge, deriver, or audit).
+    existingSecret: "hok-gateway-signing"
+    secretKey: "HOK_GATEWAY_SIGNING_KEY"
+  bridgeSigning:
+    # Name of an existing Secret containing key `HOK_BRIDGE_SIGNING_KEY`.
+    # Mounted ONLY into bridge pods (never gateway, deriver, or audit).
+    existingSecret: "hok-bridge-signing"
+    secretKey: "HOK_BRIDGE_SIGNING_KEY"
+  trustedKeys:
+    # Optional existing Secret with `HOK_TRUSTED_GATEWAY_KEYS` and `HOK_TRUSTED_BRIDGE_KEYS`.
+    # When empty, the inline public keys below are used.
+    existingSecret: ""
+    gatewayPublicKeys: ""
+    bridgePublicKeys: ""
+
+# Optional provider-side upstream credentials for services declaring OpenAPI securitySchemes (D12).
+upstreamCredentials:
+  # Existing Secret holding `HOK_UPSTREAM_CREDENTIALS` ("service.scheme=value,...").
+  existingSecret: ""
+  secretKey: "HOK_UPSTREAM_CREDENTIALS"
+
+# Optional Confluent / Conduktor Schema Registry configuration for event derivers.
+schemaRegistry:
+  url: ""
+  subjectStrategy: "auto"
+  authSecret:
+    existingSecret: ""
+    userKey: "HOK_SCHEMA_REGISTRY_USER"
+    passwordKey: "HOK_SCHEMA_REGISTRY_PASS"
+    bearerTokenKey: "HOK_SCHEMA_REGISTRY_BEARER_TOKEN"
+
+# Optional OpenAPI contracts mounted at /etc/hok/specs/<service>.openapi.yaml.
+specsConfigMap:
+  existingConfigMap: ""
+  # Map of "<service>.openapi.yaml" -> raw OpenAPI YAML content.
+  files: {}
+
+gateway:
+  replicas: 1
+  imageRepository: "" # Overrides <image.repositoryPrefix>-gateway
+  # Stable gateway instance ID (names reply topic http.responses.<instanceId>, D11).
+  # When usePodNameAsInstance is true (recommended with StatefulSet / multi-replica), pod metadata.name is used.
+  instanceId: "gateway-1"
+  usePodNameAsInstance: false
+  requestTimeout: "10s"
+  commandTTL: "5m"
+  jwt:
+    issuer: "https://idp.example.com"
+    audience: "http-over-kafka"
+    # Public Ed25519 keyring ("<kid>:<base64>,...") or reference an existing Secret.
+    keys: ""
+    existingSecret: ""
+    secretKey: "HOK_JWT_KEYS"
+  service:
+    type: ClusterIP
+    port: 8080
+    adminPort: 9080
+    annotations: {}
+  podAnnotations: {}
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  extraEnv: []
+
+# Upstream HTTP services mediated through Kafka.
+# For each entry, templates/bridges.yaml deploys `bridge-<name>` and optionally `deriver-<name>`.
+services:
+  - name: orders
+    upstream: "http://orders:8081"
+    # Optional inline OpenAPI YAML (added to specsConfigMap as <name>.openapi.yaml).
+    openapiSpec: ""
+    bridge:
+      replicas: 1
+      upstreamTimeout: "15s"
+      idempotencyRetention: "24h"
+      sessionTimeout: "10s"
+      resources:
+        requests:
+          cpu: 100m
+          memory: 128Mi
+        limits:
+          cpu: 500m
+          memory: 256Mi
+    deriver:
+      enabled: true
+      # Keep replicas: 1 with a stable instanceId so restarted pods fence any open Kafka transaction immediately.
+      replicas: 1
+      instanceId: "" # Defaults to deriver-<name>-1
+      sessionTimeout: "10s"
+      dedupWindow: "168h"
+      resources:
+        requests:
+          cpu: 50m
+          memory: 128Mi
+        limits:
+          cpu: 500m
+          memory: 256Mi
+  - name: payments
+    upstream: "http://payments:8082"
+    openapiSpec: ""
+    bridge:
+      replicas: 1
+      upstreamTimeout: "15s"
+      idempotencyRetention: "24h"
+      sessionTimeout: "10s"
+      resources:
+        requests:
+          cpu: 100m
+          memory: 128Mi
+        limits:
+          cpu: 500m
+          memory: 256Mi
+    deriver:
+      enabled: false
+
+bridgeDefaults:
+  imageRepository: "" # Overrides <image.repositoryPrefix>-bridge
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  extraEnv: []
+
+deriverDefaults:
+  imageRepository: "" # Overrides <image.repositoryPrefix>-deriver
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  extraEnv: []
+
+audit:
+  enabled: false
+  replicas: 1
+  imageRepository: "" # Overrides <image.repositoryPrefix>-audit
+  consumerGroup: "hok-audit"
+  podAnnotations: {}
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  extraEnv: []
+
+serviceMonitor:
+  enabled: false
+  namespace: ""
+  port: admin
+  path: /metrics
+  interval: 30s
+  scrapeTimeout: 10s
+  additionalLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
