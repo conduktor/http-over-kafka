@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sderosiaux/http-over-kafka/internal/apispec"
-	"github.com/sderosiaux/http-over-kafka/internal/wire"
+	"github.com/conduktor/http-over-kafka/internal/apispec"
+	"github.com/conduktor/http-over-kafka/internal/wire"
 )
 
 // flaky executes every POST /effect, then drops the connection without

@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/sderosiaux/http-over-kafka/internal/identity"
+	"github.com/conduktor/http-over-kafka/internal/identity"
 )
 
 func main() {

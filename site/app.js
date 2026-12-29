@@ -1,7 +1,7 @@
 // GitHub community numbers: fetched live, left as "–" if the API is unavailable.
 (async function repoStats() {
   try {
-    const res = await fetch("https://api.github.com/repos/sderosiaux/http-over-kafka");
+    const res = await fetch("https://api.github.com/repos/conduktor/http-over-kafka");
     if (!res.ok) return;
     const repo = await res.json();
     const fmt = (n) => (n >= 1000 ? (n / 1000).toFixed(1).replace(/\.0$/, "") + "k" : String(n));

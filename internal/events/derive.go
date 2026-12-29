@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sderosiaux/http-over-kafka/internal/apispec"
-	"github.com/sderosiaux/http-over-kafka/internal/wire"
+	"github.com/conduktor/http-over-kafka/internal/apispec"
+	"github.com/conduktor/http-over-kafka/internal/wire"
 )
 
 // Event is a derived domain event, before it becomes a Kafka record.

@@ -4,8 +4,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sderosiaux/http-over-kafka/internal/apispec"
-	"github.com/sderosiaux/http-over-kafka/internal/wire"
+	"github.com/conduktor/http-over-kafka/internal/apispec"
+	"github.com/conduktor/http-over-kafka/internal/wire"
 )
 
 // command builds a valid command as the gateway would.

@@ -7,8 +7,8 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/sderosiaux/http-over-kafka/internal/kafkaenv"
-	"github.com/sderosiaux/http-over-kafka/internal/wire"
+	"github.com/conduktor/http-over-kafka/internal/kafkaenv"
+	"github.com/conduktor/http-over-kafka/internal/wire"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 )

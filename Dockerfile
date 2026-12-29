@@ -12,7 +12,7 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -o /out/a
 
 FROM gcr.io/distroless/static-debian12:nonroot
 ARG CMD
-LABEL org.opencontainers.image.source="https://github.com/sderosiaux/http-over-kafka" \
+LABEL org.opencontainers.image.source="https://github.com/conduktor/http-over-kafka" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.description="http-over-kafka ${CMD}"
 COPY --from=build /out/app /app

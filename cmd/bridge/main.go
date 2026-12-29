@@ -30,11 +30,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/sderosiaux/http-over-kafka/api"
-	"github.com/sderosiaux/http-over-kafka/internal/apispec"
-	"github.com/sderosiaux/http-over-kafka/internal/bridge"
-	"github.com/sderosiaux/http-over-kafka/internal/identity"
-	"github.com/sderosiaux/http-over-kafka/internal/kafkaenv"
+	"github.com/conduktor/http-over-kafka/api"
+	"github.com/conduktor/http-over-kafka/internal/apispec"
+	"github.com/conduktor/http-over-kafka/internal/bridge"
+	"github.com/conduktor/http-over-kafka/internal/identity"
+	"github.com/conduktor/http-over-kafka/internal/kafkaenv"
 )
 
 var embeddedSpecs = map[string][]byte{"orders": api.Orders, "payments": api.Payments}

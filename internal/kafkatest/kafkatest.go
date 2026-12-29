@@ -20,8 +20,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/conduktor/http-over-kafka/internal/kafkaenv"
 	"github.com/moby/moby/client"
-	"github.com/sderosiaux/http-over-kafka/internal/kafkaenv"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
 	"github.com/twmb/franz-go/pkg/kadm"

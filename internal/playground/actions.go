@@ -15,9 +15,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/conduktor/http-over-kafka/internal/devidp"
+	"github.com/conduktor/http-over-kafka/internal/wire"
 	"github.com/oklog/ulid/v2"
-	"github.com/sderosiaux/http-over-kafka/internal/devidp"
-	"github.com/sderosiaux/http-over-kafka/internal/wire"
 )
 
 // Actions are fixed: the browser picks one by name and never supplies a

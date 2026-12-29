@@ -3,7 +3,7 @@ package gateway
 import (
 	"testing"
 
-	"github.com/sderosiaux/http-over-kafka/internal/apispec"
+	"github.com/conduktor/http-over-kafka/internal/apispec"
 )
 
 func TestRawQueryDropsOnlySecretsAndKeepsBytes(t *testing.T) {

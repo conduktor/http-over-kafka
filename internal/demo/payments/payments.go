@@ -11,8 +11,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/conduktor/http-over-kafka/internal/demo/demohttp"
 	"github.com/oklog/ulid/v2"
-	"github.com/sderosiaux/http-over-kafka/internal/demo/demohttp"
 )
 
 type Input struct {

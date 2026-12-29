@@ -2,12 +2,12 @@
 
 **Put Kafka under your HTTP services without changing them.**
 
-[![CI](https://github.com/sderosiaux/http-over-kafka/actions/workflows/ci.yml/badge.svg)](https://github.com/sderosiaux/http-over-kafka/actions/workflows/ci.yml)
+[![CI](https://github.com/conduktor/http-over-kafka/actions/workflows/ci.yml/badge.svg)](https://github.com/conduktor/http-over-kafka/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 [![Go](https://img.shields.io/badge/go-1.26-00ADD8.svg)](go.mod)
 ![Status](https://img.shields.io/badge/status-experimental-orange.svg)
 
-**Website:** https://sderosiaux.github.io/http-over-kafka/
+**Website:** https://conduktor.github.io/http-over-kafka/
 
 http-over-kafka routes the HTTP calls between your services through Kafka, invisibly. The caller still sends `POST /orders` and still gets B's real `201`. The service still receives a plain HTTP request. Neither one imports a Kafka client. On the way, every mutation (`POST`, `PUT`, `PATCH`, `DELETE`) lands in Kafka as a durable, replayable record, and the business events you declare in your OpenAPI (`OrderCreated`) are published as they happen.
 
@@ -54,7 +54,7 @@ All you need is Docker.
 
 ```sh
 # 1. Start Kafka, two demo services, http-over-kafka, a live playground and Conduktor Console
-curl -fsSL https://sderosiaux.github.io/http-over-kafka/quickstart.yml | docker compose -f - up -d --wait
+curl -fsSL https://conduktor.github.io/http-over-kafka/quickstart.yml | docker compose -f - up -d --wait
 
 # 2. Call the gateway like any app would
 curl -i localhost:8080/orders -H 'Host: orders' \
@@ -214,7 +214,7 @@ In rough order:
 4. Event schemas published to a schema registry, generated from the OpenAPI mapping.
 5. Container images and a Helm chart.
 
-Ideas and feedback are welcome in [issues](https://github.com/sderosiaux/http-over-kafka/issues).
+Ideas and feedback are welcome in [issues](https://github.com/conduktor/http-over-kafka/issues).
 
 ## Contributing
 

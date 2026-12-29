@@ -4,4 +4,4 @@ This project adopts the [Contributor Covenant, version 2.1](https://www.contribu
 
 In short: be respectful, assume good intent, criticize ideas rather than people, and help keep the project a place where anyone can ask a question or propose a change.
 
-To report unacceptable behavior, contact the maintainers privately through the email address on the maintainer's GitHub profile ([@sderosiaux](https://github.com/sderosiaux)). Reports are handled confidentially, following the enforcement guidelines of the Contributor Covenant.
+To report unacceptable behavior, contact the Conduktor maintainers privately at `security@conduktor.io` or via [Conduktor](https://www.conduktor.io). Reports are handled confidentially, following the enforcement guidelines of the Contributor Covenant.

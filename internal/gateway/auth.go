@@ -8,9 +8,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/conduktor/http-over-kafka/internal/identity"
+	"github.com/conduktor/http-over-kafka/internal/wire"
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/sderosiaux/http-over-kafka/internal/identity"
-	"github.com/sderosiaux/http-over-kafka/internal/wire"
 )
 
 // Authenticator turns a caller's bearer JWT into the Caller the gateway

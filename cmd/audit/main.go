@@ -18,9 +18,9 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/sderosiaux/http-over-kafka/internal/audit"
-	"github.com/sderosiaux/http-over-kafka/internal/identity"
-	"github.com/sderosiaux/http-over-kafka/internal/kafkaenv"
+	"github.com/conduktor/http-over-kafka/internal/audit"
+	"github.com/conduktor/http-over-kafka/internal/identity"
+	"github.com/conduktor/http-over-kafka/internal/kafkaenv"
 )
 
 func main() {

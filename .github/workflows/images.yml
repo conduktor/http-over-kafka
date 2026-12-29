@@ -34,7 +34,7 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
-            ghcr.io/sderosiaux/http-over-kafka/${{ matrix.cmd }}:latest
-            ghcr.io/sderosiaux/http-over-kafka/${{ matrix.cmd }}:${{ github.sha }}
+            ghcr.io/conduktor/http-over-kafka/${{ matrix.cmd }}:latest
+            ghcr.io/conduktor/http-over-kafka/${{ matrix.cmd }}:${{ github.sha }}
           cache-from: type=gha,scope=${{ matrix.cmd }}
           cache-to: type=gha,mode=max,scope=${{ matrix.cmd }}

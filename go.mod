@@ -1,4 +1,4 @@
-module github.com/sderosiaux/http-over-kafka
+module github.com/conduktor/http-over-kafka
 
 go 1.26.2
 

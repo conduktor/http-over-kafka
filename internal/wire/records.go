@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/sderosiaux/http-over-kafka/internal/identity"
+	"github.com/conduktor/http-over-kafka/internal/identity"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 

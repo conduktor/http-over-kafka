@@ -13,10 +13,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sderosiaux/http-over-kafka/api"
-	"github.com/sderosiaux/http-over-kafka/internal/demo/orders"
-	"github.com/sderosiaux/http-over-kafka/internal/kafkatest"
-	"github.com/sderosiaux/http-over-kafka/internal/wire"
+	"github.com/conduktor/http-over-kafka/api"
+	"github.com/conduktor/http-over-kafka/internal/demo/orders"
+	"github.com/conduktor/http-over-kafka/internal/kafkatest"
+	"github.com/conduktor/http-over-kafka/internal/wire"
 )
 
 // A bridge process is SIGKILLed at each point of the processing of a charge,

@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/conduktor/http-over-kafka/internal/identity"
+	"github.com/conduktor/http-over-kafka/internal/wire"
 	"github.com/oklog/ulid/v2"
-	"github.com/sderosiaux/http-over-kafka/internal/identity"
-	"github.com/sderosiaux/http-over-kafka/internal/wire"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 

@@ -8,8 +8,8 @@
   <meta property="og:title" content="http-over-kafka">
   <meta property="og:description" content="Turn every HTTP call into a real-time stream. Change nothing in your services.">
   <meta property="og:type" content="website">
-  <meta property="og:url" content="https://sderosiaux.github.io/http-over-kafka/">
-  <meta property="og:image" content="https://sderosiaux.github.io/http-over-kafka/og.png">
+  <meta property="og:url" content="https://conduktor.github.io/http-over-kafka/">
+  <meta property="og:image" content="https://conduktor.github.io/http-over-kafka/og.png">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -34,7 +34,7 @@
       <a href="#guarantees">Guarantees</a>
       <a href="#about">About</a>
     </div>
-    <a class="gh-pill" href="https://github.com/sderosiaux/http-over-kafka">
+    <a class="gh-pill" href="https://github.com/conduktor/http-over-kafka">
       <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M8 .2a8 8 0 0 0-2.5 15.6c.4 0 .5-.2.5-.4v-1.5c-2.2.5-2.7-1-2.7-1-.4-.9-.9-1.2-.9-1.2-.7-.5.1-.5.1-.5.8.1 1.2.8 1.2.8.7 1.3 1.9.9 2.4.7 0-.5.3-.9.5-1.1-1.8-.2-3.6-.9-3.6-4 0-.9.3-1.6.8-2.1-.1-.2-.4-1 .1-2.1 0 0 .7-.2 2.2.8a7.5 7.5 0 0 1 4 0c1.5-1 2.2-.8 2.2-.8.4 1.1.2 1.9.1 2.1.5.6.8 1.3.8 2.1 0 3.1-1.9 3.8-3.7 4 .3.3.6.8.6 1.5v2.2c0 .2.1.5.6.4A8 8 0 0 0 8 .2Z"/></svg>
       <span>Star</span>
       <span class="gh-count" data-gh="stars">–</span>
@@ -51,7 +51,7 @@
       <p class="hero-sub reveal">Your microservices keep speaking HTTP. http-over-kafka carries their calls through Kafka, so every order, payment and update becomes a live event your whole company can build on. Nothing to rewrite, no Kafka client to add.</p>
       <div class="hero-cta reveal">
         <a class="btn btn-ink" href="#start"><span>Run it in two minutes</span><span class="btn-icon" aria-hidden="true"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M4 12 12 4M6 4h6v6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span></a>
-        <a class="btn btn-ghost" href="https://github.com/sderosiaux/http-over-kafka"><span>Star on GitHub</span><span class="btn-icon" aria-hidden="true"><svg viewBox="0 0 16 16" width="14" height="14"><path d="m8 1.8 1.9 3.9 4.3.6-3.1 3 .7 4.3L8 11.6l-3.8 2 .7-4.3-3.1-3 4.3-.6L8 1.8Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg></span></a>
+        <a class="btn btn-ghost" href="https://github.com/conduktor/http-over-kafka"><span>Star on GitHub</span><span class="btn-icon" aria-hidden="true"><svg viewBox="0 0 16 16" width="14" height="14"><path d="m8 1.8 1.9 3.9 4.3.6-3.1 3 .7 4.3L8 11.6l-3.8 2 .7-4.3-3.1-3 4.3-.6L8 1.8Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg></span></a>
       </div>
     </div>
 
@@ -96,7 +96,7 @@
             <p>One file, pulled from this site.</p>
           </div>
           <div class="term-block">
-            <div class="term-cmd"><div class="term-bar"><span class="term-dots" aria-hidden="true"><i></i><i></i><i></i></span><button class="copy" type="button">Copy</button></div><pre><code>curl -fsSL https://sderosiaux.github.io/http-over-kafka/quickstart.yml \
+            <div class="term-cmd"><div class="term-bar"><span class="term-dots" aria-hidden="true"><i></i><i></i><i></i></span><button class="copy" type="button">Copy</button></div><pre><code>curl -fsSL https://conduktor.github.io/http-over-kafka/quickstart.yml \
   | docker compose -f - up -d --wait</code></pre></div>
             <pre class="term-out"><span class="ok">✔</span> 10 containers running</pre>
           </div>
@@ -141,7 +141,7 @@ Location: /orders/ord_01M47PY0YP2DD5XYX2Y80Q58QP</pre>
         </div>
         <figcaption><code>orders.events</code> in Conduktor Console, filled by plain HTTP calls. No service was changed to produce these records.</figcaption>
       </figure>
-      <p class="qs-more reveal">Next: <a href="https://github.com/sderosiaux/http-over-kafka#putting-a-service-behind-the-gateway">put one of your own services behind the gateway</a>. Clean up with <code>docker compose -p http-over-kafka-quickstart down -v</code>.</p>
+      <p class="qs-more reveal">Next: <a href="https://github.com/conduktor/http-over-kafka#putting-a-service-behind-the-gateway">put one of your own services behind the gateway</a>. Clean up with <code>docker compose -p http-over-kafka-quickstart down -v</code>.</p>
     </div>
   </section>
 
@@ -336,17 +336,17 @@ Location: /orders/ord_01M47PY0YP2DD5XYX2Y80Q58QP</pre>
         <p>The project is experimental and moving fast. Every change starts as an issue or a pull request. Pick a roadmap item, propose your own, or tell us how you would use it.</p>
       </div>
       <div class="roadmap reveal">
-        <a href="https://github.com/sderosiaux/http-over-kafka/issues/new?labels=enhancement&title=Measure+latency+and+failures+on+a+3-broker+cluster+with+RF%3D3">Benchmarks on three brokers</a>
-        <a href="https://github.com/sderosiaux/http-over-kafka/issues/new?labels=enhancement&title=Asynchronous+mode+(202+Accepted)">Asynchronous mode</a>
-        <a href="https://github.com/sderosiaux/http-over-kafka/issues/new?labels=enhancement&title=Serve+GET+from+a+projection+of+the+mutation+stream">Reads from the stream</a>
-        <a href="https://github.com/sderosiaux/http-over-kafka/issues/new?labels=enhancement&title=Publish+event+schemas+to+a+schema+registry">Schema registry</a>
-        <a href="https://github.com/sderosiaux/http-over-kafka/issues/new?labels=enhancement&title=Container+images+and+Helm+chart">Helm chart</a>
+        <a href="https://github.com/conduktor/http-over-kafka/issues/new?labels=enhancement&title=Measure+latency+and+failures+on+a+3-broker+cluster+with+RF%3D3">Benchmarks on three brokers</a>
+        <a href="https://github.com/conduktor/http-over-kafka/issues/new?labels=enhancement&title=Asynchronous+mode+(202+Accepted)">Asynchronous mode</a>
+        <a href="https://github.com/conduktor/http-over-kafka/issues/new?labels=enhancement&title=Serve+GET+from+a+projection+of+the+mutation+stream">Reads from the stream</a>
+        <a href="https://github.com/conduktor/http-over-kafka/issues/new?labels=enhancement&title=Publish+event+schemas+to+a+schema+registry">Schema registry</a>
+        <a href="https://github.com/conduktor/http-over-kafka/issues/new?labels=enhancement&title=Container+images+and+Helm+chart">Helm chart</a>
       </div>
       <div class="hero-cta reveal">
-        <a class="btn btn-ink" href="https://github.com/sderosiaux/http-over-kafka/issues/new/choose"><span>Open an issue</span><span class="btn-icon" aria-hidden="true"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M8 3v10M3 8h10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></span></a>
-        <a class="btn btn-ghost btn-on-color" href="https://github.com/sderosiaux/http-over-kafka/blob/main/CONTRIBUTING.md"><span>Send a pull request</span><span class="btn-icon" aria-hidden="true"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M4 12 12 4M6 4h6v6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span></a>
+        <a class="btn btn-ink" href="https://github.com/conduktor/http-over-kafka/issues/new/choose"><span>Open an issue</span><span class="btn-icon" aria-hidden="true"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M8 3v10M3 8h10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></span></a>
+        <a class="btn btn-ghost btn-on-color" href="https://github.com/conduktor/http-over-kafka/blob/main/CONTRIBUTING.md"><span>Send a pull request</span><span class="btn-icon" aria-hidden="true"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M4 12 12 4M6 4h6v6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span></a>
       </div>
-      <p class="vuln reveal">Found a security issue? <a href="https://github.com/sderosiaux/http-over-kafka/security/advisories/new">Report it privately</a>.</p>
+      <p class="vuln reveal">Found a security issue? <a href="https://github.com/conduktor/http-over-kafka/security/advisories/new">Report it privately</a>.</p>
     </div>
   </section>
 
@@ -360,10 +360,10 @@ Location: /orders/ord_01M47PY0YP2DD5XYX2Y80Q58QP</pre>
     </div>
     <p>Open source under the Apache License 2.0. Started at <a href="https://www.conduktor.io">Conduktor</a>.</p>
     <nav aria-label="Project links">
-      <a href="https://github.com/sderosiaux/http-over-kafka">GitHub</a>
-      <a href="https://github.com/sderosiaux/http-over-kafka/blob/main/docs/SPEC.md">Design decisions</a>
-      <a href="https://github.com/sderosiaux/http-over-kafka#status-and-limits">Limits</a>
-      <a href="https://github.com/sderosiaux/http-over-kafka/blob/main/CONTRIBUTING.md">Contributing</a>
+      <a href="https://github.com/conduktor/http-over-kafka">GitHub</a>
+      <a href="https://github.com/conduktor/http-over-kafka/blob/main/docs/SPEC.md">Design decisions</a>
+      <a href="https://github.com/conduktor/http-over-kafka#status-and-limits">Limits</a>
+      <a href="https://github.com/conduktor/http-over-kafka/blob/main/CONTRIBUTING.md">Contributing</a>
     </nav>
   </div>
 </footer>

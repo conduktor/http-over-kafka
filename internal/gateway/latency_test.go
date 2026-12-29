@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sderosiaux/http-over-kafka/api"
-	"github.com/sderosiaux/http-over-kafka/internal/demo/orders"
-	"github.com/sderosiaux/http-over-kafka/internal/gateway"
-	"github.com/sderosiaux/http-over-kafka/internal/kafkatest"
+	"github.com/conduktor/http-over-kafka/api"
+	"github.com/conduktor/http-over-kafka/internal/demo/orders"
+	"github.com/conduktor/http-over-kafka/internal/gateway"
+	"github.com/conduktor/http-over-kafka/internal/kafkatest"
 )
 
 // TestLatencyBreakdown splits the gateway's added latency with the protocol

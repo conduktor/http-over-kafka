@@ -6,9 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sderosiaux/http-over-kafka/api"
-	"github.com/sderosiaux/http-over-kafka/internal/apispec"
-	"github.com/sderosiaux/http-over-kafka/internal/wire"
+	"github.com/conduktor/http-over-kafka/api"
+	"github.com/conduktor/http-over-kafka/internal/apispec"
+	"github.com/conduktor/http-over-kafka/internal/wire"
 )
 
 func mustLoad(t *testing.T, name string, data []byte) *apispec.Service {

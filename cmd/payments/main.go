@@ -9,7 +9,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/sderosiaux/http-over-kafka/internal/demo/payments"
+	"github.com/conduktor/http-over-kafka/internal/demo/payments"
 )
 
 func main() {

@@ -32,7 +32,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sderosiaux/http-over-kafka/internal/devidp"
+	"github.com/conduktor/http-over-kafka/internal/devidp"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 )

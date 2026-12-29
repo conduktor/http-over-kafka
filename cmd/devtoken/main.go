@@ -18,7 +18,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sderosiaux/http-over-kafka/internal/devidp"
+	"github.com/conduktor/http-over-kafka/internal/devidp"
 )
 
 func main() {

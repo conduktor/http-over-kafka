@@ -1,6 +1,6 @@
 # http-over-kafka quickstart. Only needs Docker:
 #
-#   curl -fsSL https://sderosiaux.github.io/http-over-kafka/quickstart.yml | docker compose -f - up -d --wait
+#   curl -fsSL https://conduktor.github.io/http-over-kafka/quickstart.yml | docker compose -f - up -d --wait
 #
 #   http://localhost:8080   the gateway: call it like any HTTP service (Host: orders)
 #   http://localhost:8090   the playground: send requests, watch Kafka record them
@@ -46,17 +46,17 @@ services:
 
   # Two ordinary HTTP services. They know nothing about Kafka.
   orders:
-    image: ghcr.io/sderosiaux/http-over-kafka/orders:latest
+    image: ghcr.io/conduktor/http-over-kafka/orders:latest
     ports: ["8081:8081"]
     environment: { ADDR: ":8081" }
 
   payments:
-    image: ghcr.io/sderosiaux/http-over-kafka/payments:latest
+    image: ghcr.io/conduktor/http-over-kafka/payments:latest
     ports: ["8082:8082"]
     environment: { ADDR: ":8082" }
 
   gateway:
-    image: ghcr.io/sderosiaux/http-over-kafka/gateway:latest
+    image: ghcr.io/conduktor/http-over-kafka/gateway:latest
     depends_on: { kafka: { condition: service_healthy } }
     restart: on-failure
     ports: ["8080:8080", "9080:9080"]
@@ -69,7 +69,7 @@ services:
       HOK_JWT_KEYS: "dev-insecure-idp-1:owzn7BLYNHbVLCuqHk4elGSQ0sF/csq87feytQzkN0E="
 
   bridge-orders:
-    image: ghcr.io/sderosiaux/http-over-kafka/bridge:latest
+    image: ghcr.io/conduktor/http-over-kafka/bridge:latest
     depends_on: { kafka: { condition: service_healthy } }
     restart: on-failure
     environment: &bridge
@@ -80,7 +80,7 @@ services:
       HOK_UPSTREAM: http://orders:8081
 
   bridge-payments:
-    image: ghcr.io/sderosiaux/http-over-kafka/bridge:latest
+    image: ghcr.io/conduktor/http-over-kafka/bridge:latest
     depends_on: { kafka: { condition: service_healthy } }
     restart: on-failure
     environment:
@@ -89,7 +89,7 @@ services:
       HOK_UPSTREAM: http://payments:8082
 
   deriver-orders:
-    image: ghcr.io/sderosiaux/http-over-kafka/deriver:latest
+    image: ghcr.io/conduktor/http-over-kafka/deriver:latest
     depends_on: { kafka: { condition: service_healthy } }
     restart: on-failure
     environment:
@@ -99,7 +99,7 @@ services:
       HOK_DERIVER_INSTANCE: deriver-orders-1
 
   playground:
-    image: ghcr.io/sderosiaux/http-over-kafka/playground:latest
+    image: ghcr.io/conduktor/http-over-kafka/playground:latest
     depends_on:
       kafka: { condition: service_healthy }
       gateway: { condition: service_started }

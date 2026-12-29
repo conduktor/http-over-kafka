@@ -4,9 +4,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sderosiaux/http-over-kafka/api"
-	"github.com/sderosiaux/http-over-kafka/internal/events"
-	"github.com/sderosiaux/http-over-kafka/internal/wire"
+	"github.com/conduktor/http-over-kafka/api"
+	"github.com/conduktor/http-over-kafka/internal/events"
+	"github.com/conduktor/http-over-kafka/internal/wire"
 )
 
 func TestDeriveOrderCreated(t *testing.T) {

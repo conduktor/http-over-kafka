@@ -18,8 +18,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/conduktor/http-over-kafka/internal/wire"
 	"github.com/getkin/kin-openapi/openapi3"
-	"github.com/sderosiaux/http-over-kafka/internal/wire"
 )
 
 const (
