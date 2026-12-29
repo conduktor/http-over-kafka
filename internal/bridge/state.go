@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"time"
 
@@ -34,9 +35,10 @@ func stateTopicDef(service string, partitions int32) kafkaenv.Topic {
 
 // Reserved state keys. Dedup keys start with "r:" or "i:" (wire.DedupKey).
 const (
-	keyOffset  = "#offset"  // next command offset to process
-	keyFence   = "#fence"   // written by each new owner; see partition.restore
-	keyGenesis = "#genesis" // the layout genesis whose claims this partition holds
+	keyOffset         = "#offset"  // next command offset to process
+	keyFence          = "#fence"   // written by each new owner; see partition.restore
+	keyGenesis        = "#genesis" // the layout genesis whose claims this partition holds
+	keyTransportedOps = "#ops"     // sorted sync/async operation keys already cut over
 )
 
 type phase string
@@ -326,10 +328,20 @@ func verifyStateRecord(trust identity.TrustedKeys, rec *kgo.Record) error {
 
 // store is the in-memory view of one state partition, rebuilt by restore.
 type store struct {
-	entries map[string]*entry
-	next    int64      // persisted next offset; records below it are already handled
-	genesis string     // see keyGenesis
-	disk    *diskStore // non-nil when Config.StateDir != ""
+	entries        map[string]*entry
+	next           int64      // persisted next offset; records below it are already handled
+	genesis        string     // see keyGenesis
+	transportedOps []string   // see keyTransportedOps
+	disk           *diskStore // non-nil when Config.StateDir != ""
+}
+
+func normalizeOpList(ops []string) []string {
+	if len(ops) == 0 {
+		return nil
+	}
+	cp := slices.Clone(ops)
+	slices.Sort(cp)
+	return slices.Compact(cp)
 }
 
 func (s *store) apply(rec *kgo.Record) error {
@@ -337,7 +349,7 @@ func (s *store) apply(rec *kgo.Record) error {
 	if key == keyFence {
 		return nil
 	}
-	if rec.Value == nil && key != keyGenesis && key != keyOffset {
+	if rec.Value == nil && key != keyGenesis && key != keyOffset && key != keyTransportedOps {
 		if s.disk != nil {
 			prev := s.entries[key]
 			s.disk.noteReplayDelete(key, prev != nil && prev.respLen > 0)
@@ -356,6 +368,15 @@ func (s *store) apply(rec *kgo.Record) error {
 		}
 		if s.disk != nil {
 			s.disk.noteReplayGenesis(s.genesis)
+		}
+	case keyTransportedOps:
+		var ops []string
+		if err := json.Unmarshal(raw, &ops); err != nil {
+			return fmt.Errorf("state ops at %d: %w", rec.Offset, err)
+		}
+		s.transportedOps = normalizeOpList(ops)
+		if s.disk != nil {
+			s.disk.noteReplayOps(s.transportedOps)
 		}
 	case keyOffset:
 		var o offsetValue

@@ -152,3 +152,74 @@ func TestReviewObserveToSyncCutoverSeedsGenesis(t *testing.T) {
 		t.Fatalf("B executed on conflicting cutover retry: debits=%d", debits)
 	}
 }
+
+func TestReviewWarmObserveToSyncCutoverWithDiskStore(t *testing.T) {
+	p := payments.New()
+	u := httptest.NewServer(p.Handler())
+	defer u.Close()
+
+	// Phase 1: service already has one sync route (/sync) AND an observe route (/charges).
+	mixedSpec := strings.Replace(string(api.Payments), "operationId: createCharge", "operationId: createCharge\n      x-conduktor-mode: observe", 1)
+	mixedSpec = strings.Replace(mixedSpec, "paths:\n", "paths:\n  /sync:\n    post: {operationId: warmSync, responses: {'200': {description: ok}}}\n", 1)
+
+	e := newEnv(t, "warm-cutover", []byte(mixedSpec), u.URL)
+	e.stateDir = t.TempDir()
+	kafkatest.CreateTopics(t, kafkaenv.ResultTopic(e.service, partitions))
+
+	cfg1 := e.config()
+	cfg1.StateDir = e.stateDir
+	br1, err := bridge.New(cfg1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	done1 := make(chan error, 1)
+	go func() { done1 <- br1.Run(ctx1) }()
+	kafkatest.Eventually(t, 15*time.Second, br1.Ready, "warm bridge 1 ready")
+
+	// While bridge 1 is warm (genesis already written!), gateway observes a createCharge mutation.
+	obsCmd := e.charge("warm-acct", "warm-key")
+	obsBody := []byte(`{"id":"chg_warm_1","accountId":"warm-acct","amountCents":100,"currency":"EUR","createdAt":"2026-12-29T00:00:00Z"}`)
+	obsResp := wire.Response{
+		V:         wire.Version,
+		RequestID: obsCmd.RequestID,
+		Status:    201,
+		Headers:   wire.Headers{"content-type": {"application/json"}},
+		Body:      wire.NewBody(obsBody),
+	}
+	res, err := wire.NewResult(obsCmd, obsResp, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	obsRec, err := wire.EncodeObservedResult(res, e.signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := kafkatest.Client(t).ProduceSync(context.Background(), obsRec).FirstErr(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stop bridge 1 cleanly (persisting disk checkpoint with transportedOps=["warmSync"]).
+	cancel1()
+	if err := <-done1; err != nil {
+		t.Fatal(err)
+	}
+
+	// Phase 2: switch createCharge from observe -> sync and restart bridge with SAME StateDir!
+	syncSpec := strings.Replace(mixedSpec, "      x-conduktor-mode: observe\n", "", 1)
+	e.specData = []byte(syncSpec)
+	cfg2 := e.config()
+	cfg2.StateDir = e.stateDir
+	e.start(cfg2)
+
+	// Retry identical createCharge with same Idempotency-Key -> MUST replay without debiting B!
+	retryCmd := e.charge("warm-acct", "warm-key")
+	e.send(retryCmd)
+	r := e.await(retryCmd.RequestID, 10*time.Second)
+	if r.Status != 201 || r.ReplayOf != obsCmd.RequestID || string(r.Body.Bytes()) != string(obsBody) {
+		t.Fatalf("warm cutover retry: status=%d replayOf=%q body=%s", r.Status, r.ReplayOf, r.Body.Bytes())
+	}
+	if debits := p.Account("warm-acct").DebitCount; debits != 0 {
+		t.Fatalf("warm cutover called B %d extra time(s), want 0", debits)
+	}
+}

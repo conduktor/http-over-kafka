@@ -291,4 +291,27 @@ func TestCLIConduktor(t *testing.T) {
 	if strings.Contains(out.String(), "kind: Interceptor") {
 		t.Fatalf("expected no Interceptor documents with -protect=false:\n%s", out.String())
 	}
+
+	// Verify explicit invalid -partitions 0 or -replication-factor 0 exits with exitUsage.
+	for _, badFlags := range [][]string{
+		{"conduktor", "-partitions", "0", ordersPath},
+		{"conduktor", "-replication-factor", "0", ordersPath},
+		{"conduktor", "-partitions", "-1", ordersPath},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		if code := run(context.Background(), badFlags, &out, &errBuf); code != exitUsage {
+			t.Fatalf("hok %v exit = %d, want %d", badFlags, code, exitUsage)
+		}
+	}
+
+	// Verify -mask-vcluster scopes masking interceptor to vCluster.
+	out.Reset()
+	errBuf.Reset()
+	if code := run(context.Background(), []string{"conduktor", "-mask-vcluster", "ai-agents", ordersPath}, &out, &errBuf); code != exitOK {
+		t.Fatalf("hok conduktor -mask-vcluster exit = %d: %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "vCluster: ai-agents") {
+		t.Fatalf("expected vCluster: ai-agents in output:\n%s", out.String())
+	}
 }

@@ -24,6 +24,7 @@ import (
 
 	"github.com/conduktor/http-over-kafka/internal/identity"
 	"github.com/conduktor/http-over-kafka/internal/wire"
+	"github.com/klauspost/compress/zstd"
 )
 
 // signDomainDisk domain-separates local disk snapshots and WAL batch frames
@@ -33,7 +34,8 @@ const signDomainDisk = "http-over-kafka/bridge-disk/v1"
 const (
 	diskFormatVersion       = 1
 	defaultCompactThreshold = 4096
-	maxDiskFrameBytes       = 64 << 20 // 64 MiB defensive frame cap
+	maxDiskFrameBytes       = 64 << 20  // 64 MiB defensive compressed frame cap
+	maxDiskDecodedBytes     = 512 << 20 // 512 MiB cap for Ed25519-verified aggregate snapshot/WAL JSON
 
 	diskSnapFile = "snapshot.dat"
 	diskWALFile  = "wal.dat"
@@ -43,10 +45,36 @@ const (
 var (
 	diskSnapMagic = [4]byte{'H', 'O', 'K', 'S'}
 	diskWALMagic  = [4]byte{'H', 'O', 'K', 'W'}
+	diskZstdDec   = mustDiskZstdDecoder()
 
 	errDiskGenChanged = errors.New("disk blob generation changed")
 	errDiskTampered   = errors.New("disk state failed integrity check")
 )
+
+func mustDiskZstdDecoder() *zstd.Decoder {
+	dec, err := zstd.NewReader(nil,
+		zstd.WithDecoderConcurrency(0),
+		zstd.WithDecoderMaxMemory(maxDiskDecodedBytes),
+	)
+	if err != nil {
+		panic(err)
+	}
+	return dec
+}
+
+func decodeDiskPayload(b []byte) ([]byte, error) {
+	if !isZstd(b) {
+		return b, nil
+	}
+	raw, err := diskZstdDec.DecodeAll(b, nil)
+	if err != nil {
+		return nil, fmt.Errorf("zstd disk payload: %w", err)
+	}
+	if int64(len(raw)) > maxDiskDecodedBytes {
+		return nil, fmt.Errorf("zstd disk payload exceeds %d bytes", maxDiskDecodedBytes)
+	}
+	return raw, nil
+}
 
 type diskRestoreResult string
 
@@ -89,6 +117,7 @@ type diskSnapshot struct {
 	LastStateOffset int64                `json:"lastStateOffset"`
 	Next            int64                `json:"next"`
 	Genesis         string               `json:"genesis,omitempty"`
+	TransportedOps  []string             `json:"transportedOps,omitempty"`
 	RespFileSize    int64                `json:"respFileSize"`
 	RespFileSHA256  []byte               `json:"respFileSha256"`
 	Entries         map[string]diskEntry `json:"entries"`
@@ -98,6 +127,7 @@ type diskWALBatch struct {
 	LastStateOffset int64                `json:"lastStateOffset"`
 	Next            int64                `json:"next"`
 	Genesis         *string              `json:"genesis,omitempty"`
+	TransportedOps  *[]string            `json:"transportedOps,omitempty"`
 	RespFileSize    int64                `json:"respFileSize"`
 	RespFileSHA256  []byte               `json:"respFileSha256"`
 	Upserts         map[string]diskEntry `json:"upserts,omitempty"`
@@ -183,6 +213,7 @@ type diskStore struct {
 	replayUpserts   map[string]*entry
 	replayDeleteSet map[string]struct{}
 	replayGenesis   *string
+	replayOps       *[]string
 }
 
 func partitionDiskDir(stateDir, service string, partition int32) string {
@@ -354,6 +385,7 @@ func (d *diskStore) initFresh() (store, error) {
 	d.replayUpserts = map[string]*entry{}
 	d.replayDeleteSet = map[string]struct{}{}
 	d.replayGenesis = nil
+	d.replayOps = nil
 
 	rf, err := d.openTrackedFile(d.respPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
@@ -400,6 +432,7 @@ func (d *diskStore) tryLoadExisting(fenceOffset int64) (store, error) {
 	lastStateOffset := snap.LastStateOffset
 	next := snap.Next
 	genesis := snap.Genesis
+	transportedOps := normalizeOpList(snap.TransportedOps)
 	respSize := snap.RespFileSize
 	var respSHA [32]byte
 	copy(respSHA[:], snap.RespFileSHA256)
@@ -457,7 +490,7 @@ func (d *diskStore) tryLoadExisting(fenceOffset int64) (store, error) {
 		if err := trust.Verify(kid, signDomainDisk, signedMsg, sig); err != nil {
 			return store{}, fmt.Errorf("%w: wal frame %d signature: %v", errDiskTampered, seq, err)
 		}
-		raw, err := decodeStateValue(payload)
+		raw, err := decodeDiskPayload(payload)
 		if err != nil {
 			return store{}, fmt.Errorf("%w: decode wal frame %d: %v", errDiskTampered, seq, err)
 		}
@@ -491,6 +524,9 @@ func (d *diskStore) tryLoadExisting(fenceOffset int64) (store, error) {
 		next = max(next, batch.Next)
 		if batch.Genesis != nil {
 			genesis = *batch.Genesis
+		}
+		if batch.TransportedOps != nil {
+			transportedOps = normalizeOpList(*batch.TransportedOps)
 		}
 		lastStateOffset = batch.LastStateOffset
 		respSize = batch.RespFileSize
@@ -576,7 +612,7 @@ func (d *diskStore) tryLoadExisting(fenceOffset int64) (store, error) {
 	d.walOps = walOps
 	d.deadEntries = deadEntries
 	d.needSnapshot = false
-	return store{entries: entries, next: next, genesis: genesis, disk: d}, nil
+	return store{entries: entries, next: next, genesis: genesis, transportedOps: transportedOps, disk: d}, nil
 }
 
 func (d *diskStore) verifyAndDecodeSnapshot(buf []byte) (diskSnapshot, error) {
@@ -599,7 +635,7 @@ func (d *diskStore) verifyAndDecodeSnapshot(buf []byte) (diskSnapshot, error) {
 	if err := d.signer.Self().Verify(kid, signDomainDisk, signedMsg, sig); err != nil {
 		return diskSnapshot{}, fmt.Errorf("%w: snapshot signature: %v", errDiskTampered, err)
 	}
-	raw, err := decodeStateValue(payload)
+	raw, err := decodeDiskPayload(payload)
 	if err != nil {
 		return diskSnapshot{}, fmt.Errorf("%w: decode snapshot: %v", errDiskTampered, err)
 	}
@@ -626,6 +662,11 @@ func (d *diskStore) noteReplayDelete(key string, prevHadResp bool) {
 
 func (d *diskStore) noteReplayGenesis(g string) {
 	d.replayGenesis = &g
+}
+
+func (d *diskStore) noteReplayOps(ops []string) {
+	cp := normalizeOpList(ops)
+	d.replayOps = &cp
 }
 
 // offloadDuringReplay writes e.zresp (from a verified Kafka state record or
@@ -661,6 +702,7 @@ func (d *diskStore) finishOpen(st *store, highestStateOffset int64) error {
 		d.replayUpserts = nil
 		d.replayDeleteSet = nil
 		d.replayGenesis = nil
+		d.replayOps = nil
 	}()
 	d.lastStateOffset = max(d.lastStateOffset, highestStateOffset)
 	if d.needSnapshot {
@@ -691,6 +733,7 @@ func (d *diskStore) finishOpen(st *store, highestStateOffset int64) error {
 		LastStateOffset: d.lastStateOffset,
 		Next:            st.next,
 		Genesis:         d.replayGenesis,
+		TransportedOps:  d.replayOps,
 		RespFileSize:    d.respSize,
 		RespFileSHA256:  digest[:],
 		Upserts:         upserts,
@@ -717,6 +760,7 @@ func (d *diskStore) writeInitialSnapshot(st *store) error {
 		LastStateOffset: d.lastStateOffset,
 		Next:            st.next,
 		Genesis:         st.genesis,
+		TransportedOps:  normalizeOpList(st.transportedOps),
 		RespFileSize:    d.respSize,
 		RespFileSHA256:  digest[:],
 		Entries:         snapEntries,
@@ -913,9 +957,10 @@ func (d *diskStore) compactWithLock(mu *sync.Mutex, st *store) error {
 	}
 
 	var (
-		origEntries map[string]*entry
-		next        int64
-		genesis     string
+		origEntries    map[string]*entry
+		next           int64
+		genesis        string
+		transportedOps []string
 	)
 	if mu != nil {
 		mu.Lock()
@@ -926,6 +971,7 @@ func (d *diskStore) compactWithLock(mu *sync.Mutex, st *store) error {
 	}
 	next = st.next
 	genesis = st.genesis
+	transportedOps = normalizeOpList(st.transportedOps)
 	if mu != nil {
 		mu.Unlock()
 	}
@@ -1025,6 +1071,7 @@ func (d *diskStore) compactWithLock(mu *sync.Mutex, st *store) error {
 		LastStateOffset: d.lastStateOffset,
 		Next:            next,
 		Genesis:         genesis,
+		TransportedOps:  transportedOps,
 		RespFileSize:    newRespSize,
 		RespFileSHA256:  digest[:],
 		Entries:         snapEntries,

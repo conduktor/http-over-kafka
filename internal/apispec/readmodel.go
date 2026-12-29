@@ -40,12 +40,23 @@ type ReadModel struct {
 var readModelFields = []string{
 	"topic",
 	"key",
+	"keyFrom",
 	"collection",
 	"tombstoneOn",
 	"merge",
 	"maxLag",
 	"onUnavailable",
 	"onMiss",
+}
+
+// ProjectionKey uniquely identifies the materialized view semantics of rm.
+// Operations sharing the same topic, merge mode, and tombstone event types
+// share one projector; operations with distinct merge or tombstone policies
+// maintain separate views so one operation never alters another's state.
+func (rm *ReadModel) ProjectionKey() string {
+	tomb := slices.Clone(rm.TombstoneOn)
+	slices.Sort(tomb)
+	return rm.Topic + "\x00" + rm.Merge + "\x00" + strings.Join(tomb, ",")
 }
 
 func parseReadModel(v any, segs []segment, o *openapi3.Operation, secrets Secrets) (*ReadModel, error) {
@@ -84,6 +95,13 @@ func parseReadModel(v any, segs []segment, o *openapi3.Operation, secrets Secret
 	}
 
 	rawKey, hasKey := m["key"]
+	rawKeyFrom, hasKeyFrom := m["keyFrom"]
+	if hasKey && hasKeyFrom {
+		return nil, errors.New("specify either key or keyFrom, not both")
+	}
+	if !hasKey && hasKeyFrom {
+		rawKey, hasKey = rawKeyFrom, true
+	}
 	if rm.Collection {
 		if hasKey {
 			return nil, errors.New("key and collection: true are mutually exclusive")
@@ -179,11 +197,29 @@ func parseReadModel(v any, segs []segment, o *openapi3.Operation, secrets Secret
 	}
 
 	if rawUnavail, exists := m["onUnavailable"]; exists {
-		s, isStr := rawUnavail.(string)
-		if !isStr || (s != OnUnavailableFail && s != OnUnavailablePassthrough) {
+		switch x := rawUnavail.(type) {
+		case string:
+			switch x {
+			case OnUnavailableFail, "503":
+				rm.OnUnavailable = OnUnavailableFail
+			case OnUnavailablePassthrough:
+				rm.OnUnavailable = OnUnavailablePassthrough
+			default:
+				return nil, fmt.Errorf("onUnavailable: must be %q (or \"503\") or %q", OnUnavailableFail, OnUnavailablePassthrough)
+			}
+		case int:
+			if x != 503 {
+				return nil, fmt.Errorf("onUnavailable: must be %q (or 503) or %q", OnUnavailableFail, OnUnavailablePassthrough)
+			}
+			rm.OnUnavailable = OnUnavailableFail
+		case float64:
+			if x != 503 {
+				return nil, fmt.Errorf("onUnavailable: must be %q (or 503) or %q", OnUnavailableFail, OnUnavailablePassthrough)
+			}
+			rm.OnUnavailable = OnUnavailableFail
+		default:
 			return nil, fmt.Errorf("onUnavailable: must be %q or %q", OnUnavailableFail, OnUnavailablePassthrough)
 		}
-		rm.OnUnavailable = s
 	}
 
 	if rawMiss, exists := m["onMiss"]; exists {

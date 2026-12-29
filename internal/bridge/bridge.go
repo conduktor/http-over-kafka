@@ -317,6 +317,33 @@ func New(cfg Config) (*Bridge, error) {
 
 func (b *Bridge) now() time.Time { return b.cfg.Now() }
 
+func opTransportKey(op *apispec.Operation) string {
+	if op.ID != "" {
+		return op.ID
+	}
+	return op.Method + " " + op.PathTemplate
+}
+
+func commandTransportKey(cmd wire.Command) string {
+	if cmd.OperationID != "" {
+		return cmd.OperationID
+	}
+	return cmd.Method + " " + cmd.PathTemplate
+}
+
+func (b *Bridge) transportedOps() []string {
+	if b.spec == nil {
+		return nil
+	}
+	var ops []string
+	for _, op := range b.spec.Operations() {
+		if op.Transported() && (op.Mode == apispec.ModeSync || op.Mode == apispec.ModeAsync) {
+			ops = append(ops, opTransportKey(op))
+		}
+	}
+	return normalizeOpList(ops)
+}
+
 // Dropped counts commands refused as not authentic (no reply, no result).
 func (b *Bridge) Dropped() int64 { return b.dropped.Load() }
 

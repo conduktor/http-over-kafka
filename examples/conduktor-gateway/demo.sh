@@ -86,11 +86,59 @@ for principal in fulfillment ai-agent; do
     }" >/dev/null
 done
 
-# Step 1: Send POST /orders over plain HTTP to hok-gateway
-banner "Step 1: POST /orders over plain HTTP to hok-gateway"
-TOKEN="$(cd "${REPO_ROOT}" && go run ./cmd/hok devtoken -app checkout)"
+# Step 1: Generate GitOps & Gateway manifests via `hok conduktor` and install Interceptors FIRST
+banner "Step 1: Generate & Install Gateway Interceptors from OpenAPI (hok conduktor)"
+BUNDLE_FILE="$(mktemp)"
 HTTP_RESP="$(mktemp)"
-trap 'rm -f "${HTTP_RESP}"' EXIT
+trap 'rm -f "${HTTP_RESP}" "${BUNDLE_FILE}"' EXIT
+
+(cd "${REPO_ROOT}" && go run ./cmd/hok conduktor api/orders.openapi.yaml > "${BUNDLE_FILE}")
+
+python3 - "${BUNDLE_FILE}" "${GW_ADMIN_URL}" "${GW_AUTH}" <<'PY'
+import base64, json, sys, urllib.request, yaml
+
+bundle_path, admin_url, auth = sys.argv[1], sys.argv[2], sys.argv[3]
+auth_hdr = "Basic " + base64.b64encode(auth.encode()).decode()
+
+with open(bundle_path, "r", encoding="utf-8") as fh:
+    docs = [d for d in yaml.safe_load_all(fh) if d]
+
+interceptors = [d for d in docs if d.get("kind") == "Interceptor"]
+if len(interceptors) != 2:
+    raise SystemExit(f"Expected 2 generated Interceptors from hok conduktor, got {len(interceptors)}")
+
+for idx, ic in enumerate(interceptors, start=1):
+    req = urllib.request.Request(
+        f"{admin_url}/gateway/v2/interceptor",
+        data=json.dumps(ic).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": auth_hdr},
+        method="PUT",
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        raw = resp.read().decode("utf-8")
+        print(f"{idx}) Installed {ic['metadata']['name']} ({ic['spec']['pluginClass']}): HTTP {resp.status}")
+PY
+
+# Step 2: Prove DataQualityPlugin blocks an invalid payload on orders.events
+banner "Step 2: Verify DataQualityPlugin blocks malformed writes to orders.events"
+INVALID_OUT="$(compose exec -T kafka bash -ec '
+  echo "{\"invalidPayload\":true}" | /opt/kafka/bin/kafka-console-producer.sh \
+    --bootstrap-server conduktor-gateway:6969 \
+    --producer.config /tmp/admin.properties \
+    --topic orders.events \
+    --producer-property acks=all \
+    --producer-property retries=0 2>&1 || true
+')"
+echo "${INVALID_OUT}" | tail -n 5
+if [[ "${INVALID_OUT}" != *"ERROR"* && "${INVALID_OUT}" != *"PolicyViolation"* && "${INVALID_OUT}" != *"Record"* ]]; then
+  echo "ERROR: expected Conduktor Gateway DataQualityPlugin to reject invalid orders.events payload" >&2
+  exit 1
+fi
+echo "Verified: Conduktor Gateway blocked non-conforming write to orders.events!"
+
+# Step 3: Send POST /orders over plain HTTP to hok-gateway (passes active schema guard!)
+banner "Step 3: POST /orders over plain HTTP to hok-gateway"
+TOKEN="$(cd "${REPO_ROOT}" && go run ./cmd/hok devtoken -app checkout)"
 
 HTTP_CODE="$(curl -sS -o "${HTTP_RESP}" -w '%{http_code}' \
   -X POST "${HOK_URL}/orders" \
@@ -112,79 +160,8 @@ fi
 ORDER_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "${HTTP_RESP}")"
 echo "Created Order ID: ${ORDER_ID}"
 
-# Step 2: Configure Conduktor Gateway Interceptors via Gateway v2 Admin REST API
-banner "Step 2: Configure Gateway DataQualityPlugin & FieldLevelDataMaskingPlugin ('ai-agent')"
-SCHEMA_JSON="$(cd "${REPO_ROOT}" && go run ./cmd/hok schemas api/orders.openapi.yaml | python3 -c 'import json,sys; print(json.dumps(json.dumps(json.load(sys.stdin)[0]["schema"])))')"
-
-DQ_RESP="$(curl -sf -u "${GW_AUTH}" -X PUT "${GW_ADMIN_URL}/gateway/v2/interceptor" \
-  -H "Content-Type: application/json" \
-  -d "{
-    \"apiVersion\": \"gateway/v2\",
-    \"kind\": \"Interceptor\",
-    \"metadata\": {
-      \"name\": \"hok-orders-events-json-schema-guard\"
-    },
-    \"spec\": {
-      \"comment\": \"Validate orders.events payloads against OpenAPI-derived JSON Schema (OrderCreated)\",
-      \"pluginClass\": \"io.conduktor.gateway.interceptor.dataquality.DataQualityPlugin\",
-      \"priority\": 100,
-      \"config\": {
-        \"policyName\": \"hok-orders-events-json-schema\",
-        \"consoleDeploymentId\": \"hok-gitops-orders-events\",
-        \"topicsRegex\": [\"^orders\\\\.events$\"],
-        \"maxNumberOfViolationReportPerSecond\": 100,
-        \"report\": false,
-        \"block\": true,
-        \"mark\": false,
-        \"dlq\": false,
-        \"rules\": {
-          \"ordercreated-schema\": {
-            \"type\": \"JSON_SCHEMA\",
-            \"message\": \"Record on orders.events must conform to OpenAPI-derived JSON Schema (OrderCreated)\",
-            \"schema\": ${SCHEMA_JSON}
-          }
-        }
-      }
-    }
-  }")"
-echo "1) JSON Schema DataQualityPlugin (PUT /gateway/v2/interceptor):"
-echo "${DQ_RESP}" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("   upsertResult =", d.get("upsertResult"), "| name =", d["resource"]["metadata"]["name"])'
-
-MASK_RESP="$(curl -sf -u "${GW_AUTH}" -X PUT "${GW_ADMIN_URL}/gateway/v2/interceptor" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "apiVersion": "gateway/v2",
-    "kind": "Interceptor",
-    "metadata": {
-      "name": "hok-orders-events-masking-ai-agent",
-      "scope": {
-        "username": "ai-agent"
-      }
-    },
-    "spec": {
-      "comment": "Dynamically mask sensitive fields (customerId) on orders.events during Fetch for ai-agent",
-      "pluginClass": "io.conduktor.gateway.interceptor.FieldLevelDataMaskingPlugin",
-      "priority": 100,
-      "config": {
-        "topic": "^orders\\.events$",
-        "policies": [
-          {
-            "name": "mask-orders-events-pii",
-            "fields": ["customerId"],
-            "rule": {
-              "type": "MASK_ALL",
-              "maskingChar": "*"
-            }
-          }
-        ]
-      }
-    }
-  }')"
-echo "2) Dynamic PII Masking for ai-agent (PUT /gateway/v2/interceptor):"
-echo "${MASK_RESP}"
-
-# Step 3: Consume orders.events through Conduktor Gateway as 'fulfillment'
-banner "Step 3: Consume orders.events via Conduktor Gateway as 'fulfillment' (cleartext)"
+# Step 4: Consume orders.events through Conduktor Gateway as 'fulfillment' (read_committed)
+banner "Step 4: Consume orders.events via Conduktor Gateway as 'fulfillment' (cleartext)"
 FULFILLMENT_RAW="$(compose exec -T kafka bash -ec '
 cat > /tmp/fulfillment.properties <<EOF
 security.protocol=SASL_PLAINTEXT
@@ -194,6 +171,7 @@ EOF
 /opt/kafka/bin/kafka-console-consumer.sh \
   --bootstrap-server conduktor-gateway:6969 \
   --consumer.config /tmp/fulfillment.properties \
+  --isolation-level read_committed \
   --topic orders.events \
   --from-beginning \
   --property print.partition=true \
@@ -218,8 +196,8 @@ PARTITION="$(echo "${FULFILLMENT_RAW}" | sed -n 's/^Partition:\([0-9][0-9]*\).*/
 OFFSET="$(echo "${FULFILLMENT_RAW}" | sed -n 's/.*Offset:\([0-9][0-9]*\).*/\1/p')"
 echo "Verified cleartext customerId=\"cus_alice_vip_9921\" at orders.events partition=${PARTITION} offset=${OFFSET}"
 
-# Step 4: Consume the EXACT same partition & offset through Conduktor Gateway as 'ai-agent'
-banner "Step 4: Consume SAME orders.events partition=${PARTITION} offset=${OFFSET} as 'ai-agent' (masked)"
+# Step 5: Consume the EXACT same partition & offset through Conduktor Gateway as 'ai-agent' (read_committed)
+banner "Step 5: Consume SAME orders.events partition=${PARTITION} offset=${OFFSET} as 'ai-agent' (masked)"
 AI_AGENT_RAW="$(compose exec -T kafka bash -ec "
 cat > /tmp/ai-agent.properties <<EOF
 security.protocol=SASL_PLAINTEXT
@@ -229,6 +207,7 @@ EOF
 /opt/kafka/bin/kafka-console-consumer.sh \
   --bootstrap-server conduktor-gateway:6969 \
   --consumer.config /tmp/ai-agent.properties \
+  --isolation-level read_committed \
   --topic orders.events \
   --partition ${PARTITION} \
   --offset ${OFFSET} \
@@ -256,8 +235,8 @@ if [[ "${AI_AGENT_RAW}" != *"${ORDER_ID}"* || "${AI_AGENT_RAW}" != *"KAFKA-BOOK"
 fi
 echo "Verified dynamic Fetch-time PII masking on orders.events[${PARTITION}@${OFFSET}]: customerId masked, id & items readable!"
 
-# Step 5: Show declarative GitOps & Gateway manifests generated by `hok conduktor`
-banner "Step 5: Declarative GitOps Catalog & Gateway Interceptors (hok conduktor)"
-(cd "${REPO_ROOT}" && go run ./cmd/hok conduktor api/orders.openapi.yaml)
+# Step 6: Show declarative GitOps & Gateway manifests generated by `hok conduktor`
+banner "Step 6: Declarative GitOps Catalog & Gateway Interceptors (hok conduktor)"
+cat "${BUNDLE_FILE}"
 
 printf '\nSUCCESS: Multipoint HTTP-over-Kafka + Conduktor Gateway demo completed!\n'

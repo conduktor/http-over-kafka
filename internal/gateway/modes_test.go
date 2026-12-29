@@ -548,8 +548,13 @@ func TestModeAsyncCacheEvictionAndTTL(t *testing.T) {
 		if pr, _ := call(t, g, name, "GET", loc3, "", nil); pr.StatusCode != 200 {
 			t.Fatalf("loc3 should remain cached: %d", pr.StatusCode)
 		}
-		if pr, _ := call(t, g, name, "GET", loc2, "", nil); pr.StatusCode != 404 {
-			t.Fatalf("loc2 should have been evicted: %d", pr.StatusCode)
+		if g.AsyncCacheEvictions() < 1 {
+			t.Fatalf("expected loc2 to be evicted from in-memory LRU (evictions=%d)", g.AsyncCacheEvictions())
+		}
+		// D21: even after in-memory LRU eviction, live status within TTL is
+		// durably recovered from http.async-status instead of returning a false 404.
+		if pr, _ := call(t, g, name, "GET", loc2, "", nil); pr.StatusCode != 200 {
+			t.Fatalf("loc2 should recover from http.async-status within TTL: %d", pr.StatusCode)
 		}
 	})
 

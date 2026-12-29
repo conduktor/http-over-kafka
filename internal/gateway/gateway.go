@@ -248,10 +248,11 @@ func New(cfg Config) (*Gateway, error) {
 			if op.ReadModel.OnUnavailable == apispec.OnUnavailableFail {
 				g.kafkaRequired = true
 			}
-			proj, exists := g.projectors[op.ReadModel.Topic]
+			projKey := op.ReadModel.ProjectionKey()
+			proj, exists := g.projectors[projKey]
 			if !exists {
-				proj = newTopicProjector(op.ReadModel.Topic, cfg.Brokers, cfg.Logger)
-				g.projectors[op.ReadModel.Topic] = proj
+				proj = newTopicProjector(projKey, op.ReadModel, cfg.Brokers, cfg.Logger)
+				g.projectors[projKey] = proj
 			}
 			proj.registerOp(op.ReadModel)
 		}
@@ -338,6 +339,21 @@ func (g *Gateway) Run(ctx context.Context) error {
 	defer g.runID.Store(nil)
 	g.running.Store(true)
 	defer g.running.Store(false)
+
+	projectorsByTopic := map[string][]*topicProjector{}
+	for _, proj := range g.projectors {
+		projectorsByTopic[proj.topic] = append(projectorsByTopic[proj.topic], proj)
+	}
+	for topic, projs := range projectorsByTopic {
+		unreg := gwReadModelEntities.Func(telemetry.Labels{"topic": topic}, func() float64 {
+			best := 0
+			for _, p := range projs {
+				best = max(best, p.entityCount())
+			}
+			return float64(best)
+		})
+		defer unreg()
+	}
 
 	var projWG sync.WaitGroup
 	for _, proj := range g.projectors {

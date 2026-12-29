@@ -2,10 +2,12 @@ package gateway
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -15,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/conduktor/http-over-kafka/internal/apispec"
@@ -23,6 +26,7 @@ import (
 	"github.com/conduktor/http-over-kafka/internal/wire"
 	"github.com/klauspost/compress/zstd"
 	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
@@ -132,6 +136,7 @@ func (pp *partitionProgress) updateLag(now time.Time) {
 }
 
 type topicProjector struct {
+	key            string
 	topic          string
 	brokers        []string
 	log            *slog.Logger
@@ -140,6 +145,7 @@ type topicProjector struct {
 	minMaxLag      time.Duration
 
 	mu              sync.RWMutex
+	topicID         string
 	discovered      bool
 	initialCaughtUp bool
 	lastPollOK      time.Time
@@ -149,12 +155,18 @@ type topicProjector struct {
 	entries         map[string]projectedRecord
 }
 
-func newTopicProjector(topic string, brokers []string, log *slog.Logger) *topicProjector {
+func newTopicProjector(key string, rm *apispec.ReadModel, brokers []string, log *slog.Logger) *topicProjector {
+	tomb := map[string]bool{}
+	for _, t := range rm.TombstoneOn {
+		tomb[t] = true
+	}
 	return &topicProjector{
-		topic:          topic,
+		key:            key,
+		topic:          rm.Topic,
 		brokers:        brokers,
-		log:            log.With("projectionTopic", topic),
-		tombstoneTypes: map[string]bool{},
+		log:            log.With("projectionTopic", rm.Topic, "merge", rm.Merge),
+		tombstoneTypes: tomb,
+		shallowMerge:   rm.Merge == apispec.MergeShallow,
 		partitions:     map[int32]*partitionProgress{},
 		appliedOffsets: map[int32]int64{},
 		collectionETag: `"proj-col-0"`,
@@ -163,14 +175,25 @@ func newTopicProjector(topic string, brokers []string, log *slog.Logger) *topicP
 }
 
 func (p *topicProjector) registerOp(rm *apispec.ReadModel) {
-	for _, t := range rm.TombstoneOn {
-		p.tombstoneTypes[t] = true
-	}
-	if rm.Merge == apispec.MergeShallow {
-		p.shallowMerge = true
-	}
 	if rm.MaxLag > 0 && (p.minMaxLag == 0 || rm.MaxLag < p.minMaxLag) {
 		p.minMaxLag = rm.MaxLag
+	}
+}
+
+func (p *topicProjector) invalidateForRebuild(reason string) {
+	p.mu.Lock()
+	wasDiscovered := p.discovered
+	p.topicID = ""
+	p.discovered = false
+	p.initialCaughtUp = false
+	p.lastPollOK = time.Time{}
+	p.partitions = map[int32]*partitionProgress{}
+	p.appliedOffsets = map[int32]int64{}
+	p.collectionETag = `"proj-col-0"`
+	p.entries = map[string]projectedRecord{}
+	p.mu.Unlock()
+	if wasDiscovered {
+		p.log.Warn("projection source invalidated; clearing view and awaiting rebuild", "reason", reason)
 	}
 }
 
@@ -194,22 +217,7 @@ func (p *topicProjector) markBrokerOK(now time.Time) {
 	p.mu.Unlock()
 }
 
-type brokerOKHook struct {
-	onOK func()
-}
-
-func (h brokerOKHook) OnBrokerE2E(_ kgo.BrokerMetadata, _ int16, e2e kgo.BrokerE2E) {
-	if e2e.Err() == nil && e2e.BytesRead > 0 {
-		h.onOK()
-	}
-}
-
 func (p *topicProjector) run(ctx context.Context) {
-	unreg := gwReadModelEntities.Func(telemetry.Labels{"topic": p.topic}, func() float64 {
-		return float64(p.entityCount())
-	})
-	defer unreg()
-
 	refreshInterval := defaultRefreshInterval
 	fetchMaxWait := defaultFetchMaxWait
 	if p.minMaxLag > 0 {
@@ -228,10 +236,28 @@ func (p *topicProjector) run(ctx context.Context) {
 	defer admClient.Close()
 	adm := kadm.NewClient(admClient)
 
-	initialConsume, ok := p.discoverLoop(ctx, adm, refreshInterval)
-	if !ok {
-		return
+	for ctx.Err() == nil {
+		initialConsume, ok := p.discoverLoop(ctx, adm, refreshInterval)
+		if !ok {
+			return
+		}
+		if !p.consumeSession(ctx, adm, initialConsume, refreshInterval, fetchMaxWait) {
+			return
+		}
 	}
+}
+
+// consumeSession consumes p.topic until ctx ends (returns false) or the source
+// topic is deleted or recreated under a new TopicID (invalidates state and
+// returns true so run() rediscovers and rebuilds from offset 0).
+func (p *topicProjector) consumeSession(
+	ctx context.Context,
+	adm *kadm.Client,
+	initialConsume map[int32]kgo.Offset,
+	refreshInterval, fetchMaxWait time.Duration,
+) bool {
+	sessCtx, cancelSess := context.WithCancel(ctx)
+	defer cancelSess()
 
 	consumer, err := kgo.NewClient(kafkaenv.ClientOpts(p.brokers,
 		kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{p.topic: initialConsume}),
@@ -243,35 +269,71 @@ func (p *topicProjector) run(ctx context.Context) {
 		kgo.KeepControlRecords(),
 		kgo.FetchMaxWait(fetchMaxWait),
 		kgo.MetadataMinAge(50*time.Millisecond),
-		kgo.WithHooks(brokerOKHook{onOK: func() { p.markBrokerOK(time.Now()) }}),
 	)...)
 	if err != nil {
 		p.log.Error("projection consumer init failed", "err", err)
-		return
+		return false
 	}
 	defer consumer.Close()
 
+	checkNow := make(chan struct{}, 1)
+	triggerCheck := func() {
+		select {
+		case checkNow <- struct{}{}:
+		default:
+		}
+	}
+
+	var rebuild atomic.Bool
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		p.refreshLoop(ctx, adm, consumer, refreshInterval)
+		if p.refreshLoop(sessCtx, adm, consumer, refreshInterval, checkNow) {
+			rebuild.Store(true)
+			cancelSess()
+		}
 	}()
 	defer wg.Wait()
 
 	for {
-		fs := consumer.PollFetches(ctx)
-		if ctx.Err() != nil {
-			return
+		fs := consumer.PollFetches(sessCtx)
+		if sessCtx.Err() != nil {
+			return rebuild.Load() && ctx.Err() == nil
 		}
 		now := time.Now()
+		var sawFetchErr bool
+		var sawTopicLoss bool
+		fs.EachError(func(_ string, _ int32, err error) {
+			sawFetchErr = true
+			if errors.Is(err, kerr.UnknownTopicOrPartition) || errors.Is(err, kerr.UnknownTopicID) {
+				sawTopicLoss = true
+			}
+		})
 		fs.EachPartition(func(fp kgo.FetchTopicPartition) {
 			if fp.Err != nil {
-				p.log.Warn("projection fetch error", "partition", fp.Partition, "err", fp.Err)
+				sawFetchErr = true
+				if errors.Is(fp.Err, kerr.UnknownTopicOrPartition) || errors.Is(fp.Err, kerr.UnknownTopicID) {
+					sawTopicLoss = true
+				}
 				return
 			}
 			p.applyFetchPartition(fp, now)
 		})
+		if !sawFetchErr {
+			p.markBrokerOK(now)
+			continue
+		}
+		if sawTopicLoss {
+			triggerCheck()
+		}
+		// Back off on fetch errors so missing/deleted topics or transient faults
+		// never spin tight log loops or falsely refresh lastPollOK.
+		select {
+		case <-sessCtx.Done():
+			return rebuild.Load() && ctx.Err() == nil
+		case <-time.After(min(200*time.Millisecond, refreshInterval)):
+		}
 	}
 }
 
@@ -343,48 +405,98 @@ func (p *topicProjector) discoverOnce(ctx context.Context, adm *kadm.Client) (ma
 	}
 
 	p.mu.Lock()
+	p.topicID = td.ID.String()
 	p.partitions = parts
+	p.appliedOffsets = map[int32]int64{}
+	p.collectionETag = `"proj-col-0"`
+	p.entries = map[string]projectedRecord{}
 	p.discovered = true
 	p.initialCaughtUp = allCaughtUp
 	p.lastPollOK = now
 	p.mu.Unlock()
 
-	p.log.Info("projection discovered event topic", "partitions", len(parts), "caughtUp", allCaughtUp)
+	p.log.Info("projection discovered event topic", "topicId", td.ID.String(), "partitions", len(parts), "caughtUp", allCaughtUp)
 	return consume, nil
 }
 
-func (p *topicProjector) refreshLoop(ctx context.Context, adm *kadm.Client, consumer *kgo.Client, interval time.Duration) {
+func (p *topicProjector) refreshLoop(
+	ctx context.Context,
+	adm *kadm.Client,
+	consumer *kgo.Client,
+	interval time.Duration,
+	checkNow <-chan struct{},
+) (rebuild bool) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	check := func() bool {
+		rctx, cancel := context.WithTimeout(ctx, prepareTimeout)
+		defer cancel()
+		tds, err := adm.ListTopics(rctx, p.topic)
+		if err != nil {
+			// Broker unreachable (e.g. paused): keep serving until maxLag expires.
+			return false
+		}
+		td, ok := tds[p.topic]
+		if !ok || errors.Is(td.Err, kerr.UnknownTopicOrPartition) || len(td.Partitions) == 0 {
+			p.invalidateForRebuild("source topic deleted")
+			return true
+		}
+		if td.Err != nil {
+			return false
+		}
+		p.mu.RLock()
+		wantID := p.topicID
+		curPartCount := len(p.partitions)
+		p.mu.RUnlock()
+		if wantID != "" && td.ID.String() != wantID {
+			p.invalidateForRebuild(fmt.Sprintf("source topic recreated (id %s -> %s)", wantID, td.ID.String()))
+			return true
+		}
+		if len(td.Partitions) < curPartCount {
+			p.invalidateForRebuild("source topic partition count shrank")
+			return true
+		}
+
+		committed, err1 := adm.ListCommittedOffsets(rctx, p.topic)
+		starts, err2 := adm.ListStartOffsets(rctx, p.topic)
+		if err1 != nil || err2 != nil {
+			return false
+		}
+		cMap, ok1 := committed[p.topic]
+		sMap, ok2 := starts[p.topic]
+		if !ok1 || !ok2 || len(cMap) == 0 {
+			return false
+		}
+		if _, hasTopicErr := cMap[-1]; hasTopicErr {
+			return false
+		}
+		newParts, reset := p.updateWatermarks(cMap, sMap, time.Now())
+		if reset {
+			p.invalidateForRebuild("source topic offsets regressed")
+			return true
+		}
+		if len(newParts) > 0 {
+			consumer.AddConsumePartitions(map[string]map[int32]kgo.Offset{p.topic: newParts})
+		}
+		return false
+	}
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return false
+		case <-checkNow:
+			if check() {
+				return true
+			}
 		case <-ticker.C:
-			rctx, cancel := context.WithTimeout(ctx, prepareTimeout)
-			committed, err1 := adm.ListCommittedOffsets(rctx, p.topic)
-			starts, err2 := adm.ListStartOffsets(rctx, p.topic)
-			cancel()
-			if err1 != nil || err2 != nil {
-				continue
-			}
-			cMap, ok1 := committed[p.topic]
-			sMap, ok2 := starts[p.topic]
-			if !ok1 || !ok2 || len(cMap) == 0 {
-				continue
-			}
-			if _, hasTopicErr := cMap[-1]; hasTopicErr {
-				continue
-			}
-			newParts := p.updateWatermarks(cMap, sMap, time.Now())
-			if len(newParts) > 0 {
-				consumer.AddConsumePartitions(map[string]map[int32]kgo.Offset{p.topic: newParts})
+			if check() {
+				return true
 			}
 		}
 	}
 }
 
-func (p *topicProjector) updateWatermarks(committed, starts map[int32]kadm.ListedOffset, now time.Time) map[int32]kgo.Offset {
+func (p *topicProjector) updateWatermarks(committed, starts map[int32]kadm.ListedOffset, now time.Time) (map[int32]kgo.Offset, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -414,6 +526,9 @@ func (p *topicProjector) updateWatermarks(committed, starts map[int32]kadm.Liste
 			added[partID] = kgo.NewOffset().At(startOff)
 			continue
 		}
+		if co.Offset < pp.nextOffset && co.Offset < pp.stableEnd {
+			return nil, true
+		}
 		if startOff > pp.nextOffset {
 			pp.nextOffset = startOff
 		}
@@ -426,7 +541,7 @@ func (p *topicProjector) updateWatermarks(committed, starts map[int32]kadm.Liste
 		p.lastPollOK = now
 	}
 	p.recomputeInitialCatchUpLocked()
-	return added
+	return added, false
 }
 
 func (p *topicProjector) applyFetchPartition(fp kgo.FetchTopicPartition, now time.Time) {
@@ -629,11 +744,19 @@ func shallowMergeJSON(existing, incoming []byte) []byte {
 	return bytes.Clone(out)
 }
 
-// ProjectionReady reports whether the gateway has discovered topic and caught
-// up to its initial committed watermark.
+// ProjectionReady reports whether all configured read-model projectors for
+// topic have discovered the topic and caught up to its initial watermark.
 func (g *Gateway) ProjectionReady(topic string) bool {
-	p, ok := g.projectors[topic]
-	return ok && p.ready()
+	found := false
+	for _, p := range g.projectors {
+		if p.topic == topic {
+			found = true
+			if !p.ready() {
+				return false
+			}
+		}
+	}
+	return found
 }
 
 func (g *Gateway) serveReadModel(w http.ResponseWriter, r *http.Request, requestID string, svc *service, match apispec.Match, caller wire.Caller) {
@@ -655,7 +778,7 @@ func (g *Gateway) serveReadModel(w http.ResponseWriter, r *http.Request, request
 		}
 	}
 
-	proj := g.projectors[rm.Topic]
+	proj := g.projectors[rm.ProjectionKey()]
 	now := time.Now()
 
 	handleUnavailable := func(reason string) {
@@ -729,25 +852,57 @@ func (g *Gateway) serveReadModel(w http.ResponseWriter, r *http.Request, request
 		return
 	}
 
-	// Collection read model: atomically grab ETag + count if available, or
-	// take a single RLock snapshot to render the sorted JSON array.
+	// Collection read model: parse optional query controls (limit, offset, sort,
+	// and top-level field equality filters), then snapshot and render.
+	colQuery, err := parseCollectionQuery(svc.secrets.rawQuery(r.URL.RawQuery))
+	if err != nil {
+		writeProblem(w, requestID, http.StatusBadRequest, ProblemInvalidRequest, "Invalid request", err.Error())
+		return
+	}
+
 	proj.mu.RLock()
 	if ok, reason := proj.isAvailableLocked(rm.MaxLag, now); !ok {
 		proj.mu.RUnlock()
 		handleUnavailable(reason)
 		return
 	}
-	etag := proj.collectionETag
-	count := len(proj.entries)
-	matched304 := etagMatches(r.Header.Values("If-None-Match"), etag)
+	baseETag := proj.collectionETag
+	totalCount := len(proj.entries)
+	fast304 := !colQuery.active && etagMatches(r.Header.Values("If-None-Match"), baseETag)
 	var items []keyedProjectedRecord
-	if !matched304 && count > 0 {
-		items = make([]keyedProjectedRecord, 0, count)
+	if !fast304 && totalCount > 0 {
+		items = make([]keyedProjectedRecord, 0, totalCount)
 		for k, v := range proj.entries {
 			items = append(items, keyedProjectedRecord{key: k, rec: v})
 		}
 	}
 	proj.mu.RUnlock()
+
+	if fast304 {
+		h := w.Header()
+		h.Set("Content-Type", "application/json")
+		h.Set("ETag", baseETag)
+		h.Set(wire.RequestIDHeader, requestID)
+		h.Set("X-Projection-Status", "hit")
+		h.Set("X-Projection-Topic", rm.Topic)
+		h.Set("X-Projection-Count", strconv.Itoa(totalCount))
+		gwReadModelRequestsTotal.Inc(telemetry.Labels{"service": svcName, "operation": opLabel, "result": "304"})
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
+	body, returnedCount, err := renderCollectionItems(items, colQuery)
+	if err != nil {
+		g.log.Error("projection collection render failed", "topic", rm.Topic, "err", err)
+		handleUnavailable("projected entity could not be decompressed")
+		return
+	}
+
+	etag := baseETag
+	if colQuery.active {
+		sum := sha256.Sum256(body)
+		etag = fmt.Sprintf(`"proj-col-q-%d-%x"`, returnedCount, sum[:8])
+	}
 
 	h := w.Header()
 	h.Set("Content-Type", "application/json")
@@ -755,37 +910,13 @@ func (g *Gateway) serveReadModel(w http.ResponseWriter, r *http.Request, request
 	h.Set(wire.RequestIDHeader, requestID)
 	h.Set("X-Projection-Status", "hit")
 	h.Set("X-Projection-Topic", rm.Topic)
-	h.Set("X-Projection-Count", strconv.Itoa(count))
+	h.Set("X-Projection-Count", strconv.Itoa(returnedCount))
 
-	if matched304 {
+	if etagMatches(r.Header.Values("If-None-Match"), etag) {
 		gwReadModelRequestsTotal.Inc(telemetry.Labels{"service": svcName, "operation": opLabel, "result": "304"})
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-
-	slices.SortFunc(items, func(a, b keyedProjectedRecord) int {
-		return strings.Compare(a.key, b.key)
-	})
-
-	var buf bytes.Buffer
-	buf.WriteByte('[')
-	for i, item := range items {
-		raw, err := item.rec.payload()
-		if err != nil {
-			g.log.Error("projection collection decompress failed", "topic", rm.Topic, "key", item.key, "err", err)
-			for _, k := range []string{"Content-Type", "ETag", "X-Projection-Status", "X-Projection-Topic", "X-Projection-Count"} {
-				h.Del(k)
-			}
-			handleUnavailable("projected entity could not be decompressed")
-			return
-		}
-		if i > 0 {
-			buf.WriteByte(',')
-		}
-		buf.Write(bytes.TrimSpace(raw))
-	}
-	buf.WriteByte(']')
-	body := buf.Bytes()
 
 	gwReadModelRequestsTotal.Inc(telemetry.Labels{"service": svcName, "operation": opLabel, "result": "hit"})
 	h.Set("Content-Length", strconv.Itoa(len(body)))
@@ -793,6 +924,227 @@ func (g *Gateway) serveReadModel(w http.ResponseWriter, r *http.Request, request
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(body)
 	}
+}
+
+type collectionQuery struct {
+	active    bool
+	hasLimit  bool
+	limit     int
+	offset    int
+	sortField string
+	sortDesc  bool
+	filters   map[string][]string
+}
+
+func parseCollectionQuery(rawQuery string) (collectionQuery, error) {
+	if rawQuery == "" {
+		return collectionQuery{}, nil
+	}
+	vals, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return collectionQuery{}, fmt.Errorf("malformed query string: %v", err)
+	}
+	if len(vals) == 0 {
+		return collectionQuery{}, nil
+	}
+	q := collectionQuery{active: true}
+	for k, vs := range vals {
+		switch k {
+		case "limit":
+			if len(vs) != 1 {
+				return collectionQuery{}, errors.New("query parameter \"limit\" must not be repeated")
+			}
+			n, err := strconv.Atoi(vs[0])
+			if err != nil || n < 1 {
+				return collectionQuery{}, errors.New("query parameter \"limit\" must be a positive integer")
+			}
+			q.hasLimit = true
+			q.limit = n
+		case "offset":
+			if len(vs) != 1 {
+				return collectionQuery{}, errors.New("query parameter \"offset\" must not be repeated")
+			}
+			n, err := strconv.Atoi(vs[0])
+			if err != nil || n < 0 {
+				return collectionQuery{}, errors.New("query parameter \"offset\" must be a non-negative integer")
+			}
+			q.offset = n
+		case "sort":
+			if len(vs) != 1 || strings.TrimSpace(vs[0]) == "" || vs[0] == "-" || vs[0] == "+" {
+				return collectionQuery{}, errors.New("query parameter \"sort\" must be a non-empty field name")
+			}
+			sf := vs[0]
+			if strings.HasPrefix(sf, "-") {
+				q.sortDesc = true
+				sf = sf[1:]
+			} else if strings.HasPrefix(sf, "+") {
+				sf = sf[1:]
+			}
+			q.sortField = sf
+		default:
+			if q.filters == nil {
+				q.filters = map[string][]string{}
+			}
+			q.filters[k] = vs
+		}
+	}
+	return q, nil
+}
+
+type decodedCollectionItem struct {
+	key    string
+	raw    []byte
+	fields map[string]any
+}
+
+func decodeTopLevelJSONFields(raw []byte) map[string]any {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var obj map[string]any
+	if err := dec.Decode(&obj); err != nil {
+		return nil
+	}
+	return obj
+}
+
+func stringifyJSONScalar(v any) (string, bool) {
+	switch x := v.(type) {
+	case string:
+		return x, true
+	case json.Number:
+		return x.String(), true
+	case bool:
+		return strconv.FormatBool(x), true
+	default:
+		return "", false
+	}
+}
+
+func compareCollectionFieldValues(a, b any) int {
+	if an, ok1 := a.(json.Number); ok1 {
+		if bn, ok2 := b.(json.Number); ok2 {
+			if af, err1 := an.Float64(); err1 == nil {
+				if bf, err2 := bn.Float64(); err2 == nil {
+					return cmp.Compare(af, bf)
+				}
+			}
+		}
+	}
+	as, ok1 := stringifyJSONScalar(a)
+	bs, ok2 := stringifyJSONScalar(b)
+	switch {
+	case ok1 && ok2:
+		return strings.Compare(as, bs)
+	case ok1:
+		return -1
+	case ok2:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func renderCollectionItems(items []keyedProjectedRecord, q collectionQuery) ([]byte, int, error) {
+	if !q.active {
+		slices.SortFunc(items, func(a, b keyedProjectedRecord) int {
+			return strings.Compare(a.key, b.key)
+		})
+		var buf bytes.Buffer
+		buf.WriteByte('[')
+		for i, item := range items {
+			raw, err := item.rec.payload()
+			if err != nil {
+				return nil, 0, err
+			}
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			buf.Write(bytes.TrimSpace(raw))
+		}
+		buf.WriteByte(']')
+		return buf.Bytes(), len(items), nil
+	}
+
+	needFields := len(q.filters) > 0 || (q.sortField != "" && q.sortField != "$key")
+	matched := make([]decodedCollectionItem, 0, len(items))
+	for _, item := range items {
+		raw, err := item.rec.payload()
+		if err != nil {
+			return nil, 0, err
+		}
+		var fields map[string]any
+		if needFields {
+			fields = decodeTopLevelJSONFields(raw)
+		}
+		if len(q.filters) > 0 {
+			ok := true
+			for fk, allowed := range q.filters {
+				if fk == "$key" {
+					if !slices.Contains(allowed, item.key) {
+						ok = false
+						break
+					}
+					continue
+				}
+				val, exists := fields[fk]
+				if !exists {
+					ok = false
+					break
+				}
+				sv, scalar := stringifyJSONScalar(val)
+				if !scalar || !slices.Contains(allowed, sv) {
+					ok = false
+					break
+				}
+			}
+			if !ok {
+				continue
+			}
+		}
+		matched = append(matched, decodedCollectionItem{
+			key:    item.key,
+			raw:    bytes.TrimSpace(raw),
+			fields: fields,
+		})
+	}
+
+	slices.SortFunc(matched, func(a, b decodedCollectionItem) int {
+		var c int
+		if q.sortField != "" && q.sortField != "$key" {
+			c = compareCollectionFieldValues(a.fields[q.sortField], b.fields[q.sortField])
+		}
+		if c == 0 {
+			c = strings.Compare(a.key, b.key)
+		}
+		if q.sortDesc {
+			return -c
+		}
+		return c
+	})
+
+	if q.offset >= len(matched) {
+		matched = nil
+	} else if q.offset > 0 {
+		matched = matched[q.offset:]
+	}
+	if q.hasLimit && q.limit < len(matched) {
+		matched = matched[:q.limit]
+	}
+
+	var buf bytes.Buffer
+	buf.WriteByte('[')
+	for i, item := range matched {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		buf.Write(item.raw)
+	}
+	buf.WriteByte(']')
+	return buf.Bytes(), len(matched), nil
 }
 
 func evalReadModelKey(e apispec.Expr, r *http.Request, svc *service, pathParams map[string]string) (string, error) {

@@ -6,6 +6,8 @@ package conduktor
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -64,6 +66,7 @@ type Options struct {
 	Protect           bool
 	MaskFields        []string
 	MaskUsername      string
+	MaskVCluster      string
 }
 
 func (o Options) withDefaults() (Options, error) {
@@ -82,7 +85,10 @@ func (o Options) withDefaults() (Options, error) {
 	if o.ReplicationFactor == 0 {
 		o.ReplicationFactor = DefaultReplicationFactor
 	}
-	if strings.TrimSpace(o.MaskUsername) == "" {
+	if strings.TrimSpace(o.MaskVCluster) != "" {
+		o.MaskVCluster = strings.TrimSpace(o.MaskVCluster)
+		o.MaskUsername = strings.TrimSpace(o.MaskUsername)
+	} else if strings.TrimSpace(o.MaskUsername) == "" {
 		o.MaskUsername = DefaultMaskPrincipalUsername
 	}
 	if o.Partitions < 1 {
@@ -262,8 +268,26 @@ func Generate(opts Options, inputs ...ServiceInput) (*Bundle, error) {
 		return nil, err
 	}
 
+	type loadedService struct {
+		name    string
+		svc     *apispec.Service
+		info    openAPIInfo
+		derived []asyncapi.DerivedEvent
+	}
+
 	seenServices := map[string]bool{}
-	var resources []any
+	topicOwners := map[string]string{}
+	slugCounts := map[string]int{}
+	distinctTopicsForSlug := map[string]map[string]bool{}
+	loaded := make([]loadedService, 0, len(inputs))
+
+	claimTopic := func(topic, svcName string) error {
+		if prev, exists := topicOwners[topic]; exists && prev != svcName {
+			return fmt.Errorf("conduktor: topic %q is claimed by both service %q and service %q", topic, prev, svcName)
+		}
+		topicOwners[topic] = svcName
+		return nil
+	}
 
 	for _, in := range inputs {
 		if len(in.Raw) == 0 {
@@ -291,14 +315,89 @@ func Generate(opts Options, inputs ...ServiceInput) (*Bundle, error) {
 			return nil, err
 		}
 
-		svcResources, err := buildServiceResources(cfg, svc, oapiInfo, derived)
+		for _, internalTopic := range []string{
+			wire.CommandTopic(svcName),
+			wire.ResultTopic(svcName),
+			bridge.StateTopic(svcName),
+			bridge.LayoutTopic(svcName),
+			events.FailureTopic(svcName),
+			events.DedupTopic(svcName),
+		} {
+			if err := claimTopic(internalTopic, svcName); err != nil {
+				return nil, err
+			}
+		}
+		for _, ev := range derived {
+			if err := claimTopic(ev.Topic, svcName); err != nil {
+				return nil, err
+			}
+			base := slugify(ev.Topic)
+			if distinctTopicsForSlug[base] == nil {
+				distinctTopicsForSlug[base] = map[string]bool{}
+			}
+			if !distinctTopicsForSlug[base][ev.Topic] {
+				distinctTopicsForSlug[base][ev.Topic] = true
+				slugCounts[base]++
+			}
+		}
+
+		loaded = append(loaded, loadedService{
+			name:    svcName,
+			svc:     svc,
+			info:    oapiInfo,
+			derived: derived,
+		})
+	}
+
+	topicSlugs := map[string]string{}
+	for base, topics := range distinctTopicsForSlug {
+		for topic := range topics {
+			if slugCounts[base] > 1 {
+				sum := sha256.Sum256([]byte(topic))
+				topicSlugs[topic] = base + "-" + hex.EncodeToString(sum[:3])
+			} else {
+				topicSlugs[topic] = base
+			}
+		}
+	}
+
+	var resources []any
+	seenResources := map[string]bool{}
+	for _, ls := range loaded {
+		svcResources, err := buildServiceResources(cfg, ls.svc, ls.info, ls.derived, topicSlugs)
 		if err != nil {
 			return nil, err
 		}
-		resources = append(resources, svcResources...)
+		for _, res := range svcResources {
+			rk := resourceIdentityKey(res)
+			if seenResources[rk] {
+				return nil, fmt.Errorf("conduktor: duplicate generated resource %s", rk)
+			}
+			seenResources[rk] = true
+			resources = append(resources, res)
+		}
 	}
 
 	return &Bundle{Resources: resources}, nil
+}
+
+func resourceIdentityKey(res any) string {
+	switch r := res.(type) {
+	case ApplicationManifest:
+		return r.Kind + ":" + r.Metadata.Name
+	case ApplicationInstanceManifest:
+		return r.Kind + ":" + r.Metadata.Application + "/" + r.Metadata.Name
+	case TopicManifest:
+		return r.Kind + ":" + r.Metadata.Cluster + "/" + r.Metadata.Name
+	case InterceptorManifest:
+		scope := ""
+		if r.Metadata.Scope != nil {
+			scope = r.Metadata.Scope.VCluster + "/" + r.Metadata.Scope.Group + "/" + r.Metadata.Scope.Username
+		}
+		return r.Kind + ":" + scope + ":" + r.Metadata.Name
+	default:
+		return fmt.Sprintf("%T:%v", res, res)
+	}
 }
 
 type openAPIInfo struct {
@@ -331,7 +430,7 @@ func parseOpenAPIInfo(raw []byte) (openAPIInfo, error) {
 	}, nil
 }
 
-func buildServiceResources(cfg Options, svc *apispec.Service, info openAPIInfo, derived []asyncapi.DerivedEvent) ([]any, error) {
+func buildServiceResources(cfg Options, svc *apispec.Service, info openAPIInfo, derived []asyncapi.DerivedEvent, topicSlugs map[string]string) ([]any, error) {
 	name := svc.Name()
 	appName := name
 	appInstance := fmt.Sprintf("%s-%s", name, cfg.Environment)
@@ -545,8 +644,12 @@ func buildServiceResources(cfg Options, svc *apispec.Service, info openAPIInfo, 
 	// 3. Optional Conduktor Gateway Interceptors (-protect)
 	if cfg.Protect {
 		for _, topic := range eventTopics {
+			slug := topicSlugs[topic]
+			if slug == "" {
+				slug = slugify(topic)
+			}
 			evs := eventsByTopic[topic]
-			dqInterceptor, err := buildDataQualityInterceptor(topic, evs)
+			dqInterceptor, err := buildDataQualityInterceptor(topic, slug, evs)
 			if err != nil {
 				return nil, err
 			}
@@ -558,7 +661,7 @@ func buildServiceResources(cfg Options, svc *apispec.Service, info openAPIInfo, 
 			}
 			fields := DetectSensitiveFields(schemas, cfg.MaskFields)
 			if len(fields) > 0 {
-				out = append(out, buildMaskingInterceptor(topic, fields, cfg.MaskUsername))
+				out = append(out, buildMaskingInterceptor(topic, slug, fields, cfg.MaskUsername, cfg.MaskVCluster))
 			}
 		}
 	}
@@ -581,20 +684,26 @@ func buildApplicationDescription(svc *apispec.Service, info openAPIInfo, derived
 		fmt.Fprintf(&b, "%s\n", strings.Join(strings.Fields(info.Description), " "))
 	}
 
-	var mutations, reads []string
+	var mutations, reads, materializedReads []string
 	for _, op := range svc.Operations() {
 		label := fmt.Sprintf("%s %s", op.Method, op.PathTemplate)
 		if op.ID != "" {
 			label += fmt.Sprintf(" (%s)", op.ID)
 		}
-		if op.Transported() {
+		switch {
+		case op.Transported():
 			mutations = append(mutations, label)
-		} else {
+		case op.ReadModel != nil:
+			materializedReads = append(materializedReads, fmt.Sprintf("%s <- %s", label, op.ReadModel.Topic))
+		default:
 			reads = append(reads, label)
 		}
 	}
 	fmt.Fprintf(&b, "Routed HTTP mutations (%d): %s.\n", len(mutations), listOrNone(mutations))
 	fmt.Fprintf(&b, "Passthrough HTTP reads (%d): %s.\n", len(reads), listOrNone(reads))
+	if len(materializedReads) > 0 {
+		fmt.Fprintf(&b, "Materialized Kafka read-model GETs (%d): %s.\n", len(materializedReads), strings.Join(materializedReads, ", "))
+	}
 
 	if len(derived) == 0 {
 		b.WriteString("Derived CloudEvents (0): none declared.")
@@ -624,8 +733,10 @@ func buildEventTopicDescription(service, topic string, evs []asyncapi.DerivedEve
 	return strings.TrimRight(b.String(), "\n")
 }
 
-func buildDataQualityInterceptor(topic string, evs []asyncapi.DerivedEvent) (InterceptorManifest, error) {
-	slug := slugify(topic)
+func buildDataQualityInterceptor(topic, slug string, evs []asyncapi.DerivedEvent) (InterceptorManifest, error) {
+	if slug == "" {
+		slug = slugify(topic)
+	}
 	targetSchema := combinedTopicSchema(topic, evs)
 	schemaBytes, err := marshalIndentedJSON(targetSchema)
 	if err != nil {
@@ -678,36 +789,65 @@ func combinedTopicSchema(topic string, evs []asyncapi.DerivedEvent) *asyncapi.JS
 		return evs[0].PayloadSchema
 	}
 	branches := make([]*asyncapi.JSONSchema, 0, len(evs))
+	seenJSON := map[string]bool{}
 	for _, ev := range evs {
 		cp := *ev.PayloadSchema
 		cp.Schema = ""
 		cp.ID = ""
+		if raw, err := json.Marshal(cp); err == nil {
+			key := string(raw)
+			if seenJSON[key] {
+				continue
+			}
+			seenJSON[key] = true
+		}
 		branches = append(branches, &cp)
+	}
+	if len(branches) == 1 {
+		only := *branches[0]
+		only.Schema = asyncapi.SchemaDraft202012
+		only.ID = "urn:conduktor:hok:topic:" + topic
+		if only.Title == "" {
+			only.Title = topic + " derived events"
+		}
+		return &only
 	}
 	return &asyncapi.JSONSchema{
 		Schema:      asyncapi.SchemaDraft202012,
 		ID:          "urn:conduktor:hok:topic:" + topic,
 		Title:       topic + " derived events",
 		Description: fmt.Sprintf("Union of OpenAPI-derived domain event schemas published to %s.", topic),
-		OneOf:       branches,
+		AnyOf:       branches,
 	}
 }
 
-func buildMaskingInterceptor(topic string, fields []string, username string) InterceptorManifest {
-	slug := slugify(topic)
-	userSlug := slugify(username)
+func buildMaskingInterceptor(topic, slug string, fields []string, username, vcluster string) InterceptorManifest {
+	if slug == "" {
+		slug = slugify(topic)
+	}
+	targetLabel := username
+	targetSlug := slugify(username)
+	scope := &InterceptorScope{
+		VCluster: vcluster,
+		Username: username,
+	}
+	if vcluster != "" && username == "" {
+		targetLabel = "vcluster " + vcluster
+		targetSlug = slugify(vcluster)
+	} else if vcluster != "" && username != "" {
+		targetLabel = fmt.Sprintf("%s@%s", username, vcluster)
+		targetSlug = slugify(vcluster) + "-" + slugify(username)
+	}
 	anchoredTopic := "^" + regexp.QuoteMeta(topic) + "$"
 	return InterceptorManifest{
 		APIVersion: APIVersionGateway,
 		Kind:       KindInterceptor,
 		Metadata: InterceptorMetadata{
-			Name: fmt.Sprintf("hok-%s-masking-%s", slug, userSlug),
-			Scope: &InterceptorScope{
-				Username: username,
-			},
+			Name:  fmt.Sprintf("hok-%s-masking-%s", slug, targetSlug),
+			Scope: scope,
 		},
 		Spec: InterceptorSpec{
-			Comment:     fmt.Sprintf("Dynamically mask sensitive fields (%s) on %s during Fetch for %s", strings.Join(fields, ", "), topic, username),
+			Comment:     fmt.Sprintf("Dynamically mask sensitive fields (%s) on %s during Fetch for %s", strings.Join(fields, ", "), topic, targetLabel),
 			PluginClass: PluginFieldLevelDataMasking,
 			Priority:    100,
 			Config: FieldMaskingConfig{
@@ -748,6 +888,10 @@ func DetectSensitiveFields(schemas []*asyncapi.JSONSchema, extraFields []string)
 	return out
 }
 
+func schemaHasCompositeChildren(s *asyncapi.JSONSchema) bool {
+	return s != nil && (len(s.Properties) > 0 || len(s.OneOf) > 0 || len(s.AnyOf) > 0 || len(s.AllOf) > 0)
+}
+
 func collectSchemaSensitiveFields(s *asyncapi.JSONSchema, prefix string, out map[string]bool) {
 	if s == nil {
 		return
@@ -764,10 +908,10 @@ func collectSchemaSensitiveFields(s *asyncapi.JSONSchema, prefix string, out map
 			if prefix != "" {
 				path = prefix + "." + k
 			}
-			if prop != nil && len(prop.Properties) > 0 {
-				// Recurse into nested object fields; if none inside match and the
-				// parent object name itself is PII (e.g. "address"), mask its leaf
-				// properties so FieldLevelDataMaskingPlugin obfuscates every scalar.
+			if schemaHasCompositeChildren(prop) {
+				// Recurse into nested object / union fields; if none inside match
+				// and the parent field name itself is PII (e.g. "address"), mask
+				// its leaf properties so FieldLevelDataMaskingPlugin obfuscates every scalar.
 				before := len(out)
 				collectSchemaSensitiveFields(prop, path, out)
 				if isSensitiveFieldName(k, prop) && len(out) == before {
@@ -777,7 +921,7 @@ func collectSchemaSensitiveFields(s *asyncapi.JSONSchema, prefix string, out map
 			}
 			if prop != nil && prop.Items != nil {
 				itemPrefix := path + "[*]"
-				if len(prop.Items.Properties) > 0 {
+				if schemaHasCompositeChildren(prop.Items) {
 					collectSchemaSensitiveFields(prop.Items, itemPrefix, out)
 				} else if isSensitiveFieldName(k, prop.Items) {
 					out[path] = true
@@ -795,10 +939,20 @@ func collectSchemaSensitiveFields(s *asyncapi.JSONSchema, prefix string, out map
 	for _, branch := range s.AnyOf {
 		collectSchemaSensitiveFields(branch, prefix, out)
 	}
+	for _, branch := range s.AllOf {
+		collectSchemaSensitiveFields(branch, prefix, out)
+	}
 }
 
 func collectAllLeafFields(s *asyncapi.JSONSchema, prefix string, out map[string]bool) {
-	if s == nil || len(s.Properties) == 0 {
+	if s == nil {
+		if prefix != "" {
+			out[prefix] = true
+		}
+		return
+	}
+	hasBranches := len(s.OneOf) > 0 || len(s.AnyOf) > 0 || len(s.AllOf) > 0
+	if len(s.Properties) == 0 && !hasBranches {
 		if prefix != "" {
 			out[prefix] = true
 		}
@@ -809,11 +963,20 @@ func collectAllLeafFields(s *asyncapi.JSONSchema, prefix string, out map[string]
 		if prefix != "" {
 			path = prefix + "." + k
 		}
-		if prop != nil && len(prop.Properties) > 0 {
+		if schemaHasCompositeChildren(prop) {
 			collectAllLeafFields(prop, path, out)
 		} else {
 			out[path] = true
 		}
+	}
+	for _, branch := range s.OneOf {
+		collectAllLeafFields(branch, prefix, out)
+	}
+	for _, branch := range s.AnyOf {
+		collectAllLeafFields(branch, prefix, out)
+	}
+	for _, branch := range s.AllOf {
+		collectAllLeafFields(branch, prefix, out)
 	}
 }
 

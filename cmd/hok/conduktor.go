@@ -22,6 +22,8 @@ func cmdConduktor(args []string, stdout, stderr io.Writer) int {
 	rfFlag := fs.Int("replication-factor", conduktor.DefaultReplicationFactor, "replication factor for generated Kafka topics")
 	protectFlag := fs.Bool("protect", true, "also emit gateway/v2 Interceptor manifests for JSON Schema data quality and dynamic PII masking")
 	maskFieldsFlag := fs.String("mask-fields", "", "comma-separated extra event fields to mask (merged with auto-detected PII fields)")
+	maskUserFlag := fs.String("mask-username", "", "Gateway consumer principal username to target with PII masking (default \"ai-agent\" unless -mask-vcluster is set)")
+	maskVClusterFlag := fs.String("mask-vcluster", "", "optional Conduktor Gateway virtual cluster scope for PII masking interceptor")
 	outFlag := fs.String("out", "", "optional file path to write multi-document YAML output")
 	fs.Usage = func() {
 		fmt.Fprintln(fs.Output(), "Usage: hok conduktor [flags] <openapi.yaml>...")
@@ -33,6 +35,14 @@ func cmdConduktor(args []string, stdout, stderr io.Writer) int {
 	}
 	if fs.NArg() < 1 {
 		fs.Usage()
+		return exitUsage
+	}
+	if *partitionsFlag < 1 {
+		fmt.Fprintf(stderr, "hok conduktor: -partitions must be >= 1 (got %d)\n", *partitionsFlag)
+		return exitUsage
+	}
+	if *rfFlag < 1 {
+		fmt.Fprintf(stderr, "hok conduktor: -replication-factor must be >= 1 (got %d)\n", *rfFlag)
 		return exitUsage
 	}
 	if *serviceFlag != "" && fs.NArg() > 1 {
@@ -78,6 +88,8 @@ func cmdConduktor(args []string, stdout, stderr io.Writer) int {
 		ReplicationFactor: *rfFlag,
 		Protect:           *protectFlag,
 		MaskFields:        extraMaskFields,
+		MaskUsername:      *maskUserFlag,
+		MaskVCluster:      *maskVClusterFlag,
 	}, inputs...)
 	if err != nil {
 		fmt.Fprintf(stderr, "hok conduktor: %v\n", err)

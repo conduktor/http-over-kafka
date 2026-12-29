@@ -207,6 +207,8 @@ func (d *Deriver) Run(ctx context.Context) error {
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
 		kgo.FetchIsolationLevel(kgo.ReadCommitted()),
 		kgo.RequireStableFetchOffsets(),
+		kgo.MetadataMinAge(50*time.Millisecond),
+		kgo.MetadataMaxAge(2*time.Second),
 		// Partitions acquired may have been derived by another instance
 		// since the dedup set was loaded.
 		kgo.OnPartitionsAssigned(func(context.Context, *kgo.Client, map[string][]int32) { d.needLoad.Store(true) }),

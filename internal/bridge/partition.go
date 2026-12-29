@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -513,12 +514,19 @@ func (w *partition) open() (_ store, retErr error) {
 		}
 	}
 	highestCommitted := fence.Offset
+	currOps := w.b.transportedOps()
 	if g := w.b.layout.Genesis; g != "" && st.genesis != g {
-		genLast, err := w.genesisClaims(ctx, &st)
+		genLast, err := w.genesisClaims(ctx, &st, currOps)
 		if err != nil {
 			return store{}, fmt.Errorf("genesis scan: %w", err)
 		}
 		highestCommitted = max(highestCommitted, genLast)
+	} else if !slices.Equal(st.transportedOps, currOps) {
+		cutLast, err := w.cutoverClaims(ctx, &st, currOps)
+		if err != nil {
+			return store{}, fmt.Errorf("cutover scan: %w", err)
+		}
+		highestCommitted = max(highestCommitted, cutLast)
 	}
 	if st.disk != nil {
 		if err := st.disk.finishOpen(&st, highestCommitted); err != nil {
@@ -545,10 +553,10 @@ func (w *partition) open() (_ store, retErr error) {
 // then), and claims as "outcome unknown" each idempotency scope that now
 // belongs to this partition and has no entry. A retry of a key used before
 // the memory began thus gets "unknown" instead of executing B.
-func (w *partition) genesisClaims(ctx context.Context, st *store) (int64, error) {
+func (w *partition) genesisClaims(ctx context.Context, st *store, currOps []string) (int64, error) {
 	l := w.b.layout
 	claims := map[string]*entry{}
-	if err := w.scanObservedResults(ctx, st, claims); err != nil {
+	if err := w.scanObservedResults(ctx, st, claims, nil); err != nil {
 		return -1, err
 	}
 	offsets := map[int32]kgo.Offset{}
@@ -636,11 +644,15 @@ func (w *partition) genesisClaims(ctx context.Context, st *store) (int64, error)
 		}
 		last := i+256 >= len(keys)
 		if last {
+			or, err := stateRecord(w.b.cfg.Signer, w.b.stateTopic, w.id, keyTransportedOps, currOps)
+			if err != nil {
+				return -1, err
+			}
 			gr, err := stateRecord(w.b.cfg.Signer, w.b.stateTopic, w.id, keyGenesis, l.Genesis)
 			if err != nil {
 				return -1, err
 			}
-			recs = append(recs, gr)
+			recs = append(recs, or, gr)
 		}
 		if err := w.prod.BeginTransaction(); err != nil {
 			return -1, err
@@ -669,17 +681,107 @@ func (w *partition) genesisClaims(ctx context.Context, st *store) (int64, error)
 		st.entries[k] = e
 	}
 	st.genesis = l.Genesis
+	st.transportedOps = currOps
 	if st.disk != nil {
 		st.disk.noteReplayGenesis(l.Genesis)
+		st.disk.noteReplayOps(currOps)
 	}
 	w.b.log.Info("genesis claims written", "partition", w.id, "claims", len(claims), "genesis", l.Genesis)
 	return lastCommitted, nil
 }
 
-// scanObservedResults imports pre-genesis observed-result.v1 records from the
-// service's result topic into claims so an observe -> sync cutover replays
-// already-applied mutations instead of calling B again.
-func (w *partition) scanObservedResults(ctx context.Context, st *store, claims map[string]*entry) error {
+func newlyPromotedOps(prev, curr []string) map[string]bool {
+	var promoted map[string]bool
+	for _, op := range curr {
+		if !slices.Contains(prev, op) {
+			if promoted == nil {
+				promoted = map[string]bool{}
+			}
+			promoted[op] = true
+		}
+	}
+	return promoted
+}
+
+// cutoverClaims runs on an already-initialized service when one or more
+// operations transition from ModeObserve to ModeSync/ModeAsync ("warm
+// cutover"): it imports any authentic observed-result.v1 records within the
+// idempotency window for the newly promoted operations and records currOps
+// under keyTransportedOps before processing new commands.
+func (w *partition) cutoverClaims(ctx context.Context, st *store, currOps []string) (int64, error) {
+	promoted := newlyPromotedOps(st.transportedOps, currOps)
+	claims := map[string]*entry{}
+	if len(promoted) > 0 {
+		if err := w.scanObservedResults(ctx, st, claims, promoted); err != nil {
+			return -1, err
+		}
+	}
+	keys := make([]string, 0, len(claims))
+	for k := range claims {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	lastCommitted := int64(-1)
+	for i := 0; ; i += 256 {
+		var recs []*kgo.Record
+		for _, k := range keys[i:min(i+256, len(keys))] {
+			r, err := stateRecord(w.b.cfg.Signer, w.b.stateTopic, w.id, k, claims[k])
+			if err != nil {
+				return -1, err
+			}
+			recs = append(recs, r)
+		}
+		last := i+256 >= len(keys)
+		if last {
+			or, err := stateRecord(w.b.cfg.Signer, w.b.stateTopic, w.id, keyTransportedOps, currOps)
+			if err != nil {
+				return -1, err
+			}
+			recs = append(recs, or)
+		}
+		if err := w.prod.BeginTransaction(); err != nil {
+			return -1, err
+		}
+		if err := w.prod.ProduceSync(ctx, recs...).FirstErr(); err != nil {
+			w.abort()
+			return -1, err
+		}
+		if err := w.prod.EndTransaction(ctx, kgo.TryCommit); err != nil {
+			w.abort()
+			return -1, err
+		}
+		for _, r := range recs {
+			lastCommitted = max(lastCommitted, r.Offset)
+		}
+		if last {
+			break
+		}
+	}
+	for _, k := range keys {
+		e := claims[k]
+		if st.disk != nil {
+			if err := st.disk.offloadDuringReplay(k, e, false); err != nil {
+				return -1, err
+			}
+		}
+		st.entries[k] = e
+	}
+	st.transportedOps = currOps
+	if st.disk != nil {
+		st.disk.noteReplayOps(currOps)
+	}
+	if len(promoted) > 0 {
+		w.b.log.Info("observe->sync cutover claims written", "partition", w.id, "claims", len(claims), "promoted", len(promoted))
+	}
+	return lastCommitted, nil
+}
+
+// scanObservedResults imports observed-result.v1 records from the service's
+// result topic into claims so an observe -> sync cutover (cold or warm) replays
+// already-applied mutations instead of calling B again. When onlyOps is non-nil,
+// only observations belonging to operations in onlyOps are imported.
+func (w *partition) scanObservedResults(ctx context.Context, st *store, claims map[string]*entry, onlyOps map[string]bool) error {
 	if w.b.admin == nil {
 		return nil
 	}
@@ -763,6 +865,9 @@ func (w *partition) scanObservedResults(ctx context.Context, st *store, claims m
 			}
 			res, err := wire.DecodeObservedResult(r, trust)
 			if err != nil || res.Command.Service != w.b.cfg.Service || res.Command.IdempotencyKey == "" {
+				continue
+			}
+			if onlyOps != nil && !onlyOps[commandTransportKey(res.Command)] {
 				continue
 			}
 			key := res.Command.DedupKey()

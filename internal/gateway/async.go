@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/conduktor/http-over-kafka/internal/apispec"
@@ -21,7 +22,7 @@ import (
 )
 
 const (
-	defaultAsyncCacheSize = 16384
+	defaultAsyncCacheSize = 262144
 	defaultAsyncCacheTTL  = time.Hour
 	asyncRequestsPrefix   = "/_hok/requests/"
 
@@ -32,14 +33,14 @@ const (
 )
 
 func asyncStatusTopicDef() kafkaenv.Topic {
-	compact := "compact"
+	policy := "compact,delete"
 	retention := "86400000"
 	maxBytes := strconv.Itoa(kafkaenv.MaxMessageBytes)
 	return kafkaenv.Topic{
 		Name:       asyncStatusTopic,
 		Partitions: 1,
 		Configs: map[string]*string{
-			"cleanup.policy":    &compact,
+			"cleanup.policy":    &policy,
 			"retention.ms":      &retention,
 			"max.message.bytes": &maxBytes,
 		},
@@ -79,6 +80,7 @@ type asyncCache struct {
 	ttl     time.Duration
 	lru     *list.List // front = most recent; Value is *asyncItem
 	byID    map[string]*list.Element
+	evicted atomic.Int64
 }
 
 type asyncItem struct {
@@ -115,10 +117,7 @@ func (c *asyncCache) recordAccepted(callerApp string, st AsyncStatus, now time.T
 		return
 	}
 	if c.lru.Len() >= c.maxSize {
-		back := c.lru.Back()
-		if back != nil {
-			c.removeElementLocked(back)
-		}
+		c.evictOneLocked(now)
 	}
 	el := c.lru.PushFront(&asyncItem{
 		id:    st.RequestID,
@@ -158,9 +157,7 @@ func (c *asyncCache) applyReplicated(ar asyncStatusRecord, now time.Time) {
 		return
 	}
 	if c.lru.Len() >= c.maxSize {
-		if back := c.lru.Back(); back != nil {
-			c.removeElementLocked(back)
-		}
+		c.evictOneLocked(now)
 	}
 	el := c.lru.PushFront(&asyncItem{
 		id:    ar.Status.RequestID,
@@ -267,10 +264,35 @@ func (c *asyncCache) pruneExpiredLocked(now time.Time) {
 	}
 }
 
+func (c *asyncCache) evictOneLocked(now time.Time) {
+	// Prefer evicting an older "completed" entry before an in-flight "accepted" entry.
+	for el := c.lru.Back(); el != nil; el = el.Prev() {
+		it := el.Value.(*asyncItem)
+		if it.entry.status.Status == "completed" {
+			if now.Before(it.entry.evictAt) {
+				c.evicted.Add(1)
+			}
+			c.removeElementLocked(el)
+			return
+		}
+	}
+	if back := c.lru.Back(); back != nil {
+		it := back.Value.(*asyncItem)
+		if now.Before(it.entry.evictAt) {
+			c.evicted.Add(1)
+		}
+		c.removeElementLocked(back)
+	}
+}
+
 func (c *asyncCache) removeElementLocked(el *list.Element) {
 	it := c.lru.Remove(el).(*asyncItem)
 	delete(c.byID, it.id)
 }
+
+// AsyncCacheEvictions counts live in-memory async status entries evicted by
+// LRU capacity; evicted entries remain queryable via http.async-status within TTL.
+func (g *Gateway) AsyncCacheEvictions() int64 { return g.asyncStatuses.evicted.Load() }
 
 func (g *Gateway) encodeAsyncStatus(ar asyncStatusRecord) (*kgo.Record, error) {
 	value, err := json.Marshal(ar)
@@ -749,6 +771,9 @@ func (g *Gateway) serveAsyncStatus(w http.ResponseWriter, r *http.Request, reque
 	if !found && g.hasAsync {
 		g.waitAsyncCatchUp(r.Context())
 		entry, found = g.asyncStatuses.get(targetID, time.Now())
+		if !found && g.asyncStatuses.evicted.Load() > 0 {
+			entry, found = g.lookupAsyncStatusFromKafka(r.Context(), targetID)
+		}
 	}
 	if !found || entry.callerApp != caller.Application {
 		writeProblem(w, requestID, http.StatusNotFound, ProblemNoOperation, "No such request", "async request not found")
@@ -766,4 +791,93 @@ func (g *Gateway) serveAsyncStatus(w http.ResponseWriter, r *http.Request, reque
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(body)
 	}
+}
+
+// lookupAsyncStatusFromKafka is a bounded fallback used only when the bounded
+// in-memory LRU cache has evicted live entries under extreme volume (>maxSize
+// active async requests within TTL). It scans http.async-status up to its
+// current high watermark for targetID and re-caches the verified record.
+func (g *Gateway) lookupAsyncStatusFromKafka(ctx context.Context, targetID string) (asyncEntry, bool) {
+	producer := g.producer.Load()
+	if producer == nil {
+		return asyncEntry{}, false
+	}
+	qctx, cancel := context.WithTimeout(ctx, min(g.cfg.Timeout, 5*time.Second))
+	defer cancel()
+
+	adm := kadm.NewClient(producer)
+	starts, err := adm.ListStartOffsets(qctx, asyncStatusTopic)
+	if err != nil {
+		return asyncEntry{}, false
+	}
+	ends, err := adm.ListEndOffsets(qctx, asyncStatusTopic)
+	if err != nil {
+		return asyncEntry{}, false
+	}
+	so, ok1 := starts.Lookup(asyncStatusTopic, 0)
+	eo, ok2 := ends.Lookup(asyncStatusTopic, 0)
+	if !ok1 || !ok2 || so.Err != nil || eo.Err != nil || so.Offset >= eo.Offset {
+		return asyncEntry{}, false
+	}
+
+	cl, err := kgo.NewClient(kafkaenv.ClientOpts(g.cfg.Brokers,
+		kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{
+			asyncStatusTopic: {0: kgo.NewOffset().At(so.Offset)},
+		}),
+		kgo.FetchIsolationLevel(kgo.ReadCommitted()),
+		kgo.KeepControlRecords(),
+	)...)
+	if err != nil {
+		return asyncEntry{}, false
+	}
+	defer cl.Close()
+
+	var latest *asyncStatusRecord
+	for pos := so.Offset; pos < eo.Offset; {
+		fs := cl.PollFetches(qctx)
+		if qctx.Err() != nil || fs.Err() != nil {
+			break
+		}
+		fs.EachPartition(func(fp kgo.FetchTopicPartition) {
+			if fp.LogStartOffset > pos {
+				pos = fp.LogStartOffset
+			}
+			for _, rec := range fp.Records {
+				if rec.Offset+1 > pos {
+					pos = rec.Offset + 1
+				}
+				if rec.Offset >= eo.Offset || rec.Attrs.IsControl() || string(rec.Key) != targetID {
+					continue
+				}
+				ar, err := g.decodeAsyncStatus(rec)
+				if err != nil {
+					continue
+				}
+				if _, serves := g.services[ar.Status.Service]; !serves {
+					continue
+				}
+				if latest == nil || latest.Status.Status != "completed" || ar.Status.Status == "completed" {
+					cp := ar
+					latest = &cp
+				}
+			}
+		})
+	}
+	if latest == nil {
+		return asyncEntry{}, false
+	}
+	now := time.Now()
+	updatedAt := latest.UpdatedAt
+	if updatedAt.IsZero() || updatedAt.After(now) {
+		updatedAt = now
+	}
+	if now.After(updatedAt.Add(g.asyncStatuses.ttl)) {
+		return asyncEntry{}, false
+	}
+	g.asyncStatuses.applyReplicated(*latest, now)
+	return asyncEntry{
+		callerApp: latest.CallerApp,
+		status:    latest.Status,
+		evictAt:   updatedAt.Add(g.asyncStatuses.ttl),
+	}, true
 }
