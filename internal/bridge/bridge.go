@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +27,7 @@ import (
 	"github.com/conduktor/http-over-kafka/internal/apispec"
 	"github.com/conduktor/http-over-kafka/internal/identity"
 	"github.com/conduktor/http-over-kafka/internal/kafkaenv"
+	"github.com/conduktor/http-over-kafka/internal/telemetry"
 	"github.com/conduktor/http-over-kafka/internal/wire"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
@@ -82,6 +84,10 @@ type Config struct {
 	Log   *slog.Logger
 	Now   func() time.Time
 	Hooks Hooks
+	// Metrics and Tracer are optional; nil uses telemetry.DefaultRegistry()
+	// and telemetry.TracerFromEnv("hok-bridge." + Service).
+	Metrics *telemetry.Registry
+	Tracer  *telemetry.Tracer
 }
 
 // Hooks are observation points for tests (crash injection, timings). They
@@ -174,8 +180,48 @@ type Bridge struct {
 	replyMu     sync.Mutex
 	replyTopics map[string]bool
 
-	dropped atomic.Int64
-	replays atomic.Int64
+	metrics    bridgeMetrics
+	tracer     *telemetry.Tracer
+	ownsTracer bool
+
+	connected atomic.Bool
+	dropped   atomic.Int64
+	replays   atomic.Int64
+}
+
+type bridgeMetrics struct {
+	reg           *telemetry.Registry
+	commands      *telemetry.CounterVec
+	replays       *telemetry.Counter
+	dropped       *telemetry.Counter
+	phaseStarted  *telemetry.Histogram
+	phaseUpstream *telemetry.Histogram
+	phaseComplete *telemetry.Histogram
+	phaseTotal    *telemetry.Histogram
+	dedupEntries  *telemetry.GaugeVec
+}
+
+func newBridgeMetrics(reg *telemetry.Registry, service string) bridgeMetrics {
+	if reg == nil {
+		reg = telemetry.DefaultRegistry()
+	}
+	svcLabel := telemetry.Labels{"service": service}
+	phases := reg.Histogram(
+		"hok_bridge_phase_duration_seconds",
+		"Bridge command processing phase duration in seconds.",
+		telemetry.DefaultLatencyBuckets,
+	)
+	return bridgeMetrics{
+		reg:           reg,
+		commands:      reg.Counter("hok_bridge_commands_total", "Commands settled by the bridge by service and outcome."),
+		replays:       reg.Counter("hok_bridge_replays_total", "Idempotent retries answered from the dedup store without calling upstream.").With(svcLabel),
+		dropped:       reg.Counter("hok_bridge_dropped_total", "Commands dropped without reply or result.").With(svcLabel),
+		phaseStarted:  phases.With(telemetry.Labels{"service": service, "phase": "started"}),
+		phaseUpstream: phases.With(telemetry.Labels{"service": service, "phase": "upstream"}),
+		phaseComplete: phases.With(telemetry.Labels{"service": service, "phase": "complete"}),
+		phaseTotal:    phases.With(telemetry.Labels{"service": service, "phase": "total"}),
+		dedupEntries:  reg.Gauge("hok_bridge_dedup_entries", "Current in-memory dedup store entries across assigned partitions."),
+	}
 }
 
 func New(cfg Config) (*Bridge, error) {
@@ -228,6 +274,12 @@ func New(cfg Config) (*Bridge, error) {
 	}
 	up.spec, up.creds = cfg.Spec, cfg.Credentials
 	cmdTopic := wire.CommandTopic(cfg.Service)
+	tracer := cfg.Tracer
+	ownsTracer := false
+	if tracer == nil {
+		tracer = telemetry.TracerFromEnv("hok-bridge." + cfg.Service)
+		ownsTracer = tracer != nil
+	}
 	return &Bridge{
 		cfg:        cfg,
 		log:        cfg.Log.With("service", cfg.Service, "instance", cfg.Instance),
@@ -240,6 +292,9 @@ func New(cfg Config) (*Bridge, error) {
 		hasher:      kgo.StickyKeyPartitioner(nil).ForTopic(cmdTopic),
 		workers:     map[int32]*partition{},
 		replyTopics: map[string]bool{},
+		metrics:     newBridgeMetrics(cfg.Metrics, cfg.Service),
+		tracer:      tracer,
+		ownsTracer:  ownsTracer,
 	}, nil
 }
 
@@ -247,6 +302,44 @@ func (b *Bridge) now() time.Time { return b.cfg.Now() }
 
 // Dropped counts commands refused as not authentic (no reply, no result).
 func (b *Bridge) Dropped() int64 { return b.dropped.Load() }
+
+// Replays counts idempotent retries answered from the dedup store.
+func (b *Bridge) Replays() int64 { return b.replays.Load() }
+
+// Connected reports whether the bridge has verified its topics and opened its consumer.
+func (b *Bridge) Connected() bool { return b.connected.Load() }
+
+// AssignedPartitions returns the number of command partitions currently assigned to this instance.
+func (b *Bridge) AssignedPartitions() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.workers)
+}
+
+// Ready reports whether at least one partition is assigned or the consumer is connected.
+func (b *Bridge) Ready() bool {
+	return b.AssignedPartitions() > 0 || b.connected.Load()
+}
+
+// DedupEntries returns the total number of in-memory dedup entries across assigned partitions.
+func (b *Bridge) DedupEntries() int {
+	b.mu.Lock()
+	ws := make([]*partition, 0, len(b.workers))
+	for _, w := range b.workers {
+		ws = append(ws, w)
+	}
+	b.mu.Unlock()
+	total := 0
+	for _, w := range ws {
+		w.mu.Lock()
+		total += len(w.st.entries)
+		w.mu.Unlock()
+	}
+	return total
+}
+
+// MetricsHandler returns an http.Handler serving the bridge's Prometheus registry.
+func (b *Bridge) MetricsHandler() http.Handler { return b.metrics.reg.Handler() }
 
 // beforeMemory reports whether the record predates the dedup state.
 func (b *Bridge) beforeMemory(rec *kgo.Record) bool {
@@ -266,6 +359,18 @@ func (b *Bridge) expectedPartition(key []byte) int32 {
 
 // Run consumes until ctx ends, then hands its partitions over cleanly.
 func (b *Bridge) Run(ctx context.Context) error {
+	unregGauge := b.metrics.dedupEntries.Func(telemetry.Labels{"service": b.cfg.Service}, func() float64 {
+		return float64(b.DedupEntries())
+	})
+	defer unregGauge()
+	if b.ownsTracer && b.tracer != nil {
+		defer func() {
+			sctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = b.tracer.Shutdown(sctx)
+		}()
+	}
+
 	base, err := kgo.NewClient(kafkaenv.ClientOpts(b.cfg.Brokers)...)
 	if err != nil {
 		return err
@@ -310,6 +415,8 @@ func (b *Bridge) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	b.connected.Store(true)
+	defer b.connected.Store(false)
 	b.log.Info("bridge consuming", "topic", b.cmdTopic, "partitions", b.partitions, "upstream", b.cfg.Upstream)
 
 	for {

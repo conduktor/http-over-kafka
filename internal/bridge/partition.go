@@ -12,6 +12,7 @@ import (
 
 	"github.com/conduktor/http-over-kafka/internal/apispec"
 	"github.com/conduktor/http-over-kafka/internal/kafkaenv"
+	"github.com/conduktor/http-over-kafka/internal/telemetry"
 	"github.com/conduktor/http-over-kafka/internal/wire"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
@@ -512,8 +513,12 @@ func (w *partition) genesisClaims(ctx context.Context, st *store) error {
 				}
 				resp := wire.FaultResponse(cmd.RequestID, wire.FaultOutcomeUnknown,
 					"this Idempotency-Key was used before the bridge's dedup memory began; its outcome is unknown and it is not executed again")
-				claims[key] = &entry{RequestID: cmd.RequestID, Fingerprint: cmd.Fingerprint(), Phase: done, Outcome: wire.OutcomeUnknown,
-					Response: &resp, Unanswered: true, PurgeAfter: cmd.IssuedAt.Add(w.b.idemWindow()).UTC()}
+				ce := &entry{RequestID: cmd.RequestID, Fingerprint: cmd.Fingerprint(), Phase: done, Outcome: wire.OutcomeUnknown,
+					Unanswered: true, PurgeAfter: cmd.IssuedAt.Add(w.b.idemWindow()).UTC()}
+				if err := ce.setResponse(resp); err != nil {
+					return err
+				}
+				claims[key] = ce
 			}
 		}
 	}
@@ -713,6 +718,7 @@ func (w *partition) process(l *lane, rec *kgo.Record, g uint64) error {
 	if want := w.b.expectedPartition(rec.Key); want != rec.Partition {
 		w.b.log.Error("command on the wrong partition dropped: retries of its scope could run concurrently elsewhere",
 			"partition", rec.Partition, "want", want, "offset", rec.Offset, "key", string(rec.Key))
+		w.b.metrics.dropped.Inc()
 		return nil
 	}
 	cmd, verr := w.b.verifier.Verify(rec)
@@ -720,6 +726,7 @@ func (w *partition) process(l *lane, rec *kgo.Record, g uint64) error {
 		// ReplyTo is untrusted: no reply, no result, B not called.
 		w.b.log.Warn("command not authentic, dropped", "partition", rec.Partition, "offset", rec.Offset, "err", verr)
 		w.b.dropped.Add(1)
+		w.b.metrics.dropped.Inc()
 		return nil
 	}
 	if w.entry(answeredKey(cmd.RequestID)) != nil {
@@ -787,7 +794,7 @@ func (w *partition) process(l *lane, rec *kgo.Record, g uint64) error {
 				"this Idempotency-Key was first used with a different request (method, path, query, content-type or body)"), false, g)
 		}
 		if e.claims(op.Replayable()) {
-			if e.Phase == done && e.Response != nil {
+			if e.Phase == done && e.hasResponse() {
 				return w.replay(rec, cmd, e, g)
 			}
 			// Unreachable: the lane is sequential, the original's record
@@ -813,12 +820,22 @@ func (w *partition) process(l *lane, rec *kgo.Record, g uint64) error {
 }
 
 func (w *partition) execute(rec *kgo.Record, cmd wire.Command, op *apispec.Operation, cur *attempt, g uint64) error {
+	execSpan := w.b.tracer.Start(cmd.TraceParent, "bridge.execute", telemetry.SpanKindConsumer)
+	execSpan.SetString("hok.service", w.b.cfg.Service)
+	execSpan.SetString("hok.request_id", cmd.RequestID)
+	execSpan.SetString("hok.operation_id", op.ID)
+	execSpan.SetString("http.request.method", cmd.Method)
+	execSpan.SetInt("messaging.kafka.partition", int64(rec.Partition))
+	execSpan.SetInt("messaging.kafka.offset", rec.Offset)
+	defer execSpan.End()
+
 	t := Timing{RequestID: cmd.RequestID, OperationID: op.ID}
 	t0 := time.Now()
 	key := cmd.DedupKey()
 	if e := w.entry(key); !op.Replayable() && (e == nil || e.Attempt != cur.id) {
 		e := &entry{RequestID: cmd.RequestID, Fingerprint: cmd.Fingerprint(), Phase: started, Attempt: cur.id, PurgeAfter: w.purgeAfter(cmd)}
 		if err := w.submit(&commitReq{gen: g, requestID: cmd.RequestID, writes: map[string]*entry{key: e}, offset: -1}); err != nil {
+			execSpan.SetError(err.Error())
 			return fmt.Errorf("commit started: %w", err)
 		}
 		w.b.cfg.Hooks.afterStarted(cmd.RequestID)
@@ -829,7 +846,19 @@ func (w *partition) execute(rec *kgo.Record, cmd wire.Command, op *apispec.Opera
 	var resp wire.Response
 	for try := 1; ; try++ {
 		cur.called = true
+		upSpan := w.b.tracer.StartChild(execSpan, cmd.TraceParent, "bridge.upstream", telemetry.SpanKindClient)
+		upSpan.SetString("hok.service", w.b.cfg.Service)
+		upSpan.SetString("hok.request_id", cmd.RequestID)
+		upSpan.SetString("hok.operation_id", op.ID)
+		upSpan.SetString("http.request.method", cmd.Method)
+		upSpan.SetString("url.path", cmd.Path)
+		upSpan.SetInt("hok.attempt", int64(try))
 		resp = w.b.up.call(w.ctx, cmd, op)
+		upSpan.SetInt("http.response.status_code", int64(resp.Status))
+		if resp.Fault != "" {
+			upSpan.SetError(string(resp.Fault))
+		}
+		upSpan.End()
 		if resp.Fault != wire.FaultOutcomeUnknown || !op.Replayable() || try >= w.b.cfg.ReplayAttempts || w.ctx.Err() != nil {
 			break
 		}
@@ -841,10 +870,19 @@ func (w *partition) execute(rec *kgo.Record, cmd wire.Command, op *apispec.Opera
 
 	t2 := time.Now()
 	if err := w.complete(rec, cmd, resp, true, g); err != nil {
+		execSpan.SetError(err.Error())
 		return err
 	}
 	t.Complete = time.Since(t2)
 	t.Total = time.Since(t0)
+	execSpan.SetInt("http.response.status_code", int64(resp.Status))
+	if resp.Fault != "" {
+		execSpan.SetError(string(resp.Fault))
+	}
+	w.b.metrics.phaseStarted.ObserveDuration(t.Started)
+	w.b.metrics.phaseUpstream.ObserveDuration(t.Upstream)
+	w.b.metrics.phaseComplete.ObserveDuration(t.Complete)
+	w.b.metrics.phaseTotal.ObserveDuration(t.Total)
 	w.b.cfg.Hooks.onTiming(t)
 	return nil
 }
@@ -870,28 +908,41 @@ func (w *partition) complete(rec *kgo.Record, cmd wire.Command, resp wire.Respon
 	if ownEntry {
 		key = cmd.DedupKey()
 		if cmd.IdempotencyKey != "" {
-			e.Response = &resp
+			if err := e.setResponse(resp); err != nil {
+				return fmt.Errorf("compress response: %w", err)
+			}
 		}
 	} else {
 		e.PurgeAfter = cmd.ExpiresAt.Add(2 * w.b.cfg.ClockSkew).UTC()
 	}
-	return w.submit(&commitReq{gen: g, requestID: cmd.RequestID, out: out, writes: map[string]*entry{key: e}, offset: rec.Offset})
+	if err := w.submit(&commitReq{gen: g, requestID: cmd.RequestID, out: out, writes: map[string]*entry{key: e}, offset: rec.Offset}); err != nil {
+		return err
+	}
+	w.b.metrics.commands.Inc(telemetry.Labels{"service": w.b.cfg.Service, "outcome": string(res.Outcome)})
+	return nil
 }
 
 // replay answers an idempotent retry with the stored outcome. B is not called
 // and no Result is produced: the original already has one.
 func (w *partition) replay(rec *kgo.Record, cmd wire.Command, e *entry, g uint64) error {
-	resp := *e.Response
+	resp, err := e.response()
+	if err != nil {
+		return fmt.Errorf("replay %s: %w", cmd.RequestID, err)
+	}
 	resp.RequestID = cmd.RequestID
 	resp.ReplayOf = e.RequestID
 	var out []*kgo.Record
 	if r, ok := w.responseRecord(resp, cmd.ReplyTo); ok {
 		out = append(out, r)
 	}
-	w.b.replays.Add(1)
 	marker := &entry{RequestID: cmd.RequestID, Fingerprint: cmd.Fingerprint(), Phase: done, Outcome: e.Outcome,
 		PurgeAfter: cmd.ExpiresAt.Add(2 * w.b.cfg.ClockSkew).UTC()}
-	return w.submit(&commitReq{gen: g, requestID: cmd.RequestID, out: out, writes: map[string]*entry{answeredKey(cmd.RequestID): marker}, offset: rec.Offset})
+	if err := w.submit(&commitReq{gen: g, requestID: cmd.RequestID, out: out, writes: map[string]*entry{answeredKey(cmd.RequestID): marker}, offset: rec.Offset}); err != nil {
+		return err
+	}
+	w.b.replays.Add(1)
+	w.b.metrics.replays.Inc()
+	return nil
 }
 
 func (w *partition) responseRecord(resp wire.Response, replyTo string) (*kgo.Record, bool) {

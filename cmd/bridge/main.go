@@ -16,6 +16,7 @@
 //	HOK_UPSTREAM_TIMEOUT       one call to the service; past it the outcome is unknown (default 15s)
 //	HOK_IDEMPOTENCY_RETENTION  how long a keyed outcome stays replayable (default 24h)
 //	HOK_SESSION_TIMEOUT        how long a dead bridge's partitions stay frozen (default 10s)
+//	HOK_ADMIN_ADDR             optional: /healthz, /readyz and /metrics listen address (e.g. :9081)
 package main
 
 import (
@@ -24,6 +25,7 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -57,7 +59,63 @@ func run() error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	return b.Run(ctx)
+
+	adminAddr := os.Getenv("HOK_ADMIN_ADDR")
+	if adminAddr == "" {
+		return b.Run(ctx)
+	}
+
+	runCtx, stopRun := context.WithCancel(context.Background())
+	defer stopRun()
+	runErr := make(chan error, 1)
+	go func() { runErr <- b.Run(runCtx) }()
+
+	admin := &http.Server{
+		Addr:              adminAddr,
+		Handler:           adminHandler(b),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	adminErr := make(chan error, 1)
+	go func() { adminErr <- admin.ListenAndServe() }()
+	logger.Info("bridge admin listening", "admin", adminAddr, "service", cfg.Service, "instance", cfg.Instance)
+
+	select {
+	case <-ctx.Done():
+	case err := <-adminErr:
+		stopRun()
+		<-runErr
+		return err
+	case err := <-runErr:
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = admin.Shutdown(shutdownCtx)
+		return err
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	aerr := admin.Shutdown(shutdownCtx)
+	stopRun()
+	rerr := <-runErr
+	return errors.Join(aerr, rerr)
+}
+
+func adminHandler(b *bridge.Bridge) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok\n"))
+	})
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
+		if !b.Ready() {
+			http.Error(w, "bridge not ready", http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprintf(w, "ready, %d partitions assigned, %d dedup entries, %d replays, %d dropped\n",
+			b.AssignedPartitions(), b.DedupEntries(), b.Replays(), b.Dropped())
+	})
+	mux.Handle("GET /metrics", b.MetricsHandler())
+	return mux
 }
 
 func config(logger *slog.Logger) (bridge.Config, error) {

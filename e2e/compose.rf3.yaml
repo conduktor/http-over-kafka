@@ -1,0 +1,70 @@
+# 3-broker KRaft cluster (RF=3, min.insync.replicas=2) for multi-broker
+# durability, leader-failover resilience, and latency benchmarking.
+# Isolated host ports (29091..29093) and project name so it never collides with
+# ../compose.yaml (:9092) or ./compose.yaml (:19092).
+name: hok-rf3
+
+x-kafka-common: &kafka-common
+  image: apache/kafka:3.9.1
+  environment: &kafka-env
+    CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
+    KAFKA_PROCESS_ROLES: broker,controller
+    KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: HOST:PLAINTEXT,DOCKER:PLAINTEXT,CONTROLLER:PLAINTEXT
+    KAFKA_INTER_BROKER_LISTENER_NAME: DOCKER
+    KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+    KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-1:9093,2@kafka-2:9093,3@kafka-3:9093
+    KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+    KAFKA_MIN_INSYNC_REPLICAS: 2
+    KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+    KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+    KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+    KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    KAFKA_BROKER_SESSION_TIMEOUT_MS: 4000
+    KAFKA_BROKER_HEARTBEAT_INTERVAL_MS: 1000
+    KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+
+services:
+  kafka-1:
+    <<: *kafka-common
+    container_name: hok-rf3-kafka-1
+    ports: ["29091:29091"]
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 1
+      KAFKA_LISTENERS: HOST://:29091,DOCKER://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: HOST://localhost:29091,DOCKER://kafka-1:9092
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-broker-api-versions.sh", "--bootstrap-server", "localhost:29091"]
+      interval: 2s
+      timeout: 10s
+      retries: 30
+
+  kafka-2:
+    <<: *kafka-common
+    container_name: hok-rf3-kafka-2
+    ports: ["29092:29092"]
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 2
+      KAFKA_LISTENERS: HOST://:29092,DOCKER://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: HOST://localhost:29092,DOCKER://kafka-2:9092
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-broker-api-versions.sh", "--bootstrap-server", "localhost:29092"]
+      interval: 2s
+      timeout: 10s
+      retries: 30
+
+  kafka-3:
+    <<: *kafka-common
+    container_name: hok-rf3-kafka-3
+    ports: ["29093:29093"]
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 3
+      KAFKA_LISTENERS: HOST://:29093,DOCKER://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: HOST://localhost:29093,DOCKER://kafka-3:9092
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-broker-api-versions.sh", "--bootstrap-server", "localhost:29093"]
+      interval: 2s
+      timeout: 10s
+      retries: 30
