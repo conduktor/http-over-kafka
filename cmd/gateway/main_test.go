@@ -43,9 +43,12 @@ func TestGatewayEnvConfigModesAndPassthrough(t *testing.T) {
 		t.Setenv("HOK_DEFAULT_MODE", "observe")
 		t.Setenv("HOK_PASSTHROUGH_UNDECLARED", "true")
 
-		cfg, err := config(logger)
+		cfg, specFiles, _, watchInterval, err := config(logger)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if len(specFiles) != 0 || watchInterval != apispec.DefaultSpecWatchInterval {
+			t.Fatalf("specFiles=%v watchInterval=%s", specFiles, watchInterval)
 		}
 		if len(cfg.Services) != 1 || !cfg.Services[0].PassthroughUndeclared {
 			t.Fatalf("PassthroughUndeclared not set: %+v", cfg.Services)
@@ -72,15 +75,20 @@ paths:
       operationId: purgeOrders
       responses: { "204": { description: purged } }
 `)
-		if err := os.WriteFile(filepath.Join(dir, "orders.openapi.yaml"), yaml, 0o600); err != nil {
+		specPath := filepath.Join(dir, "orders.openapi.yaml")
+		if err := os.WriteFile(specPath, yaml, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("HOK_SPEC_DIR", dir)
 		t.Setenv("HOK_DEFAULT_MODE", "observe")
+		t.Setenv("HOK_SPEC_WATCH_INTERVAL", "500ms")
 
-		cfg, err := config(logger)
+		cfg, specFiles, _, watchInterval, err := config(logger)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if specFiles["orders"] != specPath || watchInterval.String() != "500ms" {
+			t.Fatalf("specFiles=%v watchInterval=%s", specFiles, watchInterval)
 		}
 		create, _ := cfg.Services[0].Spec.Operation("createOrder")
 		purge, _ := cfg.Services[0].Spec.Operation("purgeOrders")
@@ -92,14 +100,20 @@ paths:
 	t.Run("invalid env values rejected", func(t *testing.T) {
 		setBaseEnv(t)
 		t.Setenv("HOK_DEFAULT_MODE", "invalid")
-		if _, err := config(logger); err == nil {
+		if _, _, _, _, err := config(logger); err == nil {
 			t.Fatal("invalid HOK_DEFAULT_MODE accepted")
 		}
 
 		setBaseEnv(t)
 		t.Setenv("HOK_PASSTHROUGH_UNDECLARED", "maybe")
-		if _, err := config(logger); err == nil {
+		if _, _, _, _, err := config(logger); err == nil {
 			t.Fatal("invalid HOK_PASSTHROUGH_UNDECLARED accepted")
+		}
+
+		setBaseEnv(t)
+		t.Setenv("HOK_SPEC_WATCH_INTERVAL", "not-a-duration")
+		if _, _, _, _, err := config(logger); err == nil {
+			t.Fatal("invalid HOK_SPEC_WATCH_INTERVAL accepted")
 		}
 	})
 }

@@ -62,8 +62,11 @@ func main() {
 }
 
 func run() error {
-	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
-	cfg, err := config(logger)
+	logger, err := telemetry.LoggerFromEnv()
+	if err != nil {
+		return err
+	}
+	cfg, specFiles, loadOpts, watchInterval, err := config(logger)
 	if err != nil {
 		return err
 	}
@@ -79,6 +82,22 @@ func run() error {
 	defer stopKafka()
 	runErr := make(chan error, 1)
 	go func() { runErr <- g.Run(kafkaCtx) }()
+
+	if len(specFiles) > 0 {
+		hupCh := make(chan os.Signal, 1)
+		signal.Notify(hupCh, syscall.SIGHUP)
+		defer signal.Stop(hupCh)
+		go apispec.WatchFiles(kafkaCtx, apispec.WatchConfig{
+			Files:       specFiles,
+			LoadOptions: loadOpts,
+			Interval:    watchInterval,
+			SignalCh:    hupCh,
+			Logger:      logger,
+			Apply: func(svcName string, newSpec *apispec.Service, _ []byte) error {
+				return g.UpdateServiceSpec(svcName, newSpec)
+			},
+		})
+	}
 
 	srv := &http.Server{
 		Addr:              envOr("ADDR", ":8080"),
@@ -138,7 +157,7 @@ func adminHandler(g *gateway.Gateway) http.Handler {
 	return mux
 }
 
-func config(logger *slog.Logger) (gateway.Config, error) {
+func config(logger *slog.Logger) (gateway.Config, map[string]string, apispec.LoadOptions, time.Duration, error) {
 	var errs []error
 	need := func(k string) string {
 		v := os.Getenv(k)
@@ -204,45 +223,56 @@ func config(logger *slog.Logger) (gateway.Config, error) {
 		Partitions:         int32(partitions),
 		Logger:             logger,
 	}
+	watchInterval, err := apispec.WatchIntervalFromEnv()
+	errs = append(errs, err)
 	loadOpts := apispec.LoadOptions{DefaultMode: defaultMode}
+	specFiles := map[string]string{}
+	specDir := os.Getenv("HOK_SPEC_DIR")
 	for entry := range strings.SplitSeq(need("HOK_SERVICES"), ",") {
 		if entry == "" {
 			continue
 		}
-		svc, err := service(strings.TrimSpace(entry), loadOpts)
+		svc, specPath, err := service(strings.TrimSpace(entry), specDir, loadOpts)
 		if err != nil {
 			errs = append(errs, err)
 			continue
+		}
+		if specPath != "" {
+			specFiles[svc.Spec.Name()] = specPath
 		}
 		svc.PassthroughUndeclared = passthroughUndeclared
 		svc.Credentials, err = apispec.ParseCredentials(svc.Spec.Name(), os.Getenv("HOK_UPSTREAM_CREDENTIALS"))
 		errs = append(errs, err)
 		cfg.Services = append(cfg.Services, svc)
 	}
-	return cfg, errors.Join(errs...)
+	return cfg, specFiles, loadOpts, watchInterval, errors.Join(errs...)
 }
 
-func service(entry string, opts apispec.LoadOptions) (gateway.Service, error) {
+func service(entry, specDir string, opts apispec.LoadOptions) (gateway.Service, string, error) {
 	name, upstream, ok := strings.Cut(entry, "=")
 	if !ok {
-		return gateway.Service{}, fmt.Errorf("HOK_SERVICES entry %q: want name=url", entry)
+		return gateway.Service{}, "", fmt.Errorf("HOK_SERVICES entry %q: want name=url", entry)
 	}
 	u, err := url.Parse(upstream)
 	if err != nil {
-		return gateway.Service{}, fmt.Errorf("HOK_SERVICES %s: %w", name, err)
+		return gateway.Service{}, "", fmt.Errorf("HOK_SERVICES %s: %w", name, err)
 	}
-	var spec *apispec.Service
-	if dir := os.Getenv("HOK_SPEC_DIR"); dir != "" {
-		spec, err = apispec.LoadFileWithOptions(name, filepath.Join(dir, name+".openapi.yaml"), opts)
+	var (
+		spec     *apispec.Service
+		specPath string
+	)
+	if specDir != "" {
+		specPath = filepath.Join(specDir, name+".openapi.yaml")
+		spec, err = apispec.LoadFileWithOptions(name, specPath, opts)
 	} else if data, ok := embeddedSpecs[name]; ok {
 		spec, err = apispec.LoadWithOptions(name, data, opts)
 	} else {
 		err = fmt.Errorf("no embedded spec for %q; set HOK_SPEC_DIR", name)
 	}
 	if err != nil {
-		return gateway.Service{}, err
+		return gateway.Service{}, "", err
 	}
-	return gateway.Service{Spec: spec, Upstream: u}, nil
+	return gateway.Service{Spec: spec, Upstream: u}, specPath, nil
 }
 
 func envOr(k, def string) string {

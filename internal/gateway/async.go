@@ -643,7 +643,7 @@ func (g *Gateway) mutateAsync(w http.ResponseWriter, r *http.Request, requestID 
 	st := AsyncStatus{
 		RequestID:   requestID,
 		Status:      "accepted",
-		Service:     svc.Spec.Name(),
+		Service:     cmd.Service,
 		OperationID: match.Operation.ID,
 		ExpiresAt:   cmd.ExpiresAt.UTC().Format(time.RFC3339),
 	}
@@ -763,14 +763,15 @@ func (g *Gateway) serveAsyncStatus(w http.ResponseWriter, r *http.Request, reque
 		writeProblem(w, requestID, http.StatusNotFound, ProblemNoOperation, "No such request", "async request not found")
 		return
 	}
-	if g.hasAsync && !g.Ready() {
+	useAsync := g.hasAsync.Load()
+	if useAsync && !g.Ready() {
 		w.Header().Set("Retry-After", "1")
 		writeProblem(w, requestID, http.StatusServiceUnavailable, ProblemTransportUnavailable,
 			"Transport unavailable", "async request status store is still restoring from Kafka")
 		return
 	}
 	entry, found := g.asyncStatuses.get(targetID, time.Now())
-	if !found && g.hasAsync {
+	if !found && useAsync {
 		g.waitAsyncCatchUp(r.Context())
 		entry, found = g.asyncStatuses.get(targetID, time.Now())
 		if !found && g.asyncStatuses.evicted.Load() > 0 {

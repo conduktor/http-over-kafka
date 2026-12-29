@@ -105,14 +105,12 @@ TOKEN="$(
 )"
 
 (
-  export ADDR="127.0.0.1:${ORDERS_PORT}"
-  exec "$WORK/bin/orders"
+  exec env ADDR="127.0.0.1:${ORDERS_PORT}" "$WORK/bin/orders"
 ) >"$WORK/logs/orders.log" 2>&1 &
 PIDS+=($!)
 
 (
-  export ADDR="127.0.0.1:${PAYMENTS_PORT}"
-  exec "$WORK/bin/payments"
+  exec env ADDR="127.0.0.1:${PAYMENTS_PORT}" "$WORK/bin/payments"
 ) >"$WORK/logs/payments.log" 2>&1 &
 PIDS+=($!)
 
@@ -121,44 +119,48 @@ wait_http "http://127.0.0.1:${PAYMENTS_PORT}/accounts/probe" "payments" "$WORK/l
 
 (
   load_env_files deploy/gateway-signing.env deploy/trusted-keys.env deploy/gateway.env
-  export KAFKA_BROKERS="$BROKERS"
-  export ADDR="127.0.0.1:${GW_PORT}"
-  export HOK_ADMIN_ADDR="127.0.0.1:${GW_ADMIN_PORT}"
-  export HOK_GATEWAY_INSTANCE="gw-rf3-1"
-  export HOK_SERVICES="orders=http://127.0.0.1:${ORDERS_PORT},payments=http://127.0.0.1:${PAYMENTS_PORT}"
-  export HOK_REQUEST_TIMEOUT="15s"
-  exec "$WORK/bin/gateway"
+  exec env \
+    KAFKA_BROKERS="$BROKERS" \
+    ADDR="127.0.0.1:${GW_PORT}" \
+    HOK_ADMIN_ADDR="127.0.0.1:${GW_ADMIN_PORT}" \
+    HOK_GATEWAY_INSTANCE="gw-rf3-1" \
+    HOK_SERVICES="orders=http://127.0.0.1:${ORDERS_PORT},payments=http://127.0.0.1:${PAYMENTS_PORT}" \
+    HOK_REQUEST_TIMEOUT="15s" \
+    "$WORK/bin/gateway"
 ) >"$WORK/logs/gateway.log" 2>&1 &
 PIDS+=($!)
 
 (
   load_env_files deploy/bridge-signing.env deploy/trusted-keys.env
-  export KAFKA_BROKERS="$BROKERS"
-  export HOK_SERVICE="orders"
-  export HOK_BRIDGE_INSTANCE="bridge-orders-rf3"
-  export HOK_UPSTREAM="http://127.0.0.1:${ORDERS_PORT}"
-  export HOK_ADMIN_ADDR="127.0.0.1:${BRIDGE_ORDERS_ADMIN}"
-  exec "$WORK/bin/bridge"
+  exec env \
+    KAFKA_BROKERS="$BROKERS" \
+    HOK_SERVICE="orders" \
+    HOK_BRIDGE_INSTANCE="bridge-orders-rf3" \
+    HOK_UPSTREAM="http://127.0.0.1:${ORDERS_PORT}" \
+    HOK_ADMIN_ADDR="127.0.0.1:${BRIDGE_ORDERS_ADMIN}" \
+    "$WORK/bin/bridge"
 ) >"$WORK/logs/bridge-orders.log" 2>&1 &
 PIDS+=($!)
 
 (
   load_env_files deploy/bridge-signing.env deploy/trusted-keys.env
-  export KAFKA_BROKERS="$BROKERS"
-  export HOK_SERVICE="payments"
-  export HOK_BRIDGE_INSTANCE="bridge-payments-rf3"
-  export HOK_UPSTREAM="http://127.0.0.1:${PAYMENTS_PORT}"
-  export HOK_ADMIN_ADDR="127.0.0.1:${BRIDGE_PAYMENTS_ADMIN}"
-  exec "$WORK/bin/bridge"
+  exec env \
+    KAFKA_BROKERS="$BROKERS" \
+    HOK_SERVICE="payments" \
+    HOK_BRIDGE_INSTANCE="bridge-payments-rf3" \
+    HOK_UPSTREAM="http://127.0.0.1:${PAYMENTS_PORT}" \
+    HOK_ADMIN_ADDR="127.0.0.1:${BRIDGE_PAYMENTS_ADMIN}" \
+    "$WORK/bin/bridge"
 ) >"$WORK/logs/bridge-payments.log" 2>&1 &
 PIDS+=($!)
 
 (
   load_env_files deploy/trusted-keys.env
-  export KAFKA_BROKERS="$BROKERS"
-  export HOK_SERVICE="orders"
-  export HOK_DERIVER_INSTANCE="deriver-orders-rf3"
-  exec "$WORK/bin/deriver"
+  exec env \
+    KAFKA_BROKERS="$BROKERS" \
+    HOK_SERVICE="orders" \
+    HOK_DERIVER_INSTANCE="deriver-orders-rf3" \
+    "$WORK/bin/deriver"
 ) >"$WORK/logs/deriver-orders.log" 2>&1 &
 PIDS+=($!)
 

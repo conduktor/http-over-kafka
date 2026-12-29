@@ -1,0 +1,68 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $fullname := include "http-over-kafka.fullname" . -}}
+{{- $chartName := include "http-over-kafka.name" . -}}
+{{- $commonLabels := include "http-over-kafka.labels" . -}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-gateway
+  labels:
+    {{- $commonLabels | nindent 4 }}
+    app.kubernetes.io/name: {{ $chartName }}-gateway
+    app.kubernetes.io/component: gateway
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $chartName }}-gateway
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: gateway
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8080
+      {{- if .Values.networkPolicy.ingressNamespaceSelector }}
+      from:
+        - namespaceSelector:
+            {{- toYaml .Values.networkPolicy.ingressNamespaceSelector | nindent 12 }}
+      {{- end }}
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.gateway.service.adminPort | default 9080 }}
+      {{- if .Values.networkPolicy.metricsNamespaceSelector }}
+      from:
+        - namespaceSelector:
+            {{- toYaml .Values.networkPolicy.metricsNamespaceSelector | nindent 12 }}
+      {{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-dataplane
+  labels:
+    {{- $commonLabels | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/part-of: http-over-kafka
+      app.kubernetes.io/instance: {{ .Release.Name }}
+    matchExpressions:
+      - key: app.kubernetes.io/component
+        operator: In
+        values:
+          - bridge
+          - deriver
+          - audit
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.bridgeDefaults.adminPort | default 9080 }}
+      {{- if .Values.networkPolicy.metricsNamespaceSelector }}
+      from:
+        - namespaceSelector:
+            {{- toYaml .Values.networkPolicy.metricsNamespaceSelector | nindent 12 }}
+      {{- end }}
+{{- end }}

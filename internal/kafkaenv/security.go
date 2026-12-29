@@ -2,12 +2,14 @@ package kafkaenv
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -17,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/conduktor/http-over-kafka/internal/telemetry"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/sasl"
 	"github.com/twmb/franz-go/pkg/sasl/oauth"
@@ -71,11 +74,114 @@ func SecurityOptsFromEnv() ([]kgo.Opt, error) {
 	return opts, nil
 }
 
+var tlsCertReloadsTotal = telemetry.RegisterCounter(
+	"hok_tls_cert_reloads_total",
+	"Kafka mTLS client certificate hot-reload attempts partitioned by result (ok or error).",
+)
+
+type dynamicClientCert struct {
+	certPath string
+	keyPath  string
+	minCheck time.Duration
+
+	mu        sync.Mutex
+	cert      tls.Certificate
+	digest    [32]byte
+	checkedAt time.Time
+}
+
+func newDynamicClientCert(certPath, keyPath string, minCheck time.Duration) (*dynamicClientCert, error) {
+	cPath := filepath.Clean(certPath)
+	kPath := filepath.Clean(keyPath)
+	certBytes, err := os.ReadFile(cPath) //nolint:gosec // G703: operator-configured HOK_KAFKA_TLS_CERT_FILE
+	if err != nil {
+		return nil, err
+	}
+	keyBytes, err := os.ReadFile(kPath) //nolint:gosec // G703: operator-configured HOK_KAFKA_TLS_KEY_FILE
+	if err != nil {
+		return nil, err
+	}
+	pair, err := tls.X509KeyPair(certBytes, keyBytes)
+	if err != nil {
+		return nil, err
+	}
+	if minCheck < 0 {
+		minCheck = 0
+	}
+	return &dynamicClientCert{
+		certPath:  cPath,
+		keyPath:   kPath,
+		minCheck:  minCheck,
+		cert:      pair,
+		digest:    certPairDigest(certBytes, keyBytes),
+		checkedAt: time.Now(),
+	}, nil
+}
+
+func certPairDigest(certPEM, keyPEM []byte) [32]byte {
+	h := sha256.New()
+	_, _ = h.Write(certPEM)
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write(keyPEM)
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+func (d *dynamicClientCert) get(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	now := time.Now()
+	if d.minCheck > 0 && now.Sub(d.checkedAt) < d.minCheck {
+		c := d.cert
+		return &c, nil
+	}
+	d.checkedAt = now
+
+	certBytes, cerr := os.ReadFile(d.certPath)
+	keyBytes, kerr := os.ReadFile(d.keyPath)
+	if cerr != nil || kerr != nil {
+		tlsCertReloadsTotal.Inc(telemetry.Labels{"result": "error"})
+		slog.Warn("kafka mTLS certificate reload read failed; keeping cached certificate",
+			"certErr", cerr, "keyErr", kerr)
+		c := d.cert
+		return &c, nil
+	}
+	sum := certPairDigest(certBytes, keyBytes)
+	if sum == d.digest {
+		c := d.cert
+		return &c, nil
+	}
+	pair, err := tls.X509KeyPair(certBytes, keyBytes)
+	if err != nil {
+		tlsCertReloadsTotal.Inc(telemetry.Labels{"result": "error"})
+		slog.Warn("kafka mTLS certificate reload parse failed; keeping cached certificate", "err", err)
+		c := d.cert
+		return &c, nil
+	}
+	d.cert = pair
+	d.digest = sum
+	tlsCertReloadsTotal.Inc(telemetry.Labels{"result": "ok"})
+	slog.Info("kafka mTLS client certificate hot-reloaded", "certFile", d.certPath)
+	c := d.cert
+	return &c, nil
+}
+
 // TLSConfigFromEnv builds a *tls.Config from HOK_KAFKA_TLS* environment
 // variables. It returns (nil, nil) when TLS is not enabled. TLS is enabled
 // when HOK_KAFKA_TLS is true/1, or automatically when any HOK_KAFKA_TLS_*
-// certificate/CA/skip-verify variable is configured.
+// certificate/CA/skip-verify variable is configured. When client mTLS files
+// are configured, rotated certificate/key files (e.g. Kubernetes cert-manager
+// Secret mounts) are automatically hot-reloaded on new broker connections.
 func TLSConfigFromEnv() (*tls.Config, error) {
+	return TLSConfigFromEnvWithReloadInterval(time.Second)
+}
+
+// TLSConfigFromEnvWithReloadInterval behaves like TLSConfigFromEnv using
+// certReloadMinCheck as the minimum interval between disk stat/read checks on
+// client certificate handshakes (0 checks on every handshake).
+func TLSConfigFromEnvWithReloadInterval(certReloadMinCheck time.Duration) (*tls.Config, error) {
 	tlsRaw := strings.TrimSpace(os.Getenv(TLSEnv))
 	caFile := strings.TrimSpace(os.Getenv(TLSCAFileEnv))
 	certFile := strings.TrimSpace(os.Getenv(TLSCertFileEnv))
@@ -118,11 +224,12 @@ func TLSConfigFromEnv() (*tls.Config, error) {
 		InsecureSkipVerify: skipVerify, //nolint:gosec // G402: explicit opt-in via HOK_KAFKA_TLS_INSECURE_SKIP_VERIFY
 	}
 	if certFile != "" {
-		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+		reloader, err := newDynamicClientCert(certFile, keyFile, certReloadMinCheck)
 		if err != nil {
 			return nil, fmt.Errorf("load client certificate (%s, %s): %w", TLSCertFileEnv, TLSKeyFileEnv, err)
 		}
-		cfg.Certificates = []tls.Certificate{cert}
+		cfg.Certificates = []tls.Certificate{reloader.cert}
+		cfg.GetClientCertificate = reloader.get
 	}
 	if caFile != "" {
 		pemBytes, err := os.ReadFile(filepath.Clean(caFile)) //nolint:gosec // G703: operator-configured HOK_KAFKA_TLS_CA_FILE path

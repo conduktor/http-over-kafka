@@ -10,12 +10,20 @@ image:
   tag: "" # Defaults to Chart.AppVersion
   pullSecrets: []
 
+# Uniform structured logging across all runtime containers (stderr).
+logging:
+  format: "json" # "json" (recommended for Kubernetes log collectors) or "text"
+  level: "info"  # "debug", "info", "warn", or "error"
+
+# Live hot-reload polling interval for mounted OpenAPI ConfigMaps ("0" or "off" disables timer polling; SIGHUP always reloads).
+specWatchInterval: "2s"
+
 kafka:
   # Comma-separated Kafka bootstrap servers (required).
   brokers: "kafka:9092"
   # Default partition count for newly provisioned service and event topics.
   partitions: 6
-  # Additional Kafka environment variables (e.g. TLS / SASL settings) injected into every component.
+  # Additional Kafka environment variables (e.g. HOK_KAFKA_TLS_*, HOK_KAFKA_SASL_*, OTEL_EXPORTER_OTLP_ENDPOINT).
   extraEnv: []
   extraEnvFrom: []
 
@@ -57,25 +65,30 @@ schemaRegistry:
     passwordKey: "HOK_SCHEMA_REGISTRY_PASS"
     bearerTokenKey: "HOK_SCHEMA_REGISTRY_BEARER_TOKEN"
 
-# Optional OpenAPI contracts mounted at /etc/hok/specs/<service>.openapi.yaml.
+# Optional OpenAPI contracts mounted at /etc/hok/specs/<service>.openapi.yaml (live hot-reloaded on ConfigMap updates).
 specsConfigMap:
   existingConfigMap: ""
   # Map of "<service>.openapi.yaml" -> raw OpenAPI YAML content.
   files: {}
 
 gateway:
-  replicas: 1
+  # StatefulSet (recommended for multi-instance HA) gives each replica a stable ordinal pod name
+  # (<fullname>-gateway-0, <fullname>-gateway-1, ...) so reply topics http.responses.<instance>
+  # are deterministic and never leak orphan topics across rolling updates (SPEC.md D11).
+  kind: "StatefulSet"
+  replicas: 2
   imageRepository: "" # Overrides <image.repositoryPrefix>-gateway
-  # Stable gateway instance ID (names reply topic http.responses.<instanceId>, D11).
-  # When usePodNameAsInstance is true (recommended with StatefulSet / multi-replica), pod metadata.name is used.
+  # Used only when kind="Deployment" and usePodNameAsInstance=false (single-replica mode).
   instanceId: "gateway-1"
-  usePodNameAsInstance: false
+  usePodNameAsInstance: true
+  terminationGracePeriodSeconds: 30
+  spreadAcrossNodes: true
   requestTimeout: "10s"
   commandTTL: "5m"
   jwt:
     issuer: "https://idp.example.com"
     audience: "http-over-kafka"
-    # Public Ed25519 keyring ("<kid>:<base64>,...") or reference an existing Secret.
+    # Public Ed25519/RSA/ECDSA keyring ("<kid>:<base64>,...") or reference an existing Secret.
     keys: ""
     existingSecret: ""
     secretKey: "HOK_JWT_KEYS"
@@ -84,6 +97,15 @@ gateway:
     port: 8080
     adminPort: 9080
     annotations: {}
+  pdb:
+    enabled: true
+    maxUnavailable: 1
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 75
+    targetMemoryUtilizationPercentage: 0
   podAnnotations: {}
   resources:
     requests:
@@ -105,7 +127,7 @@ services:
     # Optional inline OpenAPI YAML (added to specsConfigMap as <name>.openapi.yaml).
     openapiSpec: ""
     bridge:
-      replicas: 1
+      replicas: 2
       upstreamTimeout: "15s"
       idempotencyRetention: "24h"
       sessionTimeout: "10s"
@@ -138,7 +160,7 @@ services:
     upstream: "http://payments:8082"
     openapiSpec: ""
     bridge:
-      replicas: 1
+      replicas: 2
       upstreamTimeout: "15s"
       idempotencyRetention: "24h"
       sessionTimeout: "10s"
@@ -158,8 +180,23 @@ services:
 
 bridgeDefaults:
   imageRepository: "" # Overrides <image.repositoryPrefix>-bridge
+  adminPort: 9080
+  terminationGracePeriodSeconds: 30
+  spreadAcrossNodes: true
   stateDir: "" # Default HOK_STATE_DIR when services[*].bridge.stateDir is empty
   stateSizeLimit: ""
+  pdb:
+    enabled: true
+    maxUnavailable: 1
+  keda:
+    # Optional KEDA Kafka lag autoscaling per service bridge (scales up to kafka.partitions).
+    enabled: false
+    minReplicaCount: 2
+    maxReplicaCount: 0 # 0 defaults to kafka.partitions
+    lagThreshold: 50
+    pollingInterval: 15
+    cooldownPeriod: 60
+    authenticationRef: ""
   podAnnotations: {}
   nodeSelector: {}
   tolerations: []
@@ -168,6 +205,8 @@ bridgeDefaults:
 
 deriverDefaults:
   imageRepository: "" # Overrides <image.repositoryPrefix>-deriver
+  adminPort: 9080
+  terminationGracePeriodSeconds: 30
   podAnnotations: {}
   nodeSelector: {}
   tolerations: []
@@ -178,6 +217,8 @@ audit:
   enabled: false
   replicas: 1
   imageRepository: "" # Overrides <image.repositoryPrefix>-audit
+  adminPort: 9080
+  terminationGracePeriodSeconds: 20
   consumerGroup: "hok-audit"
   podAnnotations: {}
   resources:
@@ -200,6 +241,14 @@ serviceMonitor:
   interval: 30s
   scrapeTimeout: 10s
   additionalLabels: {}
+
+networkPolicy:
+  # Optional Kubernetes NetworkPolicies locking down ingress to gateway HTTP and Prometheus admin ports.
+  enabled: false
+  # Optional namespace selector for callers allowed to reach gateway:8080 (empty allows all in-cluster namespaces).
+  ingressNamespaceSelector: {}
+  # Optional namespace selector for Prometheus scrapers allowed to reach :9080 (empty allows all in-cluster namespaces).
+  metricsNamespaceSelector: {}
 
 podSecurityContext:
   runAsNonRoot: true

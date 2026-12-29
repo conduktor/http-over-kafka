@@ -16,6 +16,7 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/conduktor/http-over-kafka/internal/identity"
@@ -196,6 +197,7 @@ type Config struct {
 	BridgeKeys  identity.TrustedKeys // zero: results reported Unverified
 	Out         io.Writer            // one JSON entry per line
 	Logger      *slog.Logger
+	Ready       *atomic.Bool // optional readiness flag set while consuming
 }
 
 // Run prints entries until ctx is done. Delivery is at-least-once: offsets
@@ -223,6 +225,10 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 	defer cl.Close()
+	if cfg.Ready != nil {
+		cfg.Ready.Store(true)
+		defer cfg.Ready.Store(false)
+	}
 	a := Auditor{GatewayKeys: cfg.GatewayKeys, BridgeKeys: cfg.BridgeKeys}
 	enc := json.NewEncoder(cfg.Out)
 	enc.SetEscapeHTML(false)

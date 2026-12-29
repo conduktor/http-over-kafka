@@ -147,7 +147,10 @@ type Deriver struct {
 	beforeCommit func() error
 	onEnd        func(committed bool)
 
-	// Owned by the Run goroutine, except needLoad (set by group callbacks).
+	// Owned by the Run goroutine, except needLoad (set by group callbacks),
+	// specPtr (updated atomically via UpdateSpec), and ready.
+	specPtr    atomic.Pointer[apispec.Service]
+	ready      atomic.Bool
 	seen       dedupSet
 	needLoad   atomic.Bool
 	prunedAt   int
@@ -179,12 +182,48 @@ func New(cfg Config) (*Deriver, error) {
 	if l == nil {
 		l = slog.Default()
 	}
-	return &Deriver{
+	d := &Deriver{
 		cfg:  cfg,
 		log:  l.With("service", cfg.Service.Name(), "instance", cfg.Instance),
 		hash: kgo.StickyKeyPartitioner(nil).ForTopic(wire.ResultTopic(cfg.Service.Name())),
 		now:  time.Now,
-	}, nil
+	}
+	d.specPtr.Store(cfg.Service)
+	return d, nil
+}
+
+// Ready reports whether the deriver has connected to Kafka and fenced its transactional producer ID.
+func (d *Deriver) Ready() bool { return d.ready.Load() }
+
+func (d *Deriver) currentSpec() *apispec.Service { return d.specPtr.Load() }
+
+// UpdateSpec atomically hot-reloads the service's OpenAPI contract after
+// ensuring any newly declared event topics exist on Kafka.
+func (d *Deriver) UpdateSpec(ctx context.Context, newSpec *apispec.Service, partitions int32) error {
+	svcName := d.cfg.Service.Name()
+	if newSpec == nil || newSpec.Name() != svcName {
+		return fmt.Errorf("events: spec missing or service %q does not match %q", func() string {
+			if newSpec == nil {
+				return ""
+			}
+			return newSpec.Name()
+		}(), svcName)
+	}
+	if partitions <= 0 {
+		partitions = 6
+	}
+	cl, err := kgo.NewClient(kafkaenv.ClientOpts(d.cfg.Brokers)...)
+	if err != nil {
+		return err
+	}
+	defer cl.Close()
+	pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if err := kafkaenv.EnsureTopics(pctx, kadm.NewClient(cl), Topics(newSpec, partitions, d.cfg.DedupWindow)...); err != nil {
+		return err
+	}
+	d.specPtr.Store(newSpec)
+	return nil
 }
 
 // endTimeout bounds producing and committing one batch. The batch runs on a
@@ -225,6 +264,8 @@ func (d *Deriver) Run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("init producer id: %w", err)
 	}
+	d.ready.Store(true)
+	defer d.ready.Store(false)
 	d.log.Info("deriving events", "from", wire.ResultTopic(svc), "failures", FailureTopic(svc))
 
 	for {
@@ -356,7 +397,7 @@ func (d *Deriver) process(ctx context.Context, r *kgo.Record, pending dedupSet, 
 		return fail(Failure{Reason: ReasonUndecodableResult, Details: []string{err.Error()}})
 	}
 	if observed {
-		if op, ok := d.cfg.Service.Operation(res.Command.OperationID); !ok || op.Mode != apispec.ModeObserve {
+		if op, ok := d.currentSpec().Operation(res.Command.OperationID); !ok || op.Mode != apispec.ModeObserve {
 			return fail(Failure{
 				Reason: ReasonNotAuthentic,
 				Details: []string{
@@ -372,7 +413,7 @@ func (d *Deriver) process(ctx context.Context, r *kgo.Record, pending dedupSet, 
 		f.Reason, f.Details = ReasonMisrouted, []string{err.Error()}
 		return fail(f)
 	}
-	ev, err := Derive(d.cfg.Service, res)
+	ev, err := Derive(d.currentSpec(), res)
 	if err != nil {
 		de, ok := AsError(err)
 		if !ok {

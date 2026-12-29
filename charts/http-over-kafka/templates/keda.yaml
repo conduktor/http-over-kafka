@@ -1,0 +1,49 @@
+{{- $root := . -}}
+{{- $fullname := include "http-over-kafka.fullname" . -}}
+{{- $chartName := include "http-over-kafka.name" . -}}
+{{- $commonLabels := include "http-over-kafka.labels" . -}}
+{{- range $svc := .Values.services }}
+{{- $bridgeCfg := $svc.bridge | default dict }}
+{{- $kedaCfg := $bridgeCfg.keda | default dict }}
+{{- $kedaEnabled := $root.Values.bridgeDefaults.keda.enabled }}
+{{- if hasKey $kedaCfg "enabled" }}
+{{- $kedaEnabled = $kedaCfg.enabled }}
+{{- end }}
+{{- if $kedaEnabled }}
+{{- $minReplicas := $kedaCfg.minReplicaCount | default ($root.Values.bridgeDefaults.keda.minReplicaCount | default 2) }}
+{{- $rawMax := int ($kedaCfg.maxReplicaCount | default ($root.Values.bridgeDefaults.keda.maxReplicaCount | default 0)) }}
+{{- $maxReplicas := ternary $rawMax (int $root.Values.kafka.partitions) (gt $rawMax 0) }}
+{{- $lagThreshold := $kedaCfg.lagThreshold | default ($root.Values.bridgeDefaults.keda.lagThreshold | default 50) }}
+{{- $authRef := $kedaCfg.authenticationRef | default $root.Values.bridgeDefaults.keda.authenticationRef }}
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: {{ $fullname }}-bridge-{{ $svc.name }}
+  labels:
+    {{- $commonLabels | nindent 4 }}
+    app.kubernetes.io/name: {{ $chartName }}-bridge
+    app.kubernetes.io/component: bridge
+    hok.conduktor.io/service: {{ $svc.name | quote }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ $fullname }}-bridge-{{ $svc.name }}
+  pollingInterval: {{ $kedaCfg.pollingInterval | default ($root.Values.bridgeDefaults.keda.pollingInterval | default 15) }}
+  cooldownPeriod: {{ $kedaCfg.cooldownPeriod | default ($root.Values.bridgeDefaults.keda.cooldownPeriod | default 60) }}
+  minReplicaCount: {{ $minReplicas }}
+  maxReplicaCount: {{ $maxReplicas }}
+  triggers:
+    - type: kafka
+      metadata:
+        bootstrapServers: {{ $root.Values.kafka.brokers | quote }}
+        consumerGroup: {{ printf "hok-bridge.%s" $svc.name | quote }}
+        topic: {{ printf "http.requests.%s" $svc.name | quote }}
+        lagThreshold: {{ $lagThreshold | toString | quote }}
+      {{- if $authRef }}
+      authenticationRef:
+        name: {{ $authRef | quote }}
+      {{- end }}
+{{- end }}
+{{- end }}

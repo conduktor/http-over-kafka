@@ -35,9 +35,11 @@ type upstream struct {
 	client  *http.Client
 	timeout time.Duration
 	// D12: B's own credentials, injected per operation; nil spec: none.
-	spec  *apispec.Service
-	creds apispec.Credentials
+	specPtr atomic.Pointer[apispec.Service]
+	creds   apispec.Credentials
 }
+
+func (u *upstream) setSpec(s *apispec.Service) { u.specPtr.Store(s) }
 
 func newUpstream(base string, timeout time.Duration) (*upstream, error) {
 	u, err := url.Parse(base)
@@ -99,10 +101,11 @@ func (emptyBody) Close() error             { return nil }
 func (u *upstream) request(ctx context.Context, cmd wire.Command, op *apispec.Operation) (*http.Request, error) {
 	h := cmd.Headers.HTTP()
 	rawQuery := cmd.RawQuery
-	if u.spec != nil {
+	spec := u.specPtr.Load()
+	if spec != nil {
 		// The gateway already removed A's secrets; dropping the contract's
 		// credential headers again costs nothing and leaves only ours.
-		for _, name := range u.spec.Secrets().Headers {
+		for _, name := range spec.Secrets().Headers {
 			h.Del(name)
 		}
 		h.Del("Cookie")
@@ -111,7 +114,7 @@ func (u *upstream) request(ctx context.Context, cmd wire.Command, op *apispec.Op
 			if !ok { // Check at startup makes this unreachable
 				return nil, fmt.Errorf("no configured credential satisfies %v", op.Security)
 			}
-			rawQuery = u.creds.Inject(u.spec, alt, h, rawQuery)
+			rawQuery = u.creds.Inject(spec, alt, h, rawQuery)
 		}
 	}
 	target := *u.base
@@ -219,7 +222,7 @@ func describe(err error) string {
 // must not spread further than the command topic it already reached. found
 // names the locations, never the values.
 func (b *Bridge) redactSecrets(cmd wire.Command) (wire.Command, []string) {
-	sec := b.spec.Secrets()
+	sec := b.currentSpec().Secrets()
 	var found []string
 	headers := wire.Headers{}
 	for name, v := range cmd.Headers {

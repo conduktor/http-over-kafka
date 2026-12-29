@@ -55,6 +55,10 @@ func main() {
 }
 
 func run() error {
+	logger, err := telemetry.LoggerFromEnv()
+	if err != nil {
+		return err
+	}
 	brokers, err := kafkaenv.BrokersFromEnv()
 	if err != nil {
 		return err
@@ -75,7 +79,13 @@ func run() error {
 			return fmt.Errorf("HOK_DEFAULT_MODE: %w", err)
 		}
 	}
-	svc, rawSpec, err := loadSpec(os.Getenv("HOK_SERVICE"), os.Getenv("HOK_SPEC_DIR"), apispec.LoadOptions{DefaultMode: defaultMode})
+	watchInterval, err := apispec.WatchIntervalFromEnv()
+	if err != nil {
+		return err
+	}
+	loadOpts := apispec.LoadOptions{DefaultMode: defaultMode}
+	specDir := os.Getenv("HOK_SPEC_DIR")
+	svc, rawSpec, specPath, err := loadSpec(os.Getenv("HOK_SERVICE"), specDir, loadOpts)
 	if err != nil {
 		return err
 	}
@@ -90,33 +100,18 @@ func run() error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	if sr, err := schemareg.ClientFromEnv(); err != nil {
+	sr, err := schemareg.ClientFromEnv()
+	if err != nil {
 		return err
-	} else if sr != nil {
+	}
+	if sr != nil {
 		regCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		registered, err := schemareg.RegisterServiceSchemas(regCtx, sr, svc, rawSpec)
 		cancel()
 		if err != nil {
 			return err
 		}
-		slog.Info("registered event schemas", "service", svc.Name(), "count", len(registered))
-	}
-	if adminAddr := strings.TrimSpace(os.Getenv("HOK_ADMIN_ADDR")); adminAddr != "" {
-		mux := http.NewServeMux()
-		mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-		mux.Handle("GET /metrics", telemetry.DefaultHandler())
-		mux.Handle("HEAD /metrics", telemetry.DefaultHandler())
-		srv := &http.Server{Addr: adminAddr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
-		go func() {
-			if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				slog.Error("deriver admin server failed", "err", err)
-			}
-		}()
-		defer func() {
-			sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_ = srv.Shutdown(sctx)
-		}()
+		logger.Info("registered event schemas", "service", svc.Name(), "count", len(registered))
 	}
 	window := events.DefaultDedupWindow
 	if v := os.Getenv("HOK_DEDUP_WINDOW"); v != "" {
@@ -133,34 +128,92 @@ func run() error {
 			return fmt.Errorf("HOK_SESSION_TIMEOUT %q: want a duration >= 6s (broker minimum)", v)
 		}
 	}
-	d, err := events.New(events.Config{Brokers: brokers, Service: svc, Instance: os.Getenv("HOK_DERIVER_INSTANCE"),
-		BridgeKeys: bridgeKeys, GatewayKeys: gatewayKeys, SessionTimeout: session, DedupWindow: window})
+	d, err := events.New(events.Config{
+		Brokers:        brokers,
+		Service:        svc,
+		Instance:       os.Getenv("HOK_DERIVER_INSTANCE"),
+		BridgeKeys:     bridgeKeys,
+		GatewayKeys:    gatewayKeys,
+		Logger:         logger,
+		SessionTimeout: session,
+		DedupWindow:    window,
+	})
 	if err != nil {
 		return err
+	}
+	if adminAddr := strings.TrimSpace(os.Getenv("HOK_ADMIN_ADDR")); adminAddr != "" {
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok\n"))
+		})
+		mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
+			if !d.Ready() {
+				http.Error(w, "deriver not ready", http.StatusServiceUnavailable)
+				return
+			}
+			_, _ = w.Write([]byte("ready\n"))
+		})
+		mux.Handle("GET /metrics", telemetry.DefaultHandler())
+		mux.Handle("HEAD /metrics", telemetry.DefaultHandler())
+		srv := &http.Server{Addr: adminAddr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+		go func() {
+			if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				logger.Error("deriver admin server failed", "err", err)
+			}
+		}()
+		defer func() {
+			sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(sctx)
+		}()
+	}
+	if specPath != "" {
+		hupCh := make(chan os.Signal, 1)
+		signal.Notify(hupCh, syscall.SIGHUP)
+		defer signal.Stop(hupCh)
+		go apispec.WatchFiles(ctx, apispec.WatchConfig{
+			Files:       map[string]string{svc.Name(): specPath},
+			LoadOptions: loadOpts,
+			Interval:    watchInterval,
+			SignalCh:    hupCh,
+			Logger:      logger,
+			Apply: func(_ string, newSpec *apispec.Service, newRaw []byte) error {
+				if sr != nil {
+					regCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+					_, rerr := schemareg.RegisterServiceSchemas(regCtx, sr, newSpec, newRaw)
+					cancel()
+					if rerr != nil {
+						return fmt.Errorf("schema registry update: %w", rerr)
+					}
+				}
+				return d.UpdateSpec(ctx, newSpec, partitions)
+			},
+		})
 	}
 	return d.Run(ctx)
 }
 
-func loadSpec(service, dir string, opts apispec.LoadOptions) (*apispec.Service, []byte, error) {
+func loadSpec(service, dir string, opts apispec.LoadOptions) (*apispec.Service, []byte, string, error) {
 	if err := wire.ValidateName("service", service); err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 	if dir != "" {
 		p := filepath.Join(dir, service+".openapi.yaml")
 		raw, err := os.ReadFile(p) //nolint:gosec // G703: service validated by wire.ValidateName and dir is operator HOK_SPEC_DIR
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, "", err
 		}
 		svc, err := apispec.LoadWithOptions(service, raw, opts)
-		return svc, raw, err
+		return svc, raw, p, err
 	}
 	embedded := map[string][]byte{"orders": api.Orders, "payments": api.Payments}
 	data, ok := embedded[service]
 	if !ok {
-		return nil, nil, fmt.Errorf("HOK_SERVICE %q: no embedded spec, set HOK_SPEC_DIR", service)
+		return nil, nil, "", fmt.Errorf("HOK_SERVICE %q: no embedded spec, set HOK_SPEC_DIR", service)
 	}
 	svc, err := apispec.LoadWithOptions(service, data, opts)
-	return svc, data, err
+	return svc, data, "", err
 }
 
 func provision(ctx context.Context, brokers []string, topics []kafkaenv.Topic) error {

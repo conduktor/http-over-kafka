@@ -1,0 +1,56 @@
+{{- $root := . -}}
+{{- $fullname := include "http-over-kafka.fullname" . -}}
+{{- $chartName := include "http-over-kafka.name" . -}}
+{{- $commonLabels := include "http-over-kafka.labels" . -}}
+{{- $gwReplicas := int (.Values.gateway.replicas | default 2) -}}
+{{- if and .Values.gateway.pdb.enabled (or .Values.gateway.autoscaling.enabled (gt $gwReplicas 1)) }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $fullname }}-gateway
+  labels:
+    {{- $commonLabels | nindent 4 }}
+    app.kubernetes.io/name: {{ $chartName }}-gateway
+    app.kubernetes.io/component: gateway
+spec:
+  maxUnavailable: {{ .Values.gateway.pdb.maxUnavailable | default 1 }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $chartName }}-gateway
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: gateway
+{{- end }}
+{{- range $svc := .Values.services }}
+{{- $bridgeCfg := $svc.bridge | default dict }}
+{{- $pdbCfg := $bridgeCfg.pdb | default dict }}
+{{- $pdbEnabled := $root.Values.bridgeDefaults.pdb.enabled }}
+{{- if hasKey $pdbCfg "enabled" }}
+{{- $pdbEnabled = $pdbCfg.enabled }}
+{{- end }}
+{{- $kedaCfg := $bridgeCfg.keda | default dict }}
+{{- $kedaEnabled := $root.Values.bridgeDefaults.keda.enabled }}
+{{- if hasKey $kedaCfg "enabled" }}
+{{- $kedaEnabled = $kedaCfg.enabled }}
+{{- end }}
+{{- $brReplicas := int ($bridgeCfg.replicas | default 2) }}
+{{- if and $pdbEnabled (or $kedaEnabled (gt $brReplicas 1)) }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $fullname }}-bridge-{{ $svc.name }}
+  labels:
+    {{- $commonLabels | nindent 4 }}
+    app.kubernetes.io/name: {{ $chartName }}-bridge
+    app.kubernetes.io/component: bridge
+    hok.conduktor.io/service: {{ $svc.name | quote }}
+spec:
+  maxUnavailable: {{ $pdbCfg.maxUnavailable | default ($root.Values.bridgeDefaults.pdb.maxUnavailable | default 1) }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $chartName }}-bridge
+      app.kubernetes.io/instance: {{ $root.Release.Name }}
+      app.kubernetes.io/component: bridge
+      hok.conduktor.io/service: {{ $svc.name | quote }}
+{{- end }}
+{{- end }}

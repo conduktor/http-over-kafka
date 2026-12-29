@@ -55,9 +55,10 @@ type partition struct {
 	stop chan struct{}
 	done chan struct{}
 
-	reqs  chan *commitReq
-	cgone chan struct{} // closed when the committer has exited
-	slots chan struct{} // MaxInFlight
+	reqs     chan *commitReq
+	reopenCh chan chan struct{}
+	cgone    chan struct{} // closed when the committer has exited
+	slots    chan struct{} // MaxInFlight
 
 	mu       sync.Mutex
 	st       store
@@ -80,8 +81,25 @@ func newPartition(b *Bridge, cons *kgo.Client, id int32) *partition {
 	return &partition{
 		b: b, cons: cons, id: id, ctx: ctx, end: cancel,
 		stop: make(chan struct{}), done: make(chan struct{}),
-		reqs: make(chan *commitReq, 1024), cgone: make(chan struct{}), slots: make(chan struct{}, b.cfg.MaxInFlight),
+		reqs: make(chan *commitReq, 1024), reopenCh: make(chan chan struct{}, 1),
+		cgone: make(chan struct{}), slots: make(chan struct{}, b.cfg.MaxInFlight),
 		genCh: make(chan struct{}), lanes: map[string]*lane{}, inflight: map[int64]struct{}{}, maxSeen: -1,
+	}
+}
+
+func (w *partition) triggerReopen(ctx context.Context) {
+	ack := make(chan struct{})
+	select {
+	case w.reopenCh <- ack:
+	case <-w.cgone:
+		return
+	case <-ctx.Done():
+		return
+	}
+	select {
+	case <-ack:
+	case <-w.cgone:
+	case <-ctx.Done():
 	}
 }
 
@@ -301,6 +319,13 @@ func (w *partition) commitLoop(ctx context.Context) {
 		select {
 		case r := <-w.reqs:
 			batch = append(batch, r)
+		case ack := <-w.reopenCh:
+			ok := w.reopen(ctx)
+			close(ack)
+			if !ok {
+				return
+			}
+			continue
 		case <-ctx.Done():
 			return
 		}
@@ -1134,6 +1159,7 @@ func (w *partition) process(l *lane, rec *kgo.Record, g uint64) error {
 			e == nil || e.RequestID == cmd.RequestID || !e.claims(false), g)
 	}
 
+	spec := w.b.currentSpec()
 	if e != nil && e.RequestID == cmd.RequestID {
 		if e.Phase == done {
 			return nil // redelivery of a command whose outcome is already published
@@ -1144,12 +1170,12 @@ func (w *partition) process(l *lane, rec *kgo.Record, g uint64) error {
 				return w.complete(rec, cmd, *cur.resp, true, g)
 			}
 			if !cur.called {
-				if op, err := w.b.spec.Check(cmd); err == nil {
+				if op, err := spec.Check(cmd); err == nil {
 					return w.execute(rec, cmd, op, cur, g)
 				}
 			}
 		}
-		if op, err := w.b.spec.Check(cmd); err == nil && op.Replayable() && verr == nil {
+		if op, err := spec.Check(cmd); err == nil && op.Replayable() && verr == nil {
 			w.b.log.Warn("replaying a replayable operation whose outcome is unknown", "requestId", cmd.RequestID, "operation", op.ID)
 			return w.execute(rec, cmd, op, cur, g)
 		}
@@ -1167,7 +1193,7 @@ func (w *partition) process(l *lane, rec *kgo.Record, g uint64) error {
 		return w.complete(rec, redacted, wire.FaultResponse(cmd.RequestID, wire.FaultSecretInCommand,
 			"the request carried "+strings.Join(found, ", ")), e == nil, g)
 	}
-	op, err := w.b.spec.Check(cmd)
+	op, err := spec.Check(cmd)
 	if err != nil {
 		return w.complete(rec, cmd, wire.FaultResponse(cmd.RequestID, wire.FaultOperationMismatch, err.Error()), e == nil, g)
 	}

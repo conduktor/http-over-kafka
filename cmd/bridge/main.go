@@ -38,6 +38,7 @@ import (
 	"github.com/conduktor/http-over-kafka/internal/bridge"
 	"github.com/conduktor/http-over-kafka/internal/identity"
 	"github.com/conduktor/http-over-kafka/internal/kafkaenv"
+	"github.com/conduktor/http-over-kafka/internal/telemetry"
 )
 
 var embeddedSpecs = map[string][]byte{"orders": api.Orders, "payments": api.Payments}
@@ -49,8 +50,11 @@ func main() {
 }
 
 func run() error {
-	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
-	cfg, err := config(logger)
+	logger, err := telemetry.LoggerFromEnv()
+	if err != nil {
+		return err
+	}
+	cfg, specPath, watchInterval, err := config(logger)
 	if err != nil {
 		return err
 	}
@@ -61,13 +65,35 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	startSpecWatch := func(wctx context.Context) {
+		if specPath == "" {
+			return
+		}
+		hupCh := make(chan os.Signal, 1)
+		signal.Notify(hupCh, syscall.SIGHUP)
+		go func() {
+			defer signal.Stop(hupCh)
+			apispec.WatchFiles(wctx, apispec.WatchConfig{
+				Files:    map[string]string{cfg.Service: specPath},
+				Interval: watchInterval,
+				SignalCh: hupCh,
+				Logger:   logger,
+				Apply: func(_ string, newSpec *apispec.Service, _ []byte) error {
+					return b.UpdateSpec(wctx, newSpec)
+				},
+			})
+		}()
+	}
+
 	adminAddr := os.Getenv("HOK_ADMIN_ADDR")
 	if adminAddr == "" {
+		startSpecWatch(ctx)
 		return b.Run(ctx)
 	}
 
 	runCtx, stopRun := context.WithCancel(context.Background())
 	defer stopRun()
+	startSpecWatch(runCtx)
 	runErr := make(chan error, 1)
 	go func() { runErr <- b.Run(runCtx) }()
 
@@ -115,11 +141,13 @@ func adminHandler(b *bridge.Bridge) http.Handler {
 		fmt.Fprintf(w, "ready, %d partitions assigned, %d dedup entries, %d replays, %d dropped\n",
 			b.AssignedPartitions(), b.DedupEntries(), b.Replays(), b.Dropped())
 	})
-	mux.Handle("GET /metrics", b.MetricsHandler())
+	metrics := b.MetricsHandler()
+	mux.Handle("GET /metrics", metrics)
+	mux.Handle("HEAD /metrics", metrics)
 	return mux
 }
 
-func config(logger *slog.Logger) (bridge.Config, error) {
+func config(logger *slog.Logger) (bridge.Config, string, time.Duration, error) {
 	var errs []error
 	need := func(k string) string {
 		v := os.Getenv(k)
@@ -149,11 +177,17 @@ func config(logger *slog.Logger) (bridge.Config, error) {
 	if instance == "" {
 		instance, _ = os.Hostname()
 	}
+	watchInterval, err := apispec.WatchIntervalFromEnv()
+	errs = append(errs, err)
 	name := need("HOK_SERVICE")
-	var spec *apispec.Service
+	var (
+		spec     *apispec.Service
+		specPath string
+	)
 	if name != "" {
 		if dir := os.Getenv("HOK_SPEC_DIR"); dir != "" {
-			spec, err = apispec.LoadFile(name, filepath.Join(dir, name+".openapi.yaml"))
+			specPath = filepath.Join(dir, name+".openapi.yaml")
+			spec, err = apispec.LoadFile(name, specPath)
 		} else if data, ok := embeddedSpecs[name]; ok {
 			spec, err = apispec.Load(name, data)
 		} else {
@@ -180,5 +214,5 @@ func config(logger *slog.Logger) (bridge.Config, error) {
 		SessionTimeout:       dur("HOK_SESSION_TIMEOUT", 10*time.Second),
 		StateDir:             os.Getenv("HOK_STATE_DIR"),
 		Log:                  logger,
-	}, errors.Join(errs...)
+	}, specPath, watchInterval, errors.Join(errs...)
 }

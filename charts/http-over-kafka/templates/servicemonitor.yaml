@@ -1,14 +1,16 @@
 {{- if .Values.serviceMonitor.enabled }}
+{{- $fullname := include "http-over-kafka.fullname" . -}}
+{{- $chartName := include "http-over-kafka.name" . -}}
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
-  name: {{ include "http-over-kafka.fullname" . }}-gateway
+  name: {{ $fullname }}-gateway
   {{- if .Values.serviceMonitor.namespace }}
   namespace: {{ .Values.serviceMonitor.namespace }}
   {{- end }}
   labels:
     {{- include "http-over-kafka.labels" . | nindent 4 }}
-    app.kubernetes.io/name: {{ include "http-over-kafka.name" . }}-gateway
+    app.kubernetes.io/name: {{ $chartName }}-gateway
     app.kubernetes.io/component: gateway
     {{- with .Values.serviceMonitor.additionalLabels }}
     {{- toYaml . | nindent 4 }}
@@ -16,9 +18,42 @@ metadata:
 spec:
   selector:
     matchLabels:
-      app.kubernetes.io/name: {{ include "http-over-kafka.name" . }}-gateway
+      app.kubernetes.io/name: {{ $chartName }}-gateway
       app.kubernetes.io/component: gateway
   endpoints:
+    - port: {{ .Values.serviceMonitor.port }}
+      path: {{ .Values.serviceMonitor.path }}
+      interval: {{ .Values.serviceMonitor.interval }}
+      scrapeTimeout: {{ .Values.serviceMonitor.scrapeTimeout }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: {{ $fullname }}-dataplane
+  {{- if .Values.serviceMonitor.namespace }}
+  namespace: {{ .Values.serviceMonitor.namespace }}
+  {{- end }}
+  labels:
+    {{- include "http-over-kafka.labels" . | nindent 4 }}
+    {{- with .Values.serviceMonitor.additionalLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  podTargetLabels:
+    - app.kubernetes.io/component
+    - hok.conduktor.io/service
+  selector:
+    matchLabels:
+      app.kubernetes.io/part-of: http-over-kafka
+      app.kubernetes.io/instance: {{ .Release.Name }}
+    matchExpressions:
+      - key: app.kubernetes.io/component
+        operator: In
+        values:
+          - bridge
+          - deriver
+          - audit
+  podMetricsEndpoints:
     - port: {{ .Values.serviceMonitor.port }}
       path: {{ .Values.serviceMonitor.path }}
       interval: {{ .Values.serviceMonitor.interval }}

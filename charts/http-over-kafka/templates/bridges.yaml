@@ -5,12 +5,21 @@
 {{- $specsCM := include "http-over-kafka.specsConfigMapName" . -}}
 {{- $bridgeImage := include "http-over-kafka.image" (dict "root" . "component" "bridge" "override" .Values.bridgeDefaults.imageRepository) -}}
 {{- $deriverImage := include "http-over-kafka.image" (dict "root" . "component" "deriver" "override" .Values.deriverDefaults.imageRepository) -}}
+{{- $bridgeAdminPort := .Values.bridgeDefaults.adminPort | default 9080 -}}
+{{- $deriverAdminPort := .Values.deriverDefaults.adminPort | default 9080 -}}
 
 {{- range $idx, $svc := .Values.services }}
 {{- if gt $idx 0 }}
 ---
 {{- end }}
 {{- $bridgeCfg := $svc.bridge | default dict }}
+{{- $kedaCfg := $bridgeCfg.keda | default dict }}
+{{- $kedaEnabled := false }}
+{{- if hasKey $kedaCfg "enabled" }}
+{{- $kedaEnabled = $kedaCfg.enabled }}
+{{- else }}
+{{- $kedaEnabled = $root.Values.bridgeDefaults.keda.enabled }}
+{{- end }}
 {{- $stateDir := $bridgeCfg.stateDir | default $root.Values.bridgeDefaults.stateDir }}
 {{- $stateSizeLimit := $bridgeCfg.stateSizeLimit | default $root.Values.bridgeDefaults.stateSizeLimit }}
 apiVersion: apps/v1
@@ -23,7 +32,9 @@ metadata:
     app.kubernetes.io/component: bridge
     hok.conduktor.io/service: {{ $svc.name | quote }}
 spec:
-  replicas: {{ $bridgeCfg.replicas | default 1 }}
+  {{- if not $kedaEnabled }}
+  replicas: {{ $bridgeCfg.replicas | default 2 }}
+  {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: {{ $chartName }}-bridge
@@ -43,6 +54,7 @@ spec:
         app.kubernetes.io/component: bridge
         hok.conduktor.io/service: {{ $svc.name | quote }}
     spec:
+      terminationGracePeriodSeconds: {{ $root.Values.bridgeDefaults.terminationGracePeriodSeconds | default 30 }}
       {{- with $root.Values.image.pullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -55,7 +67,19 @@ spec:
           imagePullPolicy: {{ $root.Values.image.pullPolicy }}
           securityContext:
             {{- toYaml $root.Values.securityContext | nindent 12 }}
+          ports:
+            - name: admin
+              containerPort: {{ $bridgeAdminPort }}
+              protocol: TCP
           env:
+            - name: HOK_ADMIN_ADDR
+              value: {{ printf ":%v" $bridgeAdminPort | quote }}
+            - name: HOK_LOG_FORMAT
+              value: {{ ($root.Values.logging.format | default "json") | quote }}
+            - name: HOK_LOG_LEVEL
+              value: {{ ($root.Values.logging.level | default "info") | quote }}
+            - name: HOK_SPEC_WATCH_INTERVAL
+              value: {{ ($root.Values.specWatchInterval | default "2s") | quote }}
             - name: KAFKA_BROKERS
               value: {{ $root.Values.kafka.brokers | quote }}
             - name: HOK_SERVICE
@@ -113,6 +137,18 @@ spec:
           envFrom:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: admin
+            initialDelaySeconds: 3
+            periodSeconds: 5
           {{- with $bridgeCfg.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
@@ -153,9 +189,22 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with $root.Values.bridgeDefaults.affinity }}
+      {{- if $root.Values.bridgeDefaults.affinity }}
       affinity:
-        {{- toYaml . | nindent 8 }}
+        {{- toYaml $root.Values.bridgeDefaults.affinity | nindent 8 }}
+      {{- else if $root.Values.bridgeDefaults.spreadAcrossNodes }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: {{ $chartName }}-bridge
+                    app.kubernetes.io/instance: {{ $root.Release.Name }}
+                    app.kubernetes.io/component: bridge
+                    hok.conduktor.io/service: {{ $svc.name | quote }}
       {{- end }}
       {{- with $root.Values.bridgeDefaults.tolerations }}
       tolerations:
@@ -198,6 +247,7 @@ spec:
         app.kubernetes.io/component: deriver
         hok.conduktor.io/service: {{ $svc.name | quote }}
     spec:
+      terminationGracePeriodSeconds: {{ $root.Values.deriverDefaults.terminationGracePeriodSeconds | default 30 }}
       {{- with $root.Values.image.pullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -210,7 +260,19 @@ spec:
           imagePullPolicy: {{ $root.Values.image.pullPolicy }}
           securityContext:
             {{- toYaml $root.Values.securityContext | nindent 12 }}
+          ports:
+            - name: admin
+              containerPort: {{ $deriverAdminPort }}
+              protocol: TCP
           env:
+            - name: HOK_ADMIN_ADDR
+              value: {{ printf ":%v" $deriverAdminPort | quote }}
+            - name: HOK_LOG_FORMAT
+              value: {{ ($root.Values.logging.format | default "json") | quote }}
+            - name: HOK_LOG_LEVEL
+              value: {{ ($root.Values.logging.level | default "info") | quote }}
+            - name: HOK_SPEC_WATCH_INTERVAL
+              value: {{ ($root.Values.specWatchInterval | default "2s") | quote }}
             - name: KAFKA_BROKERS
               value: {{ $root.Values.kafka.brokers | quote }}
             - name: HOK_SERVICE
@@ -223,16 +285,26 @@ spec:
               value: {{ ($deriverCfg.sessionTimeout | default "10s") | quote }}
             - name: HOK_DEDUP_WINDOW
               value: {{ ($deriverCfg.dedupWindow | default "168h") | quote }}
-            # D10 role isolation: deriver receives ONLY public bridge keys (no signing keys).
+            # D10 role isolation: deriver receives ONLY public keys (never private signing keys).
             {{- if $root.Values.identity.trustedKeys.existingSecret }}
             - name: HOK_TRUSTED_BRIDGE_KEYS
               valueFrom:
                 secretKeyRef:
                   name: {{ $root.Values.identity.trustedKeys.existingSecret | quote }}
                   key: HOK_TRUSTED_BRIDGE_KEYS
+            - name: HOK_TRUSTED_GATEWAY_KEYS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $root.Values.identity.trustedKeys.existingSecret | quote }}
+                  key: HOK_TRUSTED_GATEWAY_KEYS
+                  optional: true
             {{- else }}
             - name: HOK_TRUSTED_BRIDGE_KEYS
               value: {{ $root.Values.identity.trustedKeys.bridgePublicKeys | quote }}
+            {{- if $root.Values.identity.trustedKeys.gatewayPublicKeys }}
+            - name: HOK_TRUSTED_GATEWAY_KEYS
+              value: {{ $root.Values.identity.trustedKeys.gatewayPublicKeys | quote }}
+            {{- end }}
             {{- end }}
             {{- if $root.Values.schemaRegistry.url }}
             - name: HOK_SCHEMA_REGISTRY_URL
@@ -274,6 +346,18 @@ spec:
           envFrom:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: admin
+            initialDelaySeconds: 3
+            periodSeconds: 5
           {{- with $deriverCfg.resources }}
           resources:
             {{- toYaml . | nindent 12 }}

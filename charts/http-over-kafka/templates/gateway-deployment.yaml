@@ -1,17 +1,28 @@
 {{- $specsCM := include "http-over-kafka.specsConfigMapName" . -}}
+{{- $fullname := include "http-over-kafka.fullname" . -}}
+{{- $gwName := printf "%s-gateway" (include "http-over-kafka.name" .) -}}
+{{- $isStateful := eq (.Values.gateway.kind | default "StatefulSet") "StatefulSet" -}}
 apiVersion: apps/v1
-kind: Deployment
+kind: {{ if $isStateful }}StatefulSet{{ else }}Deployment{{ end }}
 metadata:
-  name: {{ include "http-over-kafka.fullname" . }}-gateway
+  name: {{ $fullname }}-gateway
   labels:
     {{- include "http-over-kafka.labels" . | nindent 4 }}
-    app.kubernetes.io/name: {{ include "http-over-kafka.name" . }}-gateway
+    app.kubernetes.io/name: {{ $gwName }}
     app.kubernetes.io/component: gateway
 spec:
+  {{- if $isStateful }}
+  serviceName: {{ $fullname }}-gateway-headless
+  podManagementPolicy: Parallel
+  updateStrategy:
+    type: RollingUpdate
+  {{- end }}
+  {{- if not .Values.gateway.autoscaling.enabled }}
   replicas: {{ .Values.gateway.replicas }}
+  {{- end }}
   selector:
     matchLabels:
-      app.kubernetes.io/name: {{ include "http-over-kafka.name" . }}-gateway
+      app.kubernetes.io/name: {{ $gwName }}
       app.kubernetes.io/instance: {{ .Release.Name }}
       app.kubernetes.io/component: gateway
   template:
@@ -22,10 +33,11 @@ spec:
       {{- end }}
       labels:
         {{- include "http-over-kafka.labels" . | nindent 8 }}
-        app.kubernetes.io/name: {{ include "http-over-kafka.name" . }}-gateway
+        app.kubernetes.io/name: {{ $gwName }}
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/component: gateway
     spec:
+      terminationGracePeriodSeconds: {{ .Values.gateway.terminationGracePeriodSeconds | default 30 }}
       {{- with .Values.image.pullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -43,18 +55,24 @@ spec:
               containerPort: 8080
               protocol: TCP
             - name: admin
-              containerPort: 9080
+              containerPort: {{ .Values.gateway.service.adminPort | default 9080 }}
               protocol: TCP
           env:
             - name: ADDR
               value: ":8080"
             - name: HOK_ADMIN_ADDR
-              value: ":9080"
+              value: {{ printf ":%v" (.Values.gateway.service.adminPort | default 9080) | quote }}
+            - name: HOK_LOG_FORMAT
+              value: {{ (.Values.logging.format | default "json") | quote }}
+            - name: HOK_LOG_LEVEL
+              value: {{ (.Values.logging.level | default "info") | quote }}
+            - name: HOK_SPEC_WATCH_INTERVAL
+              value: {{ (.Values.specWatchInterval | default "2s") | quote }}
             - name: KAFKA_BROKERS
               value: {{ .Values.kafka.brokers | quote }}
             - name: HOK_PARTITIONS
               value: {{ .Values.kafka.partitions | toString | quote }}
-            {{- if .Values.gateway.usePodNameAsInstance }}
+            {{- if or $isStateful .Values.gateway.usePodNameAsInstance }}
             - name: HOK_GATEWAY_INSTANCE
               valueFrom:
                 fieldRef:
@@ -69,19 +87,29 @@ spec:
               value: {{ .Values.gateway.requestTimeout | quote }}
             - name: HOK_COMMAND_TTL
               value: {{ .Values.gateway.commandTTL | quote }}
-            # D10 role isolation: gateway receives ONLY its own private key and bridge public keys.
+            # D10 role isolation: gateway receives ONLY its own private key, peer gateway public keys (for HA async status), and bridge public keys.
             - name: HOK_GATEWAY_SIGNING_KEY
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.identity.gatewaySigning.existingSecret | quote }}
                   key: {{ .Values.identity.gatewaySigning.secretKey | quote }}
             {{- if .Values.identity.trustedKeys.existingSecret }}
+            - name: HOK_TRUSTED_GATEWAY_KEYS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.identity.trustedKeys.existingSecret | quote }}
+                  key: HOK_TRUSTED_GATEWAY_KEYS
+                  optional: true
             - name: HOK_TRUSTED_BRIDGE_KEYS
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.identity.trustedKeys.existingSecret | quote }}
                   key: HOK_TRUSTED_BRIDGE_KEYS
             {{- else }}
+            {{- if .Values.identity.trustedKeys.gatewayPublicKeys }}
+            - name: HOK_TRUSTED_GATEWAY_KEYS
+              value: {{ .Values.identity.trustedKeys.gatewayPublicKeys | quote }}
+            {{- end }}
             - name: HOK_TRUSTED_BRIDGE_KEYS
               value: {{ .Values.identity.trustedKeys.bridgePublicKeys | quote }}
             {{- end }}
@@ -150,9 +178,21 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.gateway.affinity }}
+      {{- if .Values.gateway.affinity }}
       affinity:
-        {{- toYaml . | nindent 8 }}
+        {{- toYaml .Values.gateway.affinity | nindent 8 }}
+      {{- else if .Values.gateway.spreadAcrossNodes }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: {{ $gwName }}
+                    app.kubernetes.io/instance: {{ .Release.Name }}
+                    app.kubernetes.io/component: gateway
       {{- end }}
       {{- with .Values.gateway.tolerations }}
       tolerations:

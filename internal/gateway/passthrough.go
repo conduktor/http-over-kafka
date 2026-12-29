@@ -73,6 +73,7 @@ func (g *Gateway) newPassthrough(svc *service) http.Handler {
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			in := pr.In.URL
 			info := infoOf(pr.In)
+			st := svc.current()
 			// Path kept exactly as received, escaping included: no cleaning,
 			// no re-encoding, so "/orders/a%2Fb" stays one segment.
 			pr.Out.URL = &url.URL{
@@ -80,13 +81,13 @@ func (g *Gateway) newPassthrough(svc *service) http.Handler {
 				Host:     upstream.Host,
 				Path:     info.path,
 				RawPath:  info.rawPath,
-				RawQuery: svc.secrets.rawQuery(in.RawQuery),
+				RawQuery: st.Secrets.rawQuery(in.RawQuery),
 			}
 			pr.Out.Host = ""
-			h := svc.secrets.requestHeaders(pr.In.Header).HTTP()
+			h := st.Secrets.requestHeaders(pr.In.Header).HTTP()
 			if info.op != nil {
 				alt, _ := svc.Credentials.Alternative(info.op) // satisfiable: checked in New
-				pr.Out.URL.RawQuery = svc.Credentials.Inject(svc.Spec, alt, h, pr.Out.URL.RawQuery)
+				pr.Out.URL.RawQuery = svc.Credentials.Inject(st.Spec, alt, h, pr.Out.URL.RawQuery)
 			}
 			h.Set(wire.CallerApplicationHeader, info.caller.Application)
 			h.Set(wire.CallerInstanceHeader, info.caller.Instance)

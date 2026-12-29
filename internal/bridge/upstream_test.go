@@ -220,7 +220,8 @@ func TestUpstreamInjectsProviderCredential(t *testing.T) {
 	}))
 	defer srv.Close()
 	up, _ := newUpstream(srv.URL, time.Second)
-	up.spec, up.creds = spec, creds
+	up.setSpec(spec)
+	up.creds = creds
 	cmd := command("/charges", []byte(`{}`), wire.Headers{"x-api-key": {"callers-own-key"}, "content-type": {"application/json"}})
 	if r := up.call(t.Context(), cmd, op); r.Status != 201 {
 		t.Fatalf("%+v", r)

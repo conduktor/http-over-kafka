@@ -1,9 +1,10 @@
 apiVersion: v2
 name: http-over-kafka
-description: Transparent HTTP-over-Kafka gateway, provider bridges, domain event derivers, and mutation stream auditor.
+description: Cloud-native multi-instance HTTP-over-Kafka gateway, provider bridges, domain event derivers, and mutation stream auditor.
 type: application
-version: 0.1.0
-appVersion: "0.1.0"
+version: 0.2.0
+appVersion: "0.2.0"
+icon: https://raw.githubusercontent.com/conduktor/http-over-kafka/main/site/favicon.svg
 home: https://github.com/conduktor/http-over-kafka
 sources:
   - https://github.com/conduktor/http-over-kafka

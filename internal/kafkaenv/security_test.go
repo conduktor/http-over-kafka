@@ -437,3 +437,121 @@ func writeTempFile(t *testing.T, dir, name string, data []byte) string {
 	}
 	return p
 }
+
+func TestDynamicClientCertHotReload(t *testing.T) {
+	caCert, caKey, caPEM := generateCA(t)
+	srvCertPEM, srvKeyPEM := generateLeafCert(t, caCert, caKey, "127.0.0.1", []net.IP{net.ParseIP("127.0.0.1")}, false)
+	v1CertPEM, v1KeyPEM := generateLeafCert(t, caCert, caKey, "hok-bridge-v1", nil, true)
+	v2CertPEM, v2KeyPEM := generateLeafCert(t, caCert, caKey, "hok-bridge-v2", nil, true)
+
+	dir := t.TempDir()
+	caPath := writeTempFile(t, dir, "ca.crt", caPEM)
+	v1Dir := filepath.Join(dir, "..v1")
+	v2Dir := filepath.Join(dir, "..v2")
+	for _, d := range []string{v1Dir, v2Dir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeTempFile(t, v1Dir, "tls.crt", v1CertPEM)
+	writeTempFile(t, v1Dir, "tls.key", v1KeyPEM)
+	writeTempFile(t, v2Dir, "tls.crt", v2CertPEM)
+	writeTempFile(t, v2Dir, "tls.key", v2KeyPEM)
+
+	dataLink := filepath.Join(dir, "..data")
+	if err := os.Symlink("..v1", dataLink); err != nil {
+		t.Fatal(err)
+	}
+	certLink := filepath.Join(dir, "tls.crt")
+	keyLink := filepath.Join(dir, "tls.key")
+	if err := os.Symlink(filepath.Join("..data", "tls.crt"), certLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("..data", "tls.key"), keyLink); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv(kafkaenv.TLSCAFileEnv, caPath)
+	t.Setenv(kafkaenv.TLSCertFileEnv, certLink)
+	t.Setenv(kafkaenv.TLSKeyFileEnv, keyLink)
+
+	clientTLS, err := kafkaenv.TLSConfigFromEnvWithReloadInterval(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srvCert, err := tls.X509KeyPair(srvCertPEM, srvKeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientPool := x509.NewCertPool()
+	clientPool.AddCert(caCert)
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{srvCert},
+		ClientCAs:    clientPool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	handshakePeerCN := func() string {
+		t.Helper()
+		peerCh := make(chan string, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			conn, err := ln.Accept()
+			if err != nil {
+				errCh <- err
+				return
+			}
+			defer conn.Close()
+			tc := conn.(*tls.Conn)
+			if err := tc.Handshake(); err != nil {
+				errCh <- err
+				return
+			}
+			peerCh <- tc.ConnectionState().PeerCertificates[0].Subject.CommonName
+		}()
+		cfg := clientTLS.Clone()
+		cfg.ServerName = "127.0.0.1"
+		c, err := tls.Dial("tcp", ln.Addr().String(), cfg)
+		if err != nil {
+			t.Fatalf("tls.Dial: %v", err)
+		}
+		_ = c.Close()
+		select {
+		case cn := <-peerCh:
+			return cn
+		case err := <-errCh:
+			t.Fatalf("server handshake: %v", err)
+			return ""
+		}
+	}
+
+	if got := handshakePeerCN(); got != "hok-bridge-v1" {
+		t.Fatalf("initial CN = %q, want hok-bridge-v1", got)
+	}
+
+	// Simulate cert-manager atomic Secret symlink rotation ..data -> ..v2.
+	tmpLink := filepath.Join(dir, "..data_tmp")
+	if err := os.Symlink("..v2", tmpLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmpLink, dataLink); err != nil {
+		t.Fatal(err)
+	}
+	if got := handshakePeerCN(); got != "hok-bridge-v2" {
+		t.Fatalf("rotated CN = %q, want hok-bridge-v2", got)
+	}
+
+	// Corrupt the key file on disk: dynamicClientCert must fail-safe to cached v2!
+	if err := os.WriteFile(filepath.Join(v2Dir, "tls.key"), []byte("corrupt-pem"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := handshakePeerCN(); got != "hok-bridge-v2" {
+		t.Fatalf("fallback CN after corrupt write = %q, want cached hok-bridge-v2", got)
+	}
+}

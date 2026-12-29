@@ -66,11 +66,12 @@ func (g *Gateway) observe(w http.ResponseWriter, r *http.Request, requestID stri
 	}
 	reqTooLarge := len(reqPrefix) > wire.MaxBodyBytes
 
-	rawQuery := svc.secrets.rawQuery(r.URL.RawQuery)
-	filteredHeaders := svc.secrets.requestHeaders(r.Header)
+	st := svc.current()
+	rawQuery := st.Secrets.rawQuery(r.URL.RawQuery)
+	filteredHeaders := st.Secrets.requestHeaders(r.Header)
 	h := filteredHeaders.HTTP()
 	alt, _ := svc.Credentials.Alternative(match.Operation) // satisfiable: checked in New
-	outQuery := svc.Credentials.Inject(svc.Spec, alt, h, rawQuery)
+	outQuery := svc.Credentials.Inject(st.Spec, alt, h, rawQuery)
 
 	h.Set(wire.CallerApplicationHeader, caller.Application)
 	h.Set(wire.CallerInstanceHeader, caller.Instance)
@@ -203,16 +204,17 @@ func (g *Gateway) recordObserved(
 	reqTooLarge bool,
 	wireResp wire.Response,
 ) {
+	svcName := svc.current().Spec.Name()
 	if reqTooLarge {
 		g.dropObserved("observed request body exceeds max bytes, result dropped",
-			"requestId", requestID, "service", svc.Spec.Name(), "operation", match.Operation.ID)
+			"requestId", requestID, "service", svcName, "operation", match.Operation.ID)
 		return
 	}
 	// Fast pre-check before marshaling JSON and computing an Ed25519 signature:
 	// when Kafka is disconnected, drop immediately with zero cryptographic waste.
 	if !g.KafkaConnected() {
 		g.dropObserved("kafka not ready, dropping observed result",
-			"requestId", requestID, "service", svc.Spec.Name(), "operation", match.Operation.ID)
+			"requestId", requestID, "service", svcName, "operation", match.Operation.ID)
 		return
 	}
 
@@ -225,7 +227,7 @@ func (g *Gateway) recordObserved(
 	cmd := wire.Command{
 		V:              wire.Version,
 		RequestID:      requestID,
-		Service:        svc.Spec.Name(),
+		Service:        svcName,
 		OperationID:    match.Operation.ID,
 		Method:         r.Method,
 		PathTemplate:   match.Operation.PathTemplate,
@@ -252,7 +254,7 @@ func (g *Gateway) recordObserved(
 		g.dropObserved("observed result encode failed, dropped", "requestId", requestID, "err", err)
 		return
 	}
-	g.enqueueObserved(rec, requestID, svc.Spec.Name(), match.Operation.ID)
+	g.enqueueObserved(rec, requestID, svcName, match.Operation.ID)
 }
 
 func (g *Gateway) enqueueObserved(rec *kgo.Record, requestID, service, operation string) {

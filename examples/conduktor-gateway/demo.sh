@@ -56,7 +56,7 @@ for i in $(seq 1 60); do
 done
 
 # Wait until hok-bridge-orders and hok-deriver-orders have provisioned topics via Conduktor Gateway.
-compose exec -T kafka bash -ec '
+compose exec -T kafka bash -es <<'SH'
 cat > /tmp/admin.properties <<EOF
 security.protocol=SASL_PLAINTEXT
 sasl.mechanism=PLAIN
@@ -71,7 +71,7 @@ for i in $(seq 1 30); do
 done
 echo "ERROR: timed out waiting for orders.events and bridge layout topics" >&2
 exit 1
-'
+SH
 echo "Ready: hok-gateway (${HOK_URL}) -> conduktor-gateway:6969 -> kafka:29092"
 
 # Map external SASL principals to GatewayServiceAccounts so username-scoped interceptors match cleanly.

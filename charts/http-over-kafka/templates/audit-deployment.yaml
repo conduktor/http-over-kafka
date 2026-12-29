@@ -1,4 +1,5 @@
 {{- if .Values.audit.enabled }}
+{{- $adminPort := .Values.audit.adminPort | default 9080 -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -26,6 +27,7 @@ spec:
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/component: audit
     spec:
+      terminationGracePeriodSeconds: {{ .Values.audit.terminationGracePeriodSeconds | default 20 }}
       {{- with .Values.image.pullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -38,7 +40,17 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
+          ports:
+            - name: admin
+              containerPort: {{ $adminPort }}
+              protocol: TCP
           env:
+            - name: HOK_ADMIN_ADDR
+              value: {{ printf ":%v" $adminPort | quote }}
+            - name: HOK_LOG_FORMAT
+              value: {{ (.Values.logging.format | default "json") | quote }}
+            - name: HOK_LOG_LEVEL
+              value: {{ (.Values.logging.level | default "info") | quote }}
             - name: KAFKA_BROKERS
               value: {{ .Values.kafka.brokers | quote }}
             - name: HOK_AUDIT_GROUP
@@ -71,6 +83,18 @@ spec:
           envFrom:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: admin
+            initialDelaySeconds: 3
+            periodSeconds: 5
           resources:
             {{- toYaml .Values.audit.resources | nindent 12 }}
       {{- with .Values.audit.nodeSelector }}

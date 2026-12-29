@@ -171,6 +171,9 @@ type Gateway struct {
 	cfg                    Config
 	log                    *slog.Logger
 	services               map[string]*service
+	projMu                 sync.RWMutex
+	projCtx                context.Context
+	projWG                 sync.WaitGroup
 	projectors             map[string]*topicProjector
 	replies                *replies
 	asyncStatuses          *asyncCache
@@ -181,8 +184,12 @@ type Gateway struct {
 	obsMu                  sync.Mutex
 	obsAccepting           bool
 	tracer                 *telemetry.Tracer
-	kafkaRequired          bool
-	hasAsync               bool
+	kafkaRequired          atomic.Bool
+	hasAsync               atomic.Bool
+	asyncRuntimeMu         sync.Mutex
+	asyncRunning           bool
+	asyncConsumer          *kgo.Client
+	asyncWG                sync.WaitGroup
 	running                atomic.Bool
 	runID                  atomic.Pointer[string]
 	producer               atomic.Pointer[kgo.Client]
@@ -194,11 +201,18 @@ type Gateway struct {
 	undeclaredPassthroughs atomic.Int64
 }
 
+type serviceState struct {
+	Spec    *apispec.Service
+	Secrets secretFilter
+}
+
 type service struct {
 	Service
-	secrets secretFilter
-	proxy   http.Handler
+	state atomic.Pointer[serviceState]
+	proxy http.Handler
 }
+
+func (s *service) current() *serviceState { return s.state.Load() }
 
 func New(cfg Config) (*Gateway, error) {
 	var errs []error
@@ -277,7 +291,8 @@ func New(cfg Config) (*Gateway, error) {
 		if err := s.Credentials.Check(s.Spec, opCallsUpstream); err != nil {
 			return nil, fmt.Errorf("gateway config: %w", err)
 		}
-		svc := &service{Service: s, secrets: newSecretFilter(s.Spec.Secrets())}
+		svc := &service{Service: s}
+		svc.state.Store(&serviceState{Spec: s.Spec, Secrets: newSecretFilter(s.Spec.Secrets())})
 		if hasUpstream {
 			svc.proxy = g.newPassthrough(svc)
 		}
@@ -285,17 +300,17 @@ func New(cfg Config) (*Gateway, error) {
 		for _, op := range s.Spec.Operations() {
 			if op.Transported() {
 				if op.Mode == apispec.ModeSync || op.Mode == apispec.ModeAsync {
-					g.kafkaRequired = true
+					g.kafkaRequired.Store(true)
 				}
 				if op.Mode == apispec.ModeAsync {
-					g.hasAsync = true
+					g.hasAsync.Store(true)
 				}
 			}
 			if op.ReadModel == nil {
 				continue
 			}
 			if op.ReadModel.OnUnavailable == apispec.OnUnavailableFail {
-				g.kafkaRequired = true
+				g.kafkaRequired.Store(true)
 			}
 			projKey := op.ReadModel.ProjectionKey()
 			proj, exists := g.projectors[projKey]
@@ -339,7 +354,130 @@ func serviceNeedsUpstream(s Service) bool {
 		slices.ContainsFunc(s.Spec.Operations(), opCallsUpstream)
 }
 
-func (g *Gateway) needsKafka() bool { return g.kafkaRequired }
+func (g *Gateway) needsKafka() bool { return g.kafkaRequired.Load() }
+
+// UpdateServiceSpec atomically hot-reloads the OpenAPI contract for an
+// already-configured service without dropping active HTTP connections. Any
+// invalid contract or unsatisfied credential check fails closed while leaving
+// the previous contract active.
+func (g *Gateway) UpdateServiceSpec(name string, newSpec *apispec.Service) error {
+	svc, ok := g.services[name]
+	if !ok {
+		return fmt.Errorf("gateway reload: unknown service %q", name)
+	}
+	if newSpec == nil || newSpec.Name() != name {
+		return fmt.Errorf("gateway reload: spec service mismatch for %q", name)
+	}
+	cand := svc.Service
+	cand.Spec = newSpec
+	if serviceNeedsUpstream(cand) && svc.proxy == nil {
+		return fmt.Errorf("gateway reload: service %q needs an absolute upstream URL", name)
+	}
+	if err := svc.Credentials.Check(newSpec, opCallsUpstream); err != nil {
+		return fmt.Errorf("gateway reload: %w", err)
+	}
+
+	producer := g.producer.Load()
+	if producer != nil && serviceHasMode(newSpec, apispec.ModeObserve) {
+		tctx, cancel := context.WithTimeout(context.Background(), prepareTimeout)
+		err := kafkaenv.EnsureTopics(tctx, kadm.NewClient(producer), kafkaenv.ResultTopic(name, g.cfg.Partitions))
+		cancel()
+		if err != nil {
+			return fmt.Errorf("gateway reload: ensure observe result topic: %w", err)
+		}
+	}
+
+	needAsync := false
+	for _, op := range newSpec.Operations() {
+		if op.Transported() {
+			if op.Mode == apispec.ModeSync || op.Mode == apispec.ModeAsync {
+				g.kafkaRequired.Store(true)
+			}
+			if op.Mode == apispec.ModeAsync {
+				needAsync = true
+				g.hasAsync.Store(true)
+			}
+		}
+		if op.ReadModel != nil && op.ReadModel.OnUnavailable == apispec.OnUnavailableFail {
+			g.kafkaRequired.Store(true)
+		}
+	}
+	if needAsync && producer != nil {
+		if err := g.ensureAsyncRuntime(producer); err != nil {
+			return fmt.Errorf("gateway reload: start async status consumer: %w", err)
+		}
+	}
+
+	g.projMu.Lock()
+	for _, op := range newSpec.Operations() {
+		if op.ReadModel == nil {
+			continue
+		}
+		projKey := op.ReadModel.ProjectionKey()
+		proj, exists := g.projectors[projKey]
+		if !exists {
+			proj = newTopicProjector(projKey, op.ReadModel, g.cfg.Brokers, g.log)
+			proj.registerOp(op.ReadModel)
+			g.projectors[projKey] = proj
+			if g.projCtx != nil {
+				runCtx := g.projCtx
+				g.projWG.Add(1)
+				go func(p *topicProjector) {
+					defer g.projWG.Done()
+					p.run(runCtx)
+				}(proj)
+			}
+			continue
+		}
+		proj.registerOp(op.ReadModel)
+	}
+	g.projMu.Unlock()
+
+	svc.state.Store(&serviceState{
+		Spec:    newSpec,
+		Secrets: newSecretFilter(newSpec.Secrets()),
+	})
+	return nil
+}
+
+func (g *Gateway) ensureAsyncRuntime(producer *kgo.Client) error {
+	g.asyncRuntimeMu.Lock()
+	defer g.asyncRuntimeMu.Unlock()
+	if g.asyncRunning {
+		return nil
+	}
+	g.projMu.RLock()
+	runCtx := g.projCtx
+	g.projMu.RUnlock()
+	if runCtx == nil {
+		return nil
+	}
+	tctx, cancel := context.WithTimeout(runCtx, prepareTimeout)
+	err := kafkaenv.EnsureTopics(tctx, kadm.NewClient(producer), asyncStatusTopicDef())
+	cancel()
+	if err != nil {
+		return err
+	}
+	cl, err := kgo.NewClient(kafkaenv.ClientOpts(g.cfg.Brokers,
+		kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{
+			asyncStatusTopic: {0: kgo.NewOffset().AtStart()},
+		}),
+		kgo.FetchIsolationLevel(kgo.ReadCommitted()),
+		kgo.KeepControlRecords(),
+	)...)
+	if err != nil {
+		return err
+	}
+	runID := g.currentRunID()
+	g.asyncConsumer = cl
+	g.asyncRunning = true
+	g.asyncWG.Add(1)
+	go func() {
+		defer g.asyncWG.Done()
+		g.consumeAsyncStatus(runCtx, cl, runID)
+	}()
+	return nil
+}
 
 // KafkaConnected reports whether the gateway has provisioned its Kafka topics,
 // caught up any replicated async state, and opened its producer and reply
@@ -397,30 +535,44 @@ func (g *Gateway) Run(ctx context.Context) error {
 	})
 	defer unregObsBytes()
 
+	g.projMu.Lock()
+	g.projCtx = ctx
 	projectorsByTopic := map[string][]*topicProjector{}
+	initialProjs := make([]*topicProjector, 0, len(g.projectors))
 	for _, proj := range g.projectors {
 		projectorsByTopic[proj.topic] = append(projectorsByTopic[proj.topic], proj)
+		initialProjs = append(initialProjs, proj)
 	}
-	for topic, projs := range projectorsByTopic {
-		unreg := gwReadModelEntities.Func(telemetry.Labels{"topic": topic}, func() float64 {
+	for _, proj := range initialProjs {
+		g.projWG.Add(1)
+		go func(p *topicProjector) {
+			defer g.projWG.Done()
+			p.run(ctx)
+		}(proj)
+	}
+	g.projMu.Unlock()
+
+	for topic := range projectorsByTopic {
+		t := topic
+		unreg := gwReadModelEntities.Func(telemetry.Labels{"topic": t}, func() float64 {
+			g.projMu.RLock()
+			defer g.projMu.RUnlock()
 			best := 0
-			for _, p := range projs {
-				best = max(best, p.entityCount())
+			for _, p := range g.projectors {
+				if p.topic == t {
+					best = max(best, p.entityCount())
+				}
 			}
 			return float64(best)
 		})
 		defer unreg()
 	}
-
-	var projWG sync.WaitGroup
-	for _, proj := range g.projectors {
-		projWG.Add(1)
-		go func(p *topicProjector) {
-			defer projWG.Done()
-			p.run(ctx)
-		}(proj)
-	}
-	defer projWG.Wait()
+	defer func() {
+		g.projMu.Lock()
+		g.projCtx = nil
+		g.projMu.Unlock()
+		g.projWG.Wait()
+	}()
 
 	clientOpts := kafkaenv.ClientOpts(g.cfg.Brokers,
 		// franz-go lingers 10ms by default: pure latency for a request/reply
@@ -468,12 +620,22 @@ func (g *Gateway) Run(ctx context.Context) error {
 	}
 	start := offsets.replyEnd
 
-	var asyncWG sync.WaitGroup
+	defer func() {
+		g.asyncRuntimeMu.Lock()
+		ac := g.asyncConsumer
+		g.asyncConsumer = nil
+		g.asyncRunning = false
+		g.asyncRuntimeMu.Unlock()
+		if ac != nil {
+			ac.Close()
+		}
+		g.asyncWG.Wait()
+	}()
 	if asyncConsumer != nil {
-		defer func() {
-			asyncConsumer.Close()
-			asyncWG.Wait()
-		}()
+		g.asyncRuntimeMu.Lock()
+		g.asyncConsumer = asyncConsumer
+		g.asyncRunning = true
+		g.asyncRuntimeMu.Unlock()
 	}
 
 	// Start at the end offset read above, not "at end" resolved lazily: any
@@ -518,9 +680,9 @@ func (g *Gateway) Run(ctx context.Context) error {
 	}()
 
 	if asyncConsumer != nil {
-		asyncWG.Add(1)
+		g.asyncWG.Add(1)
 		go func() {
-			defer asyncWG.Done()
+			defer g.asyncWG.Done()
 			g.consumeAsyncStatus(ctx, asyncConsumer, runID)
 		}()
 	}
@@ -609,7 +771,7 @@ func (g *Gateway) prepareAndCatchUp(ctx context.Context, producer *kgo.Client, r
 	if err := kerr.ErrorForCode(initResp.ErrorCode); err != nil {
 		return prepareOffsets{}, nil, fmt.Errorf("init producer id: %w", err)
 	}
-	if !g.hasAsync {
+	if !g.hasAsync.Load() {
 		return offsets, nil, nil
 	}
 	g.resetAsyncAppliedOffset()
@@ -646,11 +808,12 @@ func (g *Gateway) prepare(ctx context.Context, adm *kadm.Client, replyTopic stri
 	topics := []kafkaenv.Topic{kafkaenv.ReplyTopic(g.cfg.Instance)}
 	for name, svc := range g.services {
 		topics = append(topics, kafkaenv.CommandTopic(name, g.cfg.Partitions))
-		if serviceHasMode(svc.Spec, apispec.ModeObserve) {
+		if serviceHasMode(svc.current().Spec, apispec.ModeObserve) {
 			topics = append(topics, kafkaenv.ResultTopic(name, g.cfg.Partitions))
 		}
 	}
-	if g.hasAsync {
+	useAsync := g.hasAsync.Load()
+	if useAsync {
 		topics = append(topics, asyncStatusTopicDef())
 	}
 	if err := kafkaenv.EnsureTopics(ctx, adm, topics...); err != nil {
@@ -661,7 +824,7 @@ func (g *Gateway) prepare(ctx context.Context, adm *kadm.Client, replyTopic stri
 		allTopicNames = append(allTopicNames, tp.Name)
 	}
 	offsetTopics := []string{replyTopic}
-	if g.hasAsync {
+	if useAsync {
 		offsetTopics = append(offsetTopics, asyncStatusTopic)
 	}
 	starts, err := adm.ListStartOffsets(ctx, offsetTopics...)
@@ -690,7 +853,7 @@ func (g *Gateway) prepare(ctx context.Context, adm *kadm.Client, replyTopic stri
 		return prepareOffsets{}, err
 	}
 	out := prepareOffsets{replyStart: rs.Offset, replyEnd: re.Offset}
-	if g.hasAsync {
+	if useAsync {
 		as, ok1 := starts.Lookup(asyncStatusTopic, 0)
 		ae, ok2 := ends.Lookup(asyncStatusTopic, 0)
 		if !ok1 || !ok2 {
@@ -731,23 +894,25 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fmt.Sprintf("no service is routed for host %q", r.Host))
 		return
 	}
+	st := svc.current()
+	svcName := st.Spec.Name()
 	sw := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 	w = sw
 	modeLabel := "rejected"
 	span := g.tracer.Start(r.Header.Get("traceparent"), "gateway.http", telemetry.SpanKindServer)
-	span.SetString("hok.service", svc.Spec.Name())
+	span.SetString("hok.service", svcName)
 	span.SetString("hok.request_id", requestID)
 	span.SetString("http.request.method", r.Method)
 	defer func() {
 		elapsed := time.Since(start)
 		codeStr := statusString(sw.status)
 		labels := telemetry.Labels{
-			"service": svc.Spec.Name(),
+			"service": svcName,
 			"mode":    modeLabel,
 			"status":  codeStr,
 		}
 		gwRequestsTotal.Inc(labels)
-		gwRequestDuration.ObserveDuration(telemetry.Labels{"service": svc.Spec.Name(), "mode": modeLabel}, elapsed)
+		gwRequestDuration.ObserveDuration(telemetry.Labels{"service": svcName, "mode": modeLabel}, elapsed)
 		span.SetString("hok.mode", modeLabel)
 		span.SetInt("http.response.status_code", int64(sw.status))
 		if sw.status >= 500 {
@@ -764,19 +929,19 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, requestID, http.StatusUnauthorized, ProblemUnauthorized, "Unauthorized", ae.detail)
 		return
 	}
-	match, err := svc.Spec.Resolve(r.Method, r.URL.EscapedPath())
+	match, err := st.Spec.Resolve(r.Method, r.URL.EscapedPath())
 	if err != nil && r.Method == http.MethodHead {
 		var mna *apispec.MethodNotAllowedError
 		if errors.As(err, &mna) {
 			// Serve HEAD via the GET operation only when no explicit HEAD route exists.
-			match, err = svc.Spec.Resolve(http.MethodGet, r.URL.EscapedPath())
+			match, err = st.Spec.Resolve(http.MethodGet, r.URL.EscapedPath())
 		}
 	}
 	if err != nil {
 		if svc.PassthroughUndeclared && (errors.Is(err, apispec.ErrNoOperation) || errors.Is(err, apispec.ErrMethodNotAllowed)) {
 			modeLabel = "undeclared"
 			g.undeclaredPassthroughs.Add(1)
-			gwUndeclaredPassthroughsTotal.Inc(telemetry.Labels{"instance": g.cfg.Instance, "service": svc.Spec.Name()})
+			gwUndeclaredPassthroughsTotal.Inc(telemetry.Labels{"instance": g.cfg.Instance, "service": svcName})
 			g.passthrough(w, r, requestID, svc, nil, caller)
 			return
 		}
@@ -793,7 +958,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeProblem(w, requestID, http.StatusNotFound, ProblemNoOperation, "No such operation",
-			svc.Spec.Name()+" declares no operation for this path")
+			svcName+" declares no operation for this path")
 		return
 	}
 	span.SetString("hok.operation", match.Operation.ID)
@@ -882,20 +1047,21 @@ func (g *Gateway) buildSignedCommand(w http.ResponseWriter, r *http.Request, req
 		return wire.Command{}, nil, false
 	}
 
+	st := svc.current()
 	now := start.UTC()
 	deadline := now.Add(g.cfg.Timeout)
 	cmd := wire.Command{
 		V:              wire.Version,
 		RequestID:      requestID,
-		Service:        svc.Spec.Name(),
+		Service:        st.Spec.Name(),
 		OperationID:    match.Operation.ID,
 		Method:         r.Method,
 		PathTemplate:   match.Operation.PathTemplate,
 		Path:           r.URL.EscapedPath(),
-		RawQuery:       svc.secrets.rawQuery(r.URL.RawQuery),
+		RawQuery:       st.Secrets.rawQuery(r.URL.RawQuery),
 		PathParams:     match.PathParams,
 		Caller:         caller,
-		Headers:        svc.secrets.requestHeaders(r.Header),
+		Headers:        st.Secrets.requestHeaders(r.Header),
 		Body:           wire.NewBody(body),
 		IdempotencyKey: idemKey,
 		TraceParent:    r.Header.Get("traceparent"),
@@ -933,7 +1099,7 @@ func (g *Gateway) mutate(w http.ResponseWriter, r *http.Request, requestID strin
 	idemKey := cmd.IdempotencyKey
 
 	// Registered before producing: the Response cannot overtake its waiter.
-	reply := g.replies.register(requestID, svc.Spec.Name())
+	reply := g.replies.register(requestID, cmd.Service)
 	defer g.replies.forget(requestID)
 
 	// The command outlives the connection (D4): a caller hanging up must not

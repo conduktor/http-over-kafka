@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -167,7 +168,7 @@ type Bridge struct {
 	cmdTopic   string
 	stateTopic string
 	verifier   wire.CommandVerifier
-	spec       *apispec.Service
+	specPtr    atomic.Pointer[apispec.Service]
 	up         *upstream
 	hasher     kgo.TopicPartitioner
 	partitions int // of the command topic, fixed at startup
@@ -289,7 +290,8 @@ func New(cfg Config) (*Bridge, error) {
 	}); err != nil {
 		return nil, err
 	}
-	up.spec, up.creds = cfg.Spec, cfg.Credentials
+	up.setSpec(cfg.Spec)
+	up.creds = cfg.Credentials
 	cmdTopic := wire.CommandTopic(cfg.Service)
 	tracer := cfg.Tracer
 	ownsTracer := false
@@ -297,14 +299,13 @@ func New(cfg Config) (*Bridge, error) {
 		tracer = telemetry.TracerFromEnv("hok-bridge." + cfg.Service)
 		ownsTracer = tracer != nil
 	}
-	return &Bridge{
+	b := &Bridge{
 		cfg:        cfg,
 		log:        cfg.Log.With("service", cfg.Service, "instance", cfg.Instance),
 		cmdTopic:   cmdTopic,
 		stateTopic: StateTopic(cfg.Service),
 		verifier: wire.CommandVerifier{Keys: cfg.Keys, Service: cfg.Service, Now: cfg.Now,
 			ClockSkew: cfg.ClockSkew, MaxTTL: cfg.MaxTTL},
-		spec:        cfg.Spec,
 		up:          up,
 		hasher:      kgo.StickyKeyPartitioner(nil).ForTopic(cmdTopic),
 		workers:     map[int32]*partition{},
@@ -312,7 +313,43 @@ func New(cfg Config) (*Bridge, error) {
 		metrics:     newBridgeMetrics(cfg.Metrics, cfg.Service),
 		tracer:      tracer,
 		ownsTracer:  ownsTracer,
-	}, nil
+	}
+	b.specPtr.Store(cfg.Spec)
+	return b, nil
+}
+
+func (b *Bridge) currentSpec() *apispec.Service { return b.specPtr.Load() }
+
+// UpdateSpec atomically hot-reloads the OpenAPI contract of the service.
+// When the new contract promotes an operation into sync/async transported mode,
+// active partition workers immediately run an incremental reopen so prior
+// observe-mode idempotency keys are claimed before executing new sync commands.
+func (b *Bridge) UpdateSpec(ctx context.Context, newSpec *apispec.Service) error {
+	if newSpec == nil || newSpec.Name() != b.cfg.Service {
+		return errors.New("bridge reload: spec missing or for another service")
+	}
+	if err := b.cfg.Credentials.Check(newSpec, func(op *apispec.Operation) bool {
+		return op.Transported() && op.Mode != apispec.ModeObserve
+	}); err != nil {
+		return fmt.Errorf("bridge reload: %w", err)
+	}
+	oldOps := b.transportedOps()
+	b.specPtr.Store(newSpec)
+	b.up.setSpec(newSpec)
+	newOps := b.transportedOps()
+
+	if !slices.Equal(oldOps, newOps) {
+		b.mu.Lock()
+		active := make([]*partition, 0, len(b.workers))
+		for _, w := range b.workers {
+			active = append(active, w)
+		}
+		b.mu.Unlock()
+		for _, w := range active {
+			w.triggerReopen(ctx)
+		}
+	}
+	return nil
 }
 
 func (b *Bridge) now() time.Time { return b.cfg.Now() }
@@ -332,11 +369,12 @@ func commandTransportKey(cmd wire.Command) string {
 }
 
 func (b *Bridge) transportedOps() []string {
-	if b.spec == nil {
+	spec := b.currentSpec()
+	if spec == nil {
 		return nil
 	}
 	var ops []string
-	for _, op := range b.spec.Operations() {
+	for _, op := range spec.Operations() {
 		if op.Transported() && (op.Mode == apispec.ModeSync || op.Mode == apispec.ModeAsync) {
 			ops = append(ops, opTransportKey(op))
 		}

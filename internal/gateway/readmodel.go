@@ -175,9 +175,11 @@ func newTopicProjector(key string, rm *apispec.ReadModel, brokers []string, log 
 }
 
 func (p *topicProjector) registerOp(rm *apispec.ReadModel) {
+	p.mu.Lock()
 	if rm.MaxLag > 0 && (p.minMaxLag == 0 || rm.MaxLag < p.minMaxLag) {
 		p.minMaxLag = rm.MaxLag
 	}
+	p.mu.Unlock()
 }
 
 func (p *topicProjector) invalidateForRebuild(reason string) {
@@ -218,10 +220,13 @@ func (p *topicProjector) markBrokerOK(now time.Time) {
 }
 
 func (p *topicProjector) run(ctx context.Context) {
+	p.mu.RLock()
+	minLag := p.minMaxLag
+	p.mu.RUnlock()
 	refreshInterval := defaultRefreshInterval
 	fetchMaxWait := defaultFetchMaxWait
-	if p.minMaxLag > 0 {
-		cadence := max(p.minMaxLag/4, 25*time.Millisecond)
+	if minLag > 0 {
+		cadence := max(minLag/4, 25*time.Millisecond)
 		refreshInterval = min(refreshInterval, cadence)
 		fetchMaxWait = min(fetchMaxWait, cadence)
 	}
@@ -741,6 +746,8 @@ func shallowMergeJSON(existing, incoming []byte) []byte {
 // ProjectionReady reports whether all configured read-model projectors for
 // topic have discovered the topic and caught up to its initial watermark.
 func (g *Gateway) ProjectionReady(topic string) bool {
+	g.projMu.RLock()
+	defer g.projMu.RUnlock()
 	found := false
 	for _, p := range g.projectors {
 		if p.topic == topic {
@@ -756,7 +763,8 @@ func (g *Gateway) ProjectionReady(topic string) bool {
 func (g *Gateway) serveReadModel(w http.ResponseWriter, r *http.Request, requestID string, svc *service, match apispec.Match, caller wire.Caller) {
 	op := match.Operation
 	rm := op.ReadModel
-	svcName := svc.Spec.Name()
+	st := svc.current()
+	svcName := st.Spec.Name()
 	opLabel := op.ID
 	if opLabel == "" {
 		opLabel = op.Method + " " + op.PathTemplate
@@ -772,7 +780,9 @@ func (g *Gateway) serveReadModel(w http.ResponseWriter, r *http.Request, request
 		}
 	}
 
+	g.projMu.RLock()
 	proj := g.projectors[rm.ProjectionKey()]
+	g.projMu.RUnlock()
 	now := time.Now()
 
 	handleUnavailable := func(reason string) {
@@ -848,7 +858,7 @@ func (g *Gateway) serveReadModel(w http.ResponseWriter, r *http.Request, request
 
 	// Collection read model: parse optional query controls (limit, offset, sort,
 	// and top-level field equality filters), then snapshot and render.
-	colQuery, err := parseCollectionQuery(svc.secrets.rawQuery(r.URL.RawQuery))
+	colQuery, err := parseCollectionQuery(st.Secrets.rawQuery(r.URL.RawQuery))
 	if err != nil {
 		writeProblem(w, requestID, http.StatusBadRequest, ProblemInvalidRequest, "Invalid request", err.Error())
 		return
@@ -1170,7 +1180,7 @@ func evalReadModelKey(e apispec.Expr, r *http.Request, svc *service, pathParams 
 			return "", fmt.Errorf("query parameter %q must not be repeated", name)
 		}
 	case apispec.RequestHeaders:
-		hdrs := svc.secrets.requestHeaders(r.Header)
+		hdrs := svc.current().Secrets.requestHeaders(r.Header)
 		vs := hdrs[name]
 		if len(vs) == 0 || vs[0] == "" {
 			return "", fmt.Errorf("header %q is required", name)

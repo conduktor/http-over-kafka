@@ -1,12 +1,16 @@
 # http-over-kafka Helm Chart
 
-Production Kubernetes deployment chart for **http-over-kafka**:
+Cloud-native, multi-instance Kubernetes chart for **http-over-kafka**:
 
-- **Gateway (`templates/gateway-deployment.yaml`, `templates/gateway-service.yaml`)**: HTTP entry point routing `GET`/`HEAD`/`OPTIONS` directly and transporting mutations (`POST`/`PUT`/`PATCH`/`DELETE`) over Kafka (`http.requests.<svc>` -> `http.responses.<instance>`).
-- **Provider Bridges & Domain Event Derivers (`templates/bridges.yaml`)**: Deploys `bridge-<service>` for every entry in `.Values.services` (enforcing at-most-once HTTP side effects and writing authenticated `http.results.<svc>`), plus optional `deriver-<service>` turning authenticated `Results` into CloudEvents 1.0 Kafka domain events.
-- **Mutation Stream Auditor (`templates/audit-deployment.yaml`)**: Optional independent audit consumer streaming verified commands and results as JSON lines.
-- **OpenAPI Contracts (`templates/specs-configmap.yaml`)**: Mounts `<service>.openapi.yaml` contracts into `/etc/hok/specs` across gateway, bridge, and deriver pods.
-- **Prometheus ServiceMonitor (`templates/servicemonitor.yaml`)**: Optional Prometheus Operator `ServiceMonitor`.
+- **Multi-Instance Gateway (`templates/gateway-deployment.yaml`, `templates/gateway-service.yaml`)**: Deploys a multi-replica `StatefulSet` (`replicas: 2` by default, `podManagementPolicy: Parallel`) so each pod receives a deterministic ordinal identity (`<fullname>-gateway-0`, `<fullname>-gateway-1`, ...) for stable `http.responses.<instance>` reply topics (SPEC.md D11) and zero orphan topics across rolling updates.
+- **Multi-Instance Provider Bridges & Domain Event Derivers (`templates/bridges.yaml`)**: Deploys `bridge-<service>` (`replicas: 2` by default, sharing Kafka partitions with anti-affinity across nodes) plus optional `deriver-<service>` (`Recreate` strategy for immediate transactional producer fencing). All containers expose `/healthz`, `/readyz`, and `/metrics` on port `9080` and emit uniform JSON logs on `stderr`.
+- **Live Hot-Reload**: Mounted OpenAPI `ConfigMap` contracts (`/etc/hok/specs/<service>.openapi.yaml`) and `cert-manager` Kafka mTLS client certificates are automatically hot-reloaded without restarting pods.
+- **Resilience, Autoscaling & Zero-Trust Networking**:
+  - `PodDisruptionBudget` (`templates/pdb.yaml`) enabled by default for multi-replica gateways and bridges.
+  - `HorizontalPodAutoscaler` (`templates/hpa.yaml`) for gateway HTTP scaling (`gateway.autoscaling.enabled`).
+  - **KEDA** `ScaledObject` (`templates/keda.yaml`) for Kafka consumer-lag autoscaling on bridges (`bridgeDefaults.keda.enabled`), bounded automatically by `kafka.partitions`.
+  - `ServiceMonitor` + `PodMonitor` (`templates/servicemonitor.yaml`) scraping every `gateway`, `bridge`, `deriver`, and `audit` pod.
+  - `NetworkPolicy` (`templates/networkpolicy.yaml`) locking down ingress to HTTP `:8080` and admin/metrics `:9080`.
 
 ## Prerequisites & Cryptographic Role Separation (D10)
 
@@ -14,10 +18,7 @@ Generate distinct Ed25519 key pairs for the `gateway` and `bridge` roles using `
 
 ```bash
 hok keygen -role gateway -kid gateway-1
-# Outputs HOK_GATEWAY_SIGNING_KEY and HOK_TRUSTED_GATEWAY_KEYS
-
 hok keygen -role bridge -kid bridge-1
-# Outputs HOK_BRIDGE_SIGNING_KEY and HOK_TRUSTED_BRIDGE_KEYS
 ```
 
 Create role-isolated Kubernetes Secrets so the gateway never holds the bridge signing key and bridges never hold the gateway signing key:
@@ -45,36 +46,32 @@ helm install hok ./charts/http-over-kafka \
   --set gateway.jwt.keys="idp-1:<ed25519-pub-base64>"
 ```
 
-## Custom Services & OpenAPI Contracts
-
-Provide OpenAPI contracts either via `--set-file` into `specsConfigMap.files` or inline per service:
+## High-Availability & Autoscaling Example
 
 ```yaml
-services:
-  - name: orders
-    upstream: "http://orders.default.svc.cluster.local:8081"
-    bridge:
-      replicas: 2
-    deriver:
-      enabled: true
-      replicas: 1
-  - name: payments
-    upstream: "http://payments.default.svc.cluster.local:8082"
-    bridge:
-      replicas: 2
-    deriver:
-      enabled: true
+gateway:
+  kind: StatefulSet
+  replicas: 3
+  pdb:
+    enabled: true
+    maxUnavailable: 1
+  autoscaling:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
 
-specsConfigMap:
-  existingConfigMap: "my-openapi-contracts" # Contains orders.openapi.yaml, payments.openapi.yaml
-
-schemaRegistry:
-  url: "http://schema-registry.kafka.svc.cluster.local:8081"
-  subjectStrategy: "auto"
-
-audit:
-  enabled: true
+bridgeDefaults:
+  stateDir: /var/lib/hok/state
+  stateSizeLimit: 2Gi
+  keda:
+    enabled: true
+    minReplicaCount: 2
+    lagThreshold: 50
 
 serviceMonitor:
+  enabled: true
+
+networkPolicy:
   enabled: true
 ```

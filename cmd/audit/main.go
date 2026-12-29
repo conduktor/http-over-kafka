@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -37,19 +38,23 @@ func main() {
 }
 
 func run() error {
-	// Logs go to stderr: stdout is the audit stream.
-	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	// Logs go to stderr (JSON by default): stdout is reserved for the audit JSONL stream.
+	logger, err := telemetry.LoggerFromEnv()
+	if err != nil {
+		return err
+	}
 	brokers, err := kafkaenv.BrokersFromEnv()
 	if err != nil {
 		return err
 	}
-	var cfg audit.Config
+	var ready atomic.Bool
+	cfg := audit.Config{Logger: logger, Ready: &ready}
 	for role, dst := range map[identity.Role]*identity.TrustedKeys{
 		identity.RoleGateway: &cfg.GatewayKeys,
 		identity.RoleBridge:  &cfg.BridgeKeys,
 	} {
 		if os.Getenv(identity.TrustedKeysEnv(role)) == "" {
-			slog.Warn("no trusted keys: entries will be marked unverified", "role", role, "env", identity.TrustedKeysEnv(role))
+			logger.Warn("no trusted keys: entries will be marked unverified", "role", role, "env", identity.TrustedKeysEnv(role))
 			continue
 		}
 		if *dst, err = identity.TrustedKeysFromEnv(role); err != nil {
@@ -64,13 +69,23 @@ func run() error {
 	defer stop()
 	if adminAddr := strings.TrimSpace(os.Getenv("HOK_ADMIN_ADDR")); adminAddr != "" {
 		mux := http.NewServeMux()
-		mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+		mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok\n"))
+		})
+		mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
+			if !ready.Load() {
+				http.Error(w, "audit consumer not ready", http.StatusServiceUnavailable)
+				return
+			}
+			_, _ = w.Write([]byte("ready\n"))
+		})
 		mux.Handle("GET /metrics", telemetry.DefaultHandler())
 		mux.Handle("HEAD /metrics", telemetry.DefaultHandler())
 		srv := &http.Server{Addr: adminAddr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 		go func() {
 			if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				slog.Error("audit admin server failed", "err", err)
+				logger.Error("audit admin server failed", "err", err)
 			}
 		}()
 		defer func() {
