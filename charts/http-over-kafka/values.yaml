@@ -109,6 +109,10 @@ services:
       upstreamTimeout: "15s"
       idempotencyRetention: "24h"
       sessionTimeout: "10s"
+      # Optional local path for disk-backed dedup responses and signed incremental checkpoints.
+      stateDir: ""
+      stateClaimName: ""
+      stateSizeLimit: ""
       resources:
         requests:
           cpu: 100m
@@ -138,6 +142,10 @@ services:
       upstreamTimeout: "15s"
       idempotencyRetention: "24h"
       sessionTimeout: "10s"
+      # Optional local path for disk-backed dedup responses and signed incremental checkpoints.
+      stateDir: ""
+      stateClaimName: ""
+      stateSizeLimit: ""
       resources:
         requests:
           cpu: 100m
@@ -150,6 +158,8 @@ services:
 
 bridgeDefaults:
   imageRepository: "" # Overrides <image.repositoryPrefix>-bridge
+  stateDir: "" # Default HOK_STATE_DIR when services[*].bridge.stateDir is empty
+  stateSizeLimit: ""
   podAnnotations: {}
   nodeSelector: {}
   tolerations: []

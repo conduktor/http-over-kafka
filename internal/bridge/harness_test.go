@@ -48,6 +48,7 @@ type env struct {
 	trusted       string               // gateway public key, env format
 	keys          identity.TrustedKeys
 	gw            string // gateway instance
+	stateDir      string
 	producer      *kgo.Client
 
 	mu        sync.Mutex
@@ -154,6 +155,7 @@ func (e *env) config() bridge.Config {
 		// Crashed processes leave the group only when their session expires;
 		// 6s is the broker minimum.
 		SessionTimeout: 6 * time.Second,
+		StateDir:       e.stateDir,
 		Log:            slog.New(slog.NewTextHandler(testWriter{e.t}, &slog.HandlerOptions{Level: slog.LevelInfo})),
 	}
 }
@@ -169,7 +171,14 @@ func (w testWriter) Write(p []byte) (int, error) {
 // graceful shutdown) or the test ends.
 func (e *env) start(cfg bridge.Config) (stop func()) {
 	e.t.Helper()
-	b, err := bridge.New(cfg)
+	_, stop = e.startBridge(cfg)
+	return stop
+}
+
+func (e *env) startBridge(cfg bridge.Config) (b *bridge.Bridge, stop func()) {
+	e.t.Helper()
+	var err error
+	b, err = bridge.New(cfg)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -187,7 +196,7 @@ func (e *env) start(cfg bridge.Config) (stop func()) {
 		})
 	}
 	e.t.Cleanup(stop)
-	return stop
+	return b, stop
 }
 
 // awaitMemory waits until the bridge has recorded where its dedup memory
@@ -416,7 +425,8 @@ func TestBridgeProcess(t *testing.T) {
 		Service: service, Brokers: kafkatest.Brokers(t), Spec: spec, Keys: keys, Signer: signer,
 		Upstream: os.Getenv("HOK_UPSTREAM"), Instance: "proc",
 		SessionTimeout: session, Hooks: hooks, MaxInFlight: maxInFlight,
-		Log: slog.New(slog.NewTextHandler(os.Stderr, nil)),
+		StateDir: os.Getenv("HOK_STATE_DIR"),
+		Log:      slog.New(slog.NewTextHandler(os.Stderr, nil)),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -472,6 +482,7 @@ func (e *env) proc(spec, crashAt string, session time.Duration) *proc {
 		"HOK_CRASH_AT="+crashAt,
 		"HOK_SESSION_TIMEOUT="+session.String(),
 		"HOK_MAX_INFLIGHT="+os.Getenv("HOK_MAX_INFLIGHT"),
+		"HOK_STATE_DIR="+e.stateDir,
 	)
 	p := &proc{cmd: c, exit: make(chan error, 1)}
 	defer e.awaitMemory()

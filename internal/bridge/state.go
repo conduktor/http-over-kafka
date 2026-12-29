@@ -119,7 +119,13 @@ type entry struct {
 	// keeping a tight pointer-free compressed slice instead of an unpacked
 	// *wire.Response in RAM for 24h cuts heap retention and GC pointer scanning
 	// dramatically; response() decompresses on demand only on replay.
-	zresp []byte
+	// When StateDir != "", zresp is offloaded to responses.dat after commit
+	// and cleared to nil, leaving only fixed-size value offsets below.
+	zresp   []byte
+	respOff int64
+	respLen uint32
+	respGen uint32
+	respSum [32]byte
 	// Unanswered marks a claim made by a genesis scan: the command itself
 	// has not been answered yet (no Response, no Result).
 	Unanswered bool
@@ -145,10 +151,14 @@ func (e *entry) setResponse(r wire.Response) error {
 		return err
 	}
 	e.zresp = compressTight(b)
+	e.respOff = 0
+	e.respLen = 0
+	e.respGen = 0
+	e.respSum = [32]byte{}
 	return nil
 }
 
-func (e *entry) hasResponse() bool { return e != nil && len(e.zresp) > 0 }
+func (e *entry) hasResponse() bool { return e != nil && (len(e.zresp) > 0 || e.respLen > 0) }
 
 func (e *entry) compressedResponseCap() int {
 	if e == nil {
@@ -157,11 +167,8 @@ func (e *entry) compressedResponseCap() int {
 	return cap(e.zresp)
 }
 
-func (e *entry) response() (wire.Response, error) {
-	if !e.hasResponse() {
-		return wire.Response{}, errors.New("entry has no stored response")
-	}
-	raw, err := stateZstdDec.DecodeAll(e.zresp, nil)
+func decodeCompressedResponse(z []byte) (wire.Response, error) {
+	raw, err := stateZstdDec.DecodeAll(z, nil)
 	if err != nil {
 		return wire.Response{}, fmt.Errorf("decompress stored response: %w", err)
 	}
@@ -172,7 +179,17 @@ func (e *entry) response() (wire.Response, error) {
 	return r, nil
 }
 
+func (e *entry) response() (wire.Response, error) {
+	if e == nil || len(e.zresp) == 0 {
+		return wire.Response{}, errors.New("entry has no stored response")
+	}
+	return decodeCompressedResponse(e.zresp)
+}
+
 func (e entry) MarshalJSON() ([]byte, error) {
+	if len(e.zresp) == 0 && e.respLen > 0 {
+		return nil, errors.New("cannot marshal disk-offloaded entry directly")
+	}
 	we := wireEntry{
 		RequestID:   e.RequestID,
 		Fingerprint: e.Fingerprint,
@@ -310,8 +327,9 @@ func verifyStateRecord(trust identity.TrustedKeys, rec *kgo.Record) error {
 // store is the in-memory view of one state partition, rebuilt by restore.
 type store struct {
 	entries map[string]*entry
-	next    int64  // persisted next offset; records below it are already handled
-	genesis string // see keyGenesis
+	next    int64      // persisted next offset; records below it are already handled
+	genesis string     // see keyGenesis
+	disk    *diskStore // non-nil when Config.StateDir != ""
 }
 
 func (s *store) apply(rec *kgo.Record) error {
@@ -320,6 +338,10 @@ func (s *store) apply(rec *kgo.Record) error {
 		return nil
 	}
 	if rec.Value == nil && key != keyGenesis && key != keyOffset {
+		if s.disk != nil {
+			prev := s.entries[key]
+			s.disk.noteReplayDelete(key, prev != nil && prev.respLen > 0)
+		}
 		delete(s.entries, key)
 		return nil
 	}
@@ -332,6 +354,9 @@ func (s *store) apply(rec *kgo.Record) error {
 		if err := json.Unmarshal(raw, &s.genesis); err != nil {
 			return fmt.Errorf("state genesis at %d: %w", rec.Offset, err)
 		}
+		if s.disk != nil {
+			s.disk.noteReplayGenesis(s.genesis)
+		}
 	case keyOffset:
 		var o offsetValue
 		if err := json.Unmarshal(raw, &o); err != nil {
@@ -342,6 +367,12 @@ func (s *store) apply(rec *kgo.Record) error {
 		var e entry
 		if err := json.Unmarshal(raw, &e); err != nil {
 			return fmt.Errorf("state %s at %d: %w", key, rec.Offset, err)
+		}
+		if s.disk != nil {
+			prev := s.entries[key]
+			if err := s.disk.offloadDuringReplay(key, &e, prev != nil && prev.respLen > 0); err != nil {
+				return fmt.Errorf("offload state %s at %d: %w", key, rec.Offset, err)
+			}
 		}
 		s.entries[key] = &e
 	}

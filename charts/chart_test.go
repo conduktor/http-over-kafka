@@ -185,6 +185,45 @@ func TestHelmLintAndTemplateRendering(t *testing.T) {
 	if hasEnv(aud, "HOK_GATEWAY_SIGNING_KEY") || hasEnv(aud, "HOK_BRIDGE_SIGNING_KEY") {
 		t.Errorf("audit violates D10 signing key isolation")
 	}
+	if hasEnv(br, "HOK_STATE_DIR") {
+		t.Errorf("bridge-orders should not set HOK_STATE_DIR when stateDir is empty")
+	}
+
+	// Render with bridge disk-backed stateDir enabled (emptyDir + PVC override).
+	overrideVals := filepath.Join(t.TempDir(), "disk-values.yaml")
+	if err := os.WriteFile(overrideVals, []byte(`
+bridgeDefaults:
+  stateDir: /var/lib/hok/state
+  stateSizeLimit: 2Gi
+services:
+  - name: orders
+    upstream: "http://orders:8081"
+    bridge:
+      replicas: 1
+    deriver:
+      enabled: false
+  - name: payments
+    upstream: "http://payments:8082"
+    bridge:
+      replicas: 1
+      stateClaimName: hok-payments-pvc
+    deriver:
+      enabled: false
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	renderedDisk, err := exec.Command(
+		helmBin, "template", "hok-disk", chartDir, "-f", overrideVals,
+	).CombinedOutput()
+	if err != nil {
+		t.Fatalf("helm template with stateDir failed: %v\n%s", err, renderedDisk)
+	}
+	if !bytes.Contains(renderedDisk, []byte("name: HOK_STATE_DIR")) ||
+		!bytes.Contains(renderedDisk, []byte("mountPath: \"/var/lib/hok/state\"")) ||
+		!bytes.Contains(renderedDisk, []byte("sizeLimit: \"2Gi\"")) ||
+		!bytes.Contains(renderedDisk, []byte("claimName: \"hok-payments-pvc\"")) {
+		t.Errorf("expected HOK_STATE_DIR and bridge-state volume mount in:\n%s", renderedDisk)
+	}
 }
 
 func keysOf[V any](m map[string]V) string {

@@ -16,6 +16,7 @@
 //	HOK_UPSTREAM_TIMEOUT       one call to the service; past it the outcome is unknown (default 15s)
 //	HOK_IDEMPOTENCY_RETENTION  how long a keyed outcome stays replayable (default 24h)
 //	HOK_SESSION_TIMEOUT        how long a dead bridge's partitions stay frozen (default 10s)
+//	HOK_STATE_DIR              optional: local directory for disk-backed dedup store & checkpoints
 //	HOK_ADMIN_ADDR             optional: /healthz, /readyz and /metrics listen address (e.g. :9081)
 package main
 
@@ -177,6 +178,7 @@ func config(logger *slog.Logger) (bridge.Config, error) {
 		UpstreamTimeout:      dur("HOK_UPSTREAM_TIMEOUT", 15*time.Second),
 		IdempotencyRetention: dur("HOK_IDEMPOTENCY_RETENTION", 24*time.Hour),
 		SessionTimeout:       dur("HOK_SESSION_TIMEOUT", 10*time.Second),
+		StateDir:             os.Getenv("HOK_STATE_DIR"),
 		Log:                  logger,
 	}, errors.Join(errs...)
 }

@@ -373,9 +373,31 @@ func (w *partition) closeProducer() {
 		w.prod.Close()
 		w.prod = nil
 	}
+	w.mu.Lock()
+	disk := w.st.disk
+	w.st.disk = nil
+	w.mu.Unlock()
+	if disk != nil {
+		if err := disk.Close(); err != nil {
+			w.b.log.Warn("close disk store failed", "partition", w.id, "err", err)
+		}
+	}
 }
 
-func (w *partition) open() (store, error) {
+func (w *partition) diskIdentity() diskIdentity {
+	return diskIdentity{
+		Version:          diskFormatVersion,
+		Service:          w.b.cfg.Service,
+		Partition:        w.id,
+		StateTopicID:     w.b.stateTopicID,
+		CommandTopicID:   w.b.layout.CommandTopicID,
+		LayoutPartitions: w.b.partitions,
+		LayoutGenesis:    w.b.layout.Genesis,
+		KeyID:            w.b.cfg.Signer.KeyID(),
+	}
+}
+
+func (w *partition) open() (_ store, retErr error) {
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(w.ctx, w.b.cfg.RestoreTimeout)
 	defer cancel()
@@ -413,15 +435,42 @@ func (w *partition) open() (store, error) {
 		return store{}, fmt.Errorf("fence commit: %w", err)
 	}
 
+	st := store{entries: map[string]*entry{}}
+	startOffset := int64(0)
+	restoredFromDisk := false
+	if w.b.cfg.StateDir != "" {
+		dir := partitionDiskDir(w.b.cfg.StateDir, w.b.cfg.Service, w.id)
+		var res diskRestoreResult
+		st, startOffset, restoredFromDisk, res, err = openDiskStore(
+			dir, w.diskIdentity(), w.b.cfg.Signer, fence.Offset,
+			w.b.cfg.CompactThreshold, w.b.log, &w.b.openDiskFDs,
+		)
+		if err != nil {
+			return store{}, fmt.Errorf("disk store open: %w", err)
+		}
+		defer func() {
+			if retErr != nil && st.disk != nil {
+				_ = st.disk.Close()
+			}
+		}()
+		w.b.metrics.diskRestores.Inc(telemetry.Labels{"service": w.b.cfg.Service, "result": string(res)})
+	}
+
+	consumeOff := kgo.NewOffset().AtStart()
+	if startOffset > 0 {
+		consumeOff = kgo.NewOffset().At(startOffset)
+	}
 	rc, err := kgo.NewClient(kafkaenv.ClientOpts(w.b.cfg.Brokers,
-		kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{w.b.stateTopic: {w.id: kgo.NewOffset().AtStart()}}),
+		kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{w.b.stateTopic: {w.id: consumeOff}}),
+		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
 		kgo.FetchIsolationLevel(kgo.ReadCommitted()),
 	)...)
 	if err != nil {
 		return store{}, err
 	}
 	defer rc.Close()
-	st := store{entries: map[string]*entry{}}
+
+	replayedRecords := 0
 	for reached := false; !reached; {
 		fs := rc.PollFetches(ctx)
 		if err := ctx.Err(); err != nil {
@@ -441,17 +490,36 @@ func (w *partition) open() (store, error) {
 				w.b.abandon(&layoutError{err.Error()})
 				return store{}, err
 			}
+			replayedRecords++
 			if err := st.apply(r); err != nil {
 				return store{}, err
 			}
 		}
 	}
+	highestCommitted := fence.Offset
 	if g := w.b.layout.Genesis; g != "" && st.genesis != g {
-		if err := w.genesisClaims(ctx, &st); err != nil {
+		genLast, err := w.genesisClaims(ctx, &st)
+		if err != nil {
 			return store{}, fmt.Errorf("genesis scan: %w", err)
 		}
+		highestCommitted = max(highestCommitted, genLast)
 	}
-	w.b.log.Info("partition ready", "partition", w.id, "entries", len(st.entries), "next", st.next, "fence", fence.Offset, "took", time.Since(start))
+	if st.disk != nil {
+		if err := st.disk.finishOpen(&st, highestCommitted); err != nil {
+			w.b.log.Error("disk checkpoint finalize failed; marking dirty", "partition", w.id, "err", err)
+			st.disk.dirty = true
+		}
+	}
+	w.b.log.Info("partition ready",
+		"partition", w.id,
+		"restoredFromDisk", restoredFromDisk,
+		"startOffset", startOffset,
+		"replayedRecords", replayedRecords,
+		"entries", len(st.entries),
+		"next", st.next,
+		"fence", fence.Offset,
+		"took", time.Since(start),
+	)
 	return st, nil
 }
 
@@ -461,7 +529,7 @@ func (w *partition) open() (store, error) {
 // then), and claims as "outcome unknown" each idempotency scope that now
 // belongs to this partition and has no entry. A retry of a key used before
 // the memory began thus gets "unknown" instead of executing B.
-func (w *partition) genesisClaims(ctx context.Context, st *store) error {
+func (w *partition) genesisClaims(ctx context.Context, st *store) (int64, error) {
 	l := w.b.layout
 	offsets := map[int32]kgo.Offset{}
 	pending := map[int32]int64{} // partition -> last offset to read
@@ -478,16 +546,16 @@ func (w *partition) genesisClaims(ctx context.Context, st *store) error {
 			kgo.FetchIsolationLevel(kgo.ReadCommitted()),
 		)...)
 		if err != nil {
-			return err
+			return -1, err
 		}
 		defer cl.Close()
 		for len(pending) > 0 {
 			fs := cl.PollFetches(ctx)
 			if err := ctx.Err(); err != nil {
-				return err
+				return -1, err
 			}
 			if err := fs.Err(); err != nil {
-				return err
+				return -1, err
 			}
 			for _, r := range fs.Records() {
 				last, ok := pending[r.Partition]
@@ -516,7 +584,7 @@ func (w *partition) genesisClaims(ctx context.Context, st *store) error {
 				ce := &entry{RequestID: cmd.RequestID, Fingerprint: cmd.Fingerprint(), Phase: done, Outcome: wire.OutcomeUnknown,
 					Unanswered: true, PurgeAfter: cmd.IssuedAt.Add(w.b.idemWindow()).UTC()}
 				if err := ce.setResponse(resp); err != nil {
-					return err
+					return -1, err
 				}
 				claims[key] = ce
 			}
@@ -528,12 +596,13 @@ func (w *partition) genesisClaims(ctx context.Context, st *store) error {
 	for k := range claims {
 		keys = append(keys, k)
 	}
+	lastCommitted := int64(-1)
 	for i := 0; ; i += 256 {
 		var recs []*kgo.Record
 		for _, k := range keys[i:min(i+256, len(keys))] {
 			r, err := stateRecord(w.b.cfg.Signer, w.b.stateTopic, w.id, k, claims[k])
 			if err != nil {
-				return err
+				return -1, err
 			}
 			recs = append(recs, r)
 		}
@@ -541,31 +610,42 @@ func (w *partition) genesisClaims(ctx context.Context, st *store) error {
 		if last {
 			gr, err := stateRecord(w.b.cfg.Signer, w.b.stateTopic, w.id, keyGenesis, l.Genesis)
 			if err != nil {
-				return err
+				return -1, err
 			}
 			recs = append(recs, gr)
 		}
 		if err := w.prod.BeginTransaction(); err != nil {
-			return err
+			return -1, err
 		}
 		if err := w.prod.ProduceSync(ctx, recs...).FirstErr(); err != nil {
 			w.abort()
-			return err
+			return -1, err
 		}
 		if err := w.prod.EndTransaction(ctx, kgo.TryCommit); err != nil {
 			w.abort()
-			return err
+			return -1, err
+		}
+		for _, r := range recs {
+			lastCommitted = max(lastCommitted, r.Offset)
 		}
 		if last {
 			break
 		}
 	}
 	for k, e := range claims {
+		if st.disk != nil {
+			if err := st.disk.offloadDuringReplay(k, e, false); err != nil {
+				return -1, err
+			}
+		}
 		st.entries[k] = e
 	}
 	st.genesis = l.Genesis
+	if st.disk != nil {
+		st.disk.noteReplayGenesis(l.Genesis)
+	}
 	w.b.log.Info("genesis claims written", "partition", w.id, "claims", len(claims), "genesis", l.Genesis)
-	return nil
+	return lastCommitted, nil
 }
 
 // abort is best effort: a failed abort leaves an open transaction that the
@@ -578,12 +658,13 @@ func (w *partition) abort() {
 }
 
 // commitBatch writes the requests of one store generation in one
-// transaction. The in-memory store changes only once the commit is
-// confirmed; on error the committer reopens from Kafka.
+// transaction. The in-memory store and optional disk checkpoint change only
+// once the Kafka commit is confirmed; on Kafka error the committer reopens.
 func (w *partition) commitBatch(reqs []*commitReq) error {
 	ctx, cancel := context.WithTimeout(context.Background(), w.b.cfg.TxnTimeout)
 	defer cancel()
 	var recs []*kgo.Record
+	var stateRecs []*kgo.Record
 	writes := map[string]*entry{}
 	settling := map[int64]bool{}
 	for _, r := range reqs {
@@ -595,6 +676,7 @@ func (w *partition) commitBatch(reqs []*commitReq) error {
 				return err
 			}
 			recs = append(recs, sr)
+			stateRecs = append(stateRecs, sr)
 		}
 		if r.offset >= 0 {
 			settling[r.offset] = true
@@ -603,6 +685,13 @@ func (w *partition) commitBatch(reqs []*commitReq) error {
 	w.mu.Lock()
 	next := w.watermark(settling)
 	purged := w.expired(writes)
+	overwrittenBlobs := 0
+	for k := range writes {
+		if prev := w.st.entries[k]; prev != nil && prev.respLen > 0 {
+			overwrittenBlobs++
+		}
+	}
+	disk := w.st.disk
 	w.mu.Unlock()
 	if next > w.st.next {
 		sr, err := stateRecord(w.b.cfg.Signer, w.b.stateTopic, w.id, keyOffset, offsetValue{Next: next})
@@ -610,10 +699,12 @@ func (w *partition) commitBatch(reqs []*commitReq) error {
 			return err
 		}
 		recs = append(recs, sr)
+		stateRecs = append(stateRecs, sr)
 	}
 	for _, k := range purged {
 		sr, _ := stateRecord(w.b.cfg.Signer, w.b.stateTopic, w.id, k, nil)
 		recs = append(recs, sr)
+		stateRecs = append(stateRecs, sr)
 	}
 
 	if err := w.prod.BeginTransaction(); err != nil {
@@ -634,6 +725,18 @@ func (w *partition) commitBatch(reqs []*commitReq) error {
 		w.abort()
 		return err
 	}
+
+	if disk != nil {
+		maxStateOffset := int64(-1)
+		for _, sr := range stateRecs {
+			maxStateOffset = max(maxStateOffset, sr.Offset)
+		}
+		if err := disk.commitBatch(maxStateOffset, writes, purged, max(next, w.st.next), overwrittenBlobs); err != nil {
+			w.b.log.Error("disk state write failed after Kafka commit; marking disk store dirty",
+				"partition", w.id, "err", err)
+		}
+	}
+
 	w.mu.Lock()
 	for k, e := range writes {
 		w.st.entries[k] = e
@@ -647,6 +750,13 @@ func (w *partition) commitBatch(reqs []*commitReq) error {
 		w.cons.MarkCommitOffsets(map[string]map[int32]kgo.EpochOffset{w.b.cmdTopic: {w.id: {Epoch: -1, Offset: next}}})
 	}
 	w.mu.Unlock()
+
+	if disk != nil && disk.shouldCompact() {
+		if err := disk.compactWithLock(&w.mu, &w.st); err != nil {
+			w.b.log.Warn("disk store compaction failed", "partition", w.id, "err", err)
+		}
+	}
+
 	for _, r := range reqs {
 		if len(r.out) > 0 {
 			w.b.cfg.Hooks.afterCommit(r.requestID)
@@ -922,10 +1032,36 @@ func (w *partition) complete(rec *kgo.Record, cmd wire.Command, resp wire.Respon
 	return nil
 }
 
+func (w *partition) readResponse(key string, e *entry) (wire.Response, error) {
+	if len(e.zresp) > 0 {
+		return e.response()
+	}
+	for range 2 {
+		w.mu.Lock()
+		disk := w.st.disk
+		if cur := w.st.entries[key]; cur != nil && cur.RequestID == e.RequestID {
+			e = cur
+		}
+		w.mu.Unlock()
+		if len(e.zresp) > 0 {
+			return e.response()
+		}
+		if disk == nil {
+			return wire.Response{}, errStaleGen
+		}
+		resp, err := disk.readResponse(e)
+		if errors.Is(err, errDiskGenChanged) {
+			continue
+		}
+		return resp, err
+	}
+	return wire.Response{}, errStaleGen
+}
+
 // replay answers an idempotent retry with the stored outcome. B is not called
 // and no Result is produced: the original already has one.
 func (w *partition) replay(rec *kgo.Record, cmd wire.Command, e *entry, g uint64) error {
-	resp, err := e.response()
+	resp, err := w.readResponse(cmd.DedupKey(), e)
 	if err != nil {
 		return fmt.Errorf("replay %s: %w", cmd.RequestID, err)
 	}

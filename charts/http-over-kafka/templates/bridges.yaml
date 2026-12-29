@@ -11,6 +11,8 @@
 ---
 {{- end }}
 {{- $bridgeCfg := $svc.bridge | default dict }}
+{{- $stateDir := $bridgeCfg.stateDir | default $root.Values.bridgeDefaults.stateDir }}
+{{- $stateSizeLimit := $bridgeCfg.stateSizeLimit | default $root.Values.bridgeDefaults.stateSizeLimit }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -70,6 +72,10 @@ spec:
               value: {{ ($bridgeCfg.idempotencyRetention | default "24h") | quote }}
             - name: HOK_SESSION_TIMEOUT
               value: {{ ($bridgeCfg.sessionTimeout | default "10s") | quote }}
+            {{- if $stateDir }}
+            - name: HOK_STATE_DIR
+              value: {{ $stateDir | quote }}
+            {{- end }}
             # D10 role isolation: bridge receives ONLY its own private key and gateway public keys.
             - name: HOK_BRIDGE_SIGNING_KEY
               valueFrom:
@@ -111,17 +117,37 @@ spec:
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          {{- if $specsCM }}
+          {{- if or $specsCM $stateDir }}
           volumeMounts:
+            {{- if $specsCM }}
             - name: openapi-specs
               mountPath: /etc/hok/specs
               readOnly: true
+            {{- end }}
+            {{- if $stateDir }}
+            - name: bridge-state
+              mountPath: {{ $stateDir | quote }}
+            {{- end }}
           {{- end }}
-      {{- if $specsCM }}
+      {{- if or $specsCM $stateDir }}
       volumes:
+        {{- if $specsCM }}
         - name: openapi-specs
           configMap:
             name: {{ $specsCM | quote }}
+        {{- end }}
+        {{- if $stateDir }}
+        - name: bridge-state
+          {{- if $bridgeCfg.stateClaimName }}
+          persistentVolumeClaim:
+            claimName: {{ $bridgeCfg.stateClaimName | quote }}
+          {{- else if $stateSizeLimit }}
+          emptyDir:
+            sizeLimit: {{ $stateSizeLimit | quote }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        {{- end }}
       {{- end }}
       {{- with $root.Values.bridgeDefaults.nodeSelector }}
       nodeSelector:

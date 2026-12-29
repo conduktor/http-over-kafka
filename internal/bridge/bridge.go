@@ -81,6 +81,15 @@ type Config struct {
 	// unknown outcomes.
 	SessionTimeout time.Duration
 
+	// StateDir enables disk-backed cold response storage and signed
+	// incremental changelog checkpointing under <StateDir>/<Service>/p-<id>/.
+	// When empty, the dedup store remains purely in memory.
+	StateDir string
+	// CompactThreshold is the number of WAL operations or dead/overwritten
+	// entries after which a disk-backed partition compacts its snapshot and
+	// response blob file. Defaults to 4096 when <= 0.
+	CompactThreshold int
+
 	Log   *slog.Logger
 	Now   func() time.Time
 	Hooks Hooks
@@ -184,9 +193,10 @@ type Bridge struct {
 	tracer     *telemetry.Tracer
 	ownsTracer bool
 
-	connected atomic.Bool
-	dropped   atomic.Int64
-	replays   atomic.Int64
+	connected   atomic.Bool
+	dropped     atomic.Int64
+	replays     atomic.Int64
+	openDiskFDs atomic.Int64
 }
 
 type bridgeMetrics struct {
@@ -194,6 +204,7 @@ type bridgeMetrics struct {
 	commands      *telemetry.CounterVec
 	replays       *telemetry.Counter
 	dropped       *telemetry.Counter
+	diskRestores  *telemetry.CounterVec
 	phaseStarted  *telemetry.Histogram
 	phaseUpstream *telemetry.Histogram
 	phaseComplete *telemetry.Histogram
@@ -216,6 +227,7 @@ func newBridgeMetrics(reg *telemetry.Registry, service string) bridgeMetrics {
 		commands:      reg.Counter("hok_bridge_commands_total", "Commands settled by the bridge by service and outcome."),
 		replays:       reg.Counter("hok_bridge_replays_total", "Idempotent retries answered from the dedup store without calling upstream.").With(svcLabel),
 		dropped:       reg.Counter("hok_bridge_dropped_total", "Commands dropped without reply or result.").With(svcLabel),
+		diskRestores:  reg.Counter("hok_bridge_disk_restores_total", "Disk-backed dedup store restores by service and result (incremental, cold, fallback)."),
 		phaseStarted:  phases.With(telemetry.Labels{"service": service, "phase": "started"}),
 		phaseUpstream: phases.With(telemetry.Labels{"service": service, "phase": "upstream"}),
 		phaseComplete: phases.With(telemetry.Labels{"service": service, "phase": "complete"}),
@@ -258,6 +270,9 @@ func New(cfg Config) (*Bridge, error) {
 	}
 	if cfg.ReplayAttempts <= 0 {
 		cfg.ReplayAttempts = 3
+	}
+	if cfg.CompactThreshold <= 0 {
+		cfg.CompactThreshold = defaultCompactThreshold
 	}
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
