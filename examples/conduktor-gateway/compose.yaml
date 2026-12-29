@@ -1,0 +1,205 @@
+name: hok-conduktor-gateway
+
+# Multipoint HTTP-over-Kafka + Conduktor Gateway composition demo.
+#
+# All host ports are configurable and default to non-conflicting high ports so
+# this stack can run alongside root compose.yaml or other local Kafka clusters:
+#   HOK_PORT        (default 18080) -> hok-gateway HTTP API
+#   HOK_ADMIN_PORT  (default 19080) -> hok-gateway /healthz & /readyz
+#   GW_KAFKA_PORT   (default 16969) -> Conduktor Gateway Kafka proxy
+#   GW_ADMIN_PORT   (default 18888) -> Conduktor Gateway Admin REST API (/gateway/v2/*)
+#   CONSOLE_PORT    (default 18088) -> Conduktor Console UI (--profile console)
+
+services:
+  kafka:
+    image: apache/kafka:3.9.1
+    hostname: kafka
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: DOCKER://:29092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: DOCKER://kafka:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: DOCKER:SASL_PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: DOCKER
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_SASL_MECHANISM_INTER_BROKER_PROTOCOL: PLAIN
+      KAFKA_LISTENER_NAME_DOCKER_SASL_ENABLED_MECHANISMS: PLAIN
+      # Four distinct SASL principals:
+      #   admin       -> Conduktor Gateway & Console backing connection
+      #   hok         -> http-over-kafka data plane (gateway, bridge, deriver, audit)
+      #   fulfillment -> trusted downstream order-fulfillment consumer (sees cleartext PII)
+      #   ai-agent    -> analytics / AI consumer (customerId dynamically masked on Fetch)
+      KAFKA_LISTENER_NAME_DOCKER_PLAIN_SASL_JAAS_CONFIG: |
+        org.apache.kafka.common.security.plain.PlainLoginModule required \
+        username="admin" \
+        password="admin-secret" \
+        user_admin="admin-secret" \
+        user_hok="hok-secret" \
+        user_fulfillment="fulfillment-secret" \
+        user_ai-agent="ai-agent-secret";
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          printf 'security.protocol=SASL_PLAINTEXT\nsasl.mechanism=PLAIN\nsasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="admin" password="admin-secret";\n' > /tmp/hc.properties &&
+          /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server kafka:29092 --command-config /tmp/hc.properties >/dev/null 2>&1
+      interval: 3s
+      timeout: 10s
+      retries: 30
+
+  conduktor-gateway:
+    image: ${GATEWAY_IMAGE:-conduktor/conduktor-gateway:3.17.2}
+    hostname: conduktor-gateway
+    depends_on:
+      kafka: { condition: service_healthy }
+    ports:
+      - "${GW_KAFKA_PORT:-16969}:6969"
+      - "${GW_ADMIN_PORT:-18888}:8888"
+    environment:
+      GATEWAY_LICENSE_KEY: ${GATEWAY_LICENSE_KEY:-}
+      GATEWAY_MIN_BROKERID: 1
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      KAFKA_SECURITY_PROTOCOL: SASL_PLAINTEXT
+      KAFKA_SASL_MECHANISM: PLAIN
+      KAFKA_SASL_JAAS_CONFIG: org.apache.kafka.common.security.plain.PlainLoginModule required username="admin" password="admin-secret";
+      GATEWAY_ADVERTISED_HOST: conduktor-gateway
+      GATEWAY_SECURITY_PROTOCOL: SASL_PLAINTEXT
+      GATEWAY_SECURITY_MODE: KAFKA_MANAGED
+      GATEWAY_ACL_ENABLED: "false"
+      GATEWAY_FEATURE_FLAGS_TOPIC_ID_SUPPORT: "true"
+      GATEWAY_FEATURE_FLAGS_ANALYTICS: "false"
+      GATEWAY_TOPIC_STORE_KCACHE_REPLICATION_FACTOR: 1
+      GATEWAY_AUDIT_LOG_REPLICATION_FACTOR_OF_TOPIC: 1
+      GATEWAY_AUDIT_LOG_NUM_PARTITIONS_OF_TOPIC: 1
+      GATEWAY_DATA_QUALITY_TOPIC_REPLICATION_FACTOR: 1
+      GATEWAY_DATA_QUALITY_TOPIC_PARTITIONS: 1
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8888/health >/dev/null || curl -sf http://localhost:8888/health/ready >/dev/null || exit 1"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+
+  # Unchanged plain HTTP demo service: knows nothing about Kafka or Conduktor.
+  orders:
+    build: { context: ../.., args: { CMD: orders } }
+    environment:
+      ADDR: ":8081"
+
+  # 100% of http-over-kafka traffic routes through conduktor-gateway:6969.
+  hok-gateway:
+    build: { context: ../.., args: { CMD: gateway } }
+    depends_on:
+      conduktor-gateway: { condition: service_healthy }
+    restart: on-failure
+    ports:
+      - "${HOK_PORT:-18080}:8080"
+      - "${HOK_ADMIN_PORT:-19080}:9080"
+    env_file:
+      - ../../deploy/gateway-signing.env
+      - ../../deploy/trusted-keys.env
+      - ../../deploy/gateway.env
+    environment:
+      KAFKA_BROKERS: conduktor-gateway:6969
+      HOK_KAFKA_SASL_MECHANISM: PLAIN
+      HOK_KAFKA_SASL_USER: hok
+      HOK_KAFKA_SASL_PASS: hok-secret
+      HOK_GATEWAY_INSTANCE: gateway-1
+      HOK_SERVICES: orders=http://orders:8081
+      HOK_REQUEST_TIMEOUT: ${HOK_REQUEST_TIMEOUT:-10s}
+
+  hok-bridge-orders:
+    build: { context: ../.., args: { CMD: bridge } }
+    depends_on:
+      conduktor-gateway: { condition: service_healthy }
+    restart: on-failure
+    env_file:
+      - ../../deploy/bridge-signing.env
+      - ../../deploy/trusted-keys.env
+    environment:
+      KAFKA_BROKERS: conduktor-gateway:6969
+      HOK_KAFKA_SASL_MECHANISM: PLAIN
+      HOK_KAFKA_SASL_USER: hok
+      HOK_KAFKA_SASL_PASS: hok-secret
+      HOK_SERVICE: orders
+      HOK_UPSTREAM: http://orders:8081
+
+  hok-deriver-orders:
+    build: { context: ../.., args: { CMD: deriver } }
+    depends_on:
+      conduktor-gateway: { condition: service_healthy }
+    restart: on-failure
+    env_file:
+      - ../../deploy/trusted-keys.env
+    environment:
+      KAFKA_BROKERS: conduktor-gateway:6969
+      HOK_KAFKA_SASL_MECHANISM: PLAIN
+      HOK_KAFKA_SASL_USER: hok
+      HOK_KAFKA_SASL_PASS: hok-secret
+      HOK_SERVICE: orders
+      HOK_DERIVER_INSTANCE: deriver-orders-1
+
+  hok-audit:
+    build: { context: ../.., args: { CMD: audit } }
+    depends_on:
+      conduktor-gateway: { condition: service_healthy }
+    restart: on-failure
+    env_file:
+      - ../../deploy/trusted-keys.env
+    environment:
+      KAFKA_BROKERS: conduktor-gateway:6969
+      HOK_KAFKA_SASL_MECHANISM: PLAIN
+      HOK_KAFKA_SASL_USER: hok
+      HOK_KAFKA_SASL_PASS: hok-secret
+
+  # Optional Conduktor Console UI (--profile console) on http://localhost:${CONSOLE_PORT:-18088}
+  console-db:
+    image: postgres:17
+    profiles: ["console"]
+    environment:
+      POSTGRES_DB: console
+      POSTGRES_USER: console
+      POSTGRES_PASSWORD: console
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U console -d console"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  console:
+    image: conduktor/conduktor-console:1.50.1
+    profiles: ["console"]
+    depends_on:
+      console-db: { condition: service_healthy }
+      conduktor-gateway: { condition: service_healthy }
+    ports:
+      - "${CONSOLE_PORT:-18088}:8080"
+    environment:
+      CDK_DATABASE_URL: postgresql://console:console@console-db:5432/console
+      CDK_ORGANIZATION_NAME: http-over-kafka
+      CDK_ADMIN_EMAIL: admin@example.com
+      CDK_ADMIN_PASSWORD: Admin_1234!
+      CDK_CLUSTERS_0_ID: local
+      CDK_CLUSTERS_0_NAME: kafka-backing
+      CDK_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+      CDK_CLUSTERS_0_PROPERTIES: |
+        security.protocol=SASL_PLAINTEXT
+        sasl.mechanism=PLAIN
+        sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="admin" password="admin-secret";
+      CDK_CLUSTERS_1_ID: gateway
+      CDK_CLUSTERS_1_NAME: conduktor-gateway
+      CDK_CLUSTERS_1_BOOTSTRAPSERVERS: conduktor-gateway:6969
+      CDK_CLUSTERS_1_PROPERTIES: |
+        security.protocol=SASL_PLAINTEXT
+        sasl.mechanism=PLAIN
+        sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="admin" password="admin-secret";
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/api/health/ready || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 60

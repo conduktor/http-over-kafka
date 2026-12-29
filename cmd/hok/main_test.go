@@ -24,7 +24,7 @@ func TestCLIHelpAndUnknownCommand(t *testing.T) {
 		t.Fatalf("help exit = %d, want 0", code)
 	}
 	rootHelp := out.String()
-	for _, sub := range []string{"validate", "suggest", "asyncapi", "schemas", "keygen", "devtoken"} {
+	for _, sub := range []string{"validate", "suggest", "asyncapi", "schemas", "keygen", "devtoken", "conduktor"} {
 		if !strings.Contains(rootHelp, sub) {
 			t.Errorf("root help missing subcommand %q", sub)
 		}
@@ -203,5 +203,92 @@ func TestCLIKeygenAndDevtoken(t *testing.T) {
 	claims := parsed.Claims.(jwt.MapClaims)
 	if claims["sub"] != "billing" || claims["instance"] != "billing-7" {
 		t.Fatalf("unexpected JWT claims: %+v", claims)
+	}
+}
+
+func TestCLIConduktor(t *testing.T) {
+	dir := t.TempDir()
+	ordersPath := filepath.Join(dir, "orders.openapi.yaml")
+	paymentsPath := filepath.Join(dir, "payments.openapi.yaml")
+	if err := os.WriteFile(ordersPath, api.Orders, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paymentsPath, api.Payments, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Missing positional args exits with exitUsage.
+	var out, errBuf bytes.Buffer
+	if code := run(context.Background(), []string{"conduktor"}, &out, &errBuf); code != exitUsage {
+		t.Fatalf("hok conduktor with no args exit = %d, want %d", code, exitUsage)
+	}
+
+	// Default multi-service run with custom flags and -out file.
+	outFile := filepath.Join(dir, "conduktor-gitops.yaml")
+	out.Reset()
+	errBuf.Reset()
+	code := run(context.Background(), []string{
+		"conduktor",
+		"-cluster", "c1",
+		"-owner", "commerce",
+		"-env", "dev",
+		"-partitions", "8",
+		"-replication-factor", "2",
+		"-mask-fields", "items",
+		"-out", outFile,
+		ordersPath,
+		paymentsPath,
+	}, &out, &errBuf)
+	if code != exitOK {
+		t.Fatalf("hok conduktor exit = %d: %s", code, errBuf.String())
+	}
+	raw, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	var kinds []string
+	for {
+		var doc map[string]any
+		if err := dec.Decode(&doc); err != nil {
+			if err.Error() == "EOF" {
+				break
+			}
+			t.Fatalf("decode emitted YAML: %v", err)
+		}
+		k, _ := doc["kind"].(string)
+		kinds = append(kinds, k)
+	}
+	for _, want := range []string{"Application", "ApplicationInstance", "Topic", "Interceptor"} {
+		if !strings.Contains(strings.Join(kinds, ","), want) {
+			t.Errorf("emitted kinds %v missing %q", kinds, want)
+		}
+	}
+	text := string(raw)
+	for _, snippet := range []string{
+		"cluster: c1",
+		"owner: commerce",
+		"name: orders-dev",
+		"name: payments-dev",
+		"http.bridge-state.orders",
+		"cleanup.policy: compact",
+		`max.message.bytes: "8388608"`,
+		"io.conduktor.gateway.interceptor.FieldLevelDataMaskingPlugin",
+		"- customerId",
+		"- items",
+	} {
+		if !strings.Contains(text, snippet) {
+			t.Errorf("emitted YAML missing %q:\n%s", snippet, text)
+		}
+	}
+
+	// Verify -protect=false omits Gateway Interceptor documents.
+	out.Reset()
+	errBuf.Reset()
+	if code := run(context.Background(), []string{"conduktor", "-protect=false", ordersPath}, &out, &errBuf); code != exitOK {
+		t.Fatalf("hok conduktor -protect=false exit = %d: %s", code, errBuf.String())
+	}
+	if strings.Contains(out.String(), "kind: Interceptor") {
+		t.Fatalf("expected no Interceptor documents with -protect=false:\n%s", out.String())
 	}
 }

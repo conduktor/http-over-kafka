@@ -63,6 +63,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return cmdKeygen(args[1:], stdout, stderr)
 	case "devtoken":
 		return cmdDevtoken(args[1:], stdout, stderr)
+	case "conduktor":
+		return cmdConduktor(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "hok: unknown command %q\n\n", args[0])
 		printUsage(stderr)
@@ -80,6 +82,7 @@ Commands:
   schemas    Print or register derived event JSON Schemas with a Schema Registry
   keygen     Generate an Ed25519 signing/verification key pair for gateway or bridge
   devtoken   Mint a local development caller JWT
+  conduktor  Generate Conduktor Self-Service GitOps and Gateway Interceptor manifests
 
 Run "hok <command> --help" for command-specific flags.
 `)
