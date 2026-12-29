@@ -26,6 +26,7 @@ const (
 	ExtEvent     = "x-conduktor-event"
 	ExtRetrySafe = "x-conduktor-retry-safe"
 	ExtMode      = "x-conduktor-mode"
+	ExtReadModel = "x-conduktor-read-model"
 	extPrefix    = "x-conduktor-"
 )
 
@@ -71,6 +72,9 @@ type Operation struct {
 	RetrySafe bool
 	// Event is the x-conduktor-event mapping, nil when none is declared.
 	Event *EventMapping
+	// ReadModel is the x-conduktor-read-model projection config on GET
+	// operations, nil when GET/HEAD should passthrough straight to B.
+	ReadModel *ReadModel
 	// Security lists alternative sets of SecurityScheme names B requires for
 	// this operation (operation-level, else document-level). Nil: none. An
 	// empty set among them: anonymous calls are accepted.
@@ -230,7 +234,7 @@ func LoadWithOptions(service string, data []byte, opts LoadOptions) (*Service, e
 		shapes[shape] = tmpl
 		r := route{template: tmpl, segs: segs, ops: map[string]*Operation{}}
 		for method, o := range item.Operations() {
-			op, err := buildOperation(service, method, tmpl, segs, o, defaultMode)
+			op, err := buildOperation(service, method, tmpl, segs, o, defaultMode, s.secrets)
 			if err != nil {
 				return nil, fmt.Errorf("%s: %s %s: %w", service, method, tmpl, err)
 			}
@@ -295,7 +299,7 @@ func shapeOf(segs []segment) string {
 	return b.String()
 }
 
-func buildOperation(service, method, tmpl string, segs []segment, o *openapi3.Operation, defaultMode Mode) (*Operation, error) {
+func buildOperation(service, method, tmpl string, segs []segment, o *openapi3.Operation, defaultMode Mode, secrets Secrets) (*Operation, error) {
 	op := &Operation{Service: service, ID: o.OperationID, Method: method, PathTemplate: tmpl}
 	if op.Transported() {
 		op.Mode = defaultMode
@@ -304,7 +308,7 @@ func buildOperation(service, method, tmpl string, segs []segment, o *openapi3.Op
 		}
 	}
 	for name := range o.Extensions {
-		if strings.HasPrefix(name, extPrefix) && name != ExtEvent && name != ExtRetrySafe && name != ExtMode {
+		if strings.HasPrefix(name, extPrefix) && name != ExtEvent && name != ExtRetrySafe && name != ExtMode && name != ExtReadModel {
 			return nil, fmt.Errorf("unknown extension %q", name)
 		}
 	}
@@ -334,6 +338,16 @@ func buildOperation(service, method, tmpl string, segs []segment, o *openapi3.Op
 			return nil, fmt.Errorf("%s: %w", ExtEvent, err)
 		}
 		op.Event = ev
+	}
+	if v, ok := o.Extensions[ExtReadModel]; ok {
+		if method != http.MethodGet {
+			return nil, fmt.Errorf("%s on %s: only GET operations can be materialized", ExtReadModel, method)
+		}
+		rm, err := parseReadModel(v, segs, o, secrets)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", ExtReadModel, err)
+		}
+		op.ReadModel = rm
 	}
 	return op, nil
 }

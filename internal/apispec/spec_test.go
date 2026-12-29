@@ -570,3 +570,237 @@ components:
 		t.Fatalf("submitJob: %+v", op)
 	}
 }
+
+func TestReadModelValidation(t *testing.T) {
+	validYAML := []byte(`
+openapi: "3.1.0"
+info:
+  title: Orders ReadModel
+  version: 1.0.0
+components:
+  securitySchemes:
+    apiToken:
+      type: apiKey
+      in: header
+      name: X-Auth-Token
+    queryToken:
+      type: apiKey
+      in: query
+      name: access_token
+paths:
+  /orders:
+    get:
+      operationId: listOrders
+      x-conduktor-read-model:
+        topic: orders.events
+        collection: true
+        tombstoneOn: [OrderDeleted, OrderCancelled]
+        maxLag: 15s
+        onUnavailable: fail
+        onMiss: 404
+      responses:
+        '200':
+          description: ok
+    post:
+      operationId: createOrder
+      responses:
+        '201':
+          description: created
+  /orders/{orderId}:
+    parameters:
+      - name: orderId
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      operationId: getOrder
+      x-conduktor-read-model:
+        topic: orders.events
+        key: $.request.pathParams.orderId
+      responses:
+        '200':
+          description: ok
+  /orders/by-query:
+    get:
+      operationId: getOrderByQuery
+      x-conduktor-read-model:
+        topic: orders.events
+        key: $.request.query.externalId
+        merge: shallow
+        maxLag: 500ms
+        onUnavailable: passthrough
+        onMiss: passthrough
+      responses:
+        '200':
+          description: ok
+  /orders/by-header:
+    get:
+      operationId: getOrderByHeader
+      x-conduktor-read-model:
+        topic: orders.events
+        key: $.request.headers.X-Tenant-Order
+        onMiss: "404"
+      responses:
+        '200':
+          description: ok
+`)
+	s := mustLoad(t, "orders", validYAML)
+
+	listOp, ok := s.Operation("listOrders")
+	if !ok || listOp.ReadModel == nil {
+		t.Fatalf("listOrders missing ReadModel: %+v", listOp)
+	}
+	if rm := listOp.ReadModel; rm.Topic != "orders.events" || !rm.Collection || rm.Key.String() != "" ||
+		!slices.Equal(rm.TombstoneOn, []string{"OrderDeleted", "OrderCancelled"}) ||
+		rm.Merge != apispec.MergeReplace || rm.MaxLag.String() != "15s" ||
+		rm.OnUnavailable != apispec.OnUnavailableFail || rm.OnMiss != apispec.OnMissNotFound {
+		t.Fatalf("listOrders ReadModel: %+v", rm)
+	}
+
+	getOp, ok := s.Operation("getOrder")
+	if !ok || getOp.ReadModel == nil {
+		t.Fatalf("getOrder missing ReadModel: %+v", getOp)
+	}
+	if rm := getOp.ReadModel; rm.Collection || rm.Key.Source != apispec.RequestPath ||
+		rm.Key.Steps[0].Field != "orderId" || rm.Merge != apispec.MergeReplace ||
+		rm.MaxLag != 0 || rm.OnUnavailable != apispec.OnUnavailableFail || rm.OnMiss != apispec.OnMissNotFound {
+		t.Fatalf("getOrder ReadModel defaults: %+v", rm)
+	}
+
+	qOp, _ := s.Operation("getOrderByQuery")
+	if rm := qOp.ReadModel; rm == nil || rm.Key.Source != apispec.RequestQuery ||
+		rm.Key.Steps[0].Field != "externalId" || rm.Merge != apispec.MergeShallow ||
+		rm.OnUnavailable != apispec.OnUnavailablePassthrough || rm.OnMiss != apispec.OnMissPassthrough {
+		t.Fatalf("getOrderByQuery ReadModel: %+v", rm)
+	}
+
+	hOp, _ := s.Operation("getOrderByHeader")
+	if rm := hOp.ReadModel; rm == nil || rm.Key.Source != apispec.RequestHeaders ||
+		rm.Key.Steps[0].Field != "x-tenant-order" || rm.OnMiss != apispec.OnMissNotFound {
+		t.Fatalf("getOrderByHeader ReadModel: %+v", rm)
+	}
+
+	secHeader := `
+openapi: 3.0.3
+info: { title: T, version: '1' }
+components:
+  securitySchemes:
+    apiToken: { type: apiKey, in: header, name: X-Auth-Token }
+    qToken:   { type: apiKey, in: query,  name: access_token }
+paths:
+`
+	badCases := map[string]string{
+		"read-model on POST": `
+  /o:
+    post: { operationId: p, x-conduktor-read-model: { topic: o.events, collection: true }, responses: { '200': { description: ok } } }`,
+		"read-model on PUT": `
+  /o/{id}:
+    parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+    put: { operationId: p, x-conduktor-read-model: { topic: o.events, key: $.request.pathParams.id }, responses: { '200': { description: ok } } }`,
+		"read-model on PATCH": `
+  /o/{id}:
+    parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+    patch: { operationId: p, x-conduktor-read-model: { topic: o.events, key: $.request.pathParams.id }, responses: { '200': { description: ok } } }`,
+		"read-model on DELETE": `
+  /o/{id}:
+    parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+    delete: { operationId: p, x-conduktor-read-model: { topic: o.events, key: $.request.pathParams.id }, responses: { '200': { description: ok } } }`,
+		"read-model on HEAD": `
+  /o:
+    head: { operationId: h, x-conduktor-read-model: { topic: o.events, collection: true }, responses: { '200': { description: ok } } }`,
+		"read-model on path item": `
+  /o:
+    x-conduktor-read-model: { topic: o.events, collection: true }
+    get: { operationId: g, responses: { '200': { description: ok } } }`,
+		"non-object read-model": `
+  /o:
+    get: { operationId: g, x-conduktor-read-model: "o.events", responses: { '200': { description: ok } } }`,
+		"unknown field": `
+  /o:
+    get: { operationId: g, x-conduktor-read-model: { topic: o.events, collection: true, ttl: 10s }, responses: { '200': { description: ok } } }`,
+		"missing topic": `
+  /o:
+    get: { operationId: g, x-conduktor-read-model: { collection: true }, responses: { '200': { description: ok } } }`,
+		"invalid topic": `
+  /o:
+    get: { operationId: g, x-conduktor-read-model: { topic: "../bad", collection: true }, responses: { '200': { description: ok } } }`,
+		"reserved http. topic": `
+  /o:
+    get: { operationId: g, x-conduktor-read-model: { topic: http.results.orders, collection: true }, responses: { '200': { description: ok } } }`,
+		"neither key nor collection": `
+  /o:
+    get: { operationId: g, x-conduktor-read-model: { topic: o.events, collection: false }, responses: { '200': { description: ok } } }`,
+		"both key and collection": `
+  /o/{id}:
+    parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+    get: { operationId: g, x-conduktor-read-model: { topic: o.events, key: $.request.pathParams.id, collection: true }, responses: { '200': { description: ok } } }`,
+		"collection not bool": `
+  /o:
+    get: { operationId: g, x-conduktor-read-model: { topic: o.events, collection: "yes" }, responses: { '200': { description: ok } } }`,
+		"key from request.body": `
+  /o:
+    get: { operationId: g, x-conduktor-read-model: { topic: o.events, key: $.request.body.id }, responses: { '200': { description: ok } } }`,
+		"key from response.body": `
+  /o:
+    get: { operationId: g, x-conduktor-read-model: { topic: o.events, key: $.response.body.id }, responses: { '200': { description: ok } } }`,
+		"key from response.headers": `
+  /o:
+    get: { operationId: g, x-conduktor-read-model: { topic: o.events, key: $.response.headers.etag }, responses: { '200': { description: ok } } }`,
+		"key missing path param": `
+  /o/{id}:
+    parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+    get: { operationId: g, x-conduktor-read-model: { topic: o.events, key: $.request.pathParams.orderId }, responses: { '200': { description: ok } } }`,
+		"key builtin secret Authorization": `
+  /o:
+    get: { operationId: g, x-conduktor-read-model: { topic: o.events, key: $.request.headers.Authorization }, responses: { '200': { description: ok } } }`,
+		"key builtin secret Cookie": `
+  /o:
+    get: { operationId: g, x-conduktor-read-model: { topic: o.events, key: $.request.headers.Cookie }, responses: { '200': { description: ok } } }`,
+		"key builtin secret X-Api-Key": `
+  /o:
+    get: { operationId: g, x-conduktor-read-model: { topic: o.events, key: $.request.headers.X-Api-Key }, responses: { '200': { description: ok } } }`,
+		"key contract secret header": `
+  /o:
+    get: { operationId: g, x-conduktor-read-model: { topic: o.events, key: $.request.headers.X-Auth-Token }, responses: { '200': { description: ok } } }`,
+		"key contract secret query": `
+  /o:
+    get: { operationId: g, x-conduktor-read-model: { topic: o.events, key: $.request.query.access_token }, responses: { '200': { description: ok } } }`,
+		"invalid tombstoneOn event type": `
+  /o:
+    get: { operationId: g, x-conduktor-read-model: { topic: o.events, collection: true, tombstoneOn: ["123-bad"] }, responses: { '200': { description: ok } } }`,
+		"tombstoneOn not array": `
+  /o:
+    get: { operationId: g, x-conduktor-read-model: { topic: o.events, collection: true, tombstoneOn: OrderDeleted }, responses: { '200': { description: ok } } }`,
+		"invalid merge": `
+  /o:
+    get: { operationId: g, x-conduktor-read-model: { topic: o.events, collection: true, merge: deep }, responses: { '200': { description: ok } } }`,
+		"zero maxLag": `
+  /o:
+    get: { operationId: g, x-conduktor-read-model: { topic: o.events, collection: true, maxLag: 0s }, responses: { '200': { description: ok } } }`,
+		"negative maxLag": `
+  /o:
+    get: { operationId: g, x-conduktor-read-model: { topic: o.events, collection: true, maxLag: -5s }, responses: { '200': { description: ok } } }`,
+		"bad maxLag": `
+  /o:
+    get: { operationId: g, x-conduktor-read-model: { topic: o.events, collection: true, maxLag: forever }, responses: { '200': { description: ok } } }`,
+		"invalid onUnavailable": `
+  /o:
+    get: { operationId: g, x-conduktor-read-model: { topic: o.events, collection: true, onUnavailable: stale }, responses: { '200': { description: ok } } }`,
+		"invalid onMiss": `
+  /o/{id}:
+    parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+    get: { operationId: g, x-conduktor-read-model: { topic: o.events, key: $.request.pathParams.id, onMiss: 204 }, responses: { '200': { description: ok } } }`,
+		"onMiss passthrough with collection": `
+  /o:
+    get: { operationId: g, x-conduktor-read-model: { topic: o.events, collection: true, onMiss: passthrough }, responses: { '200': { description: ok } } }`,
+		"missing 200 response": `
+  /o:
+    get: { operationId: g, x-conduktor-read-model: { topic: o.events, collection: true }, responses: { '204': { description: empty } } }`,
+	}
+	for name, paths := range badCases {
+		if _, err := apispec.Load("svc", []byte(secHeader+paths)); err == nil {
+			t.Errorf("%s: unexpectedly accepted", name)
+		}
+	}
+}

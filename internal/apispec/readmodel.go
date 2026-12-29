@@ -1,0 +1,215 @@
+package apispec
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/conduktor/http-over-kafka/internal/wire"
+	"github.com/getkin/kin-openapi/openapi3"
+)
+
+const (
+	MergeReplace = "replace"
+	MergeShallow = "shallow"
+
+	OnUnavailableFail        = "fail"
+	OnUnavailablePassthrough = "passthrough"
+
+	OnMissNotFound    = "404"
+	OnMissPassthrough = "passthrough"
+)
+
+// ReadModel is a parsed x-conduktor-read-model declaration on a GET operation.
+// It instructs the gateway to serve the GET (and HEAD) from a local
+// read_committed projection of Topic rather than proxying unconditionally to B.
+type ReadModel struct {
+	Topic         string
+	Key           Expr
+	Collection    bool
+	TombstoneOn   []string
+	Merge         string
+	MaxLag        time.Duration
+	OnUnavailable string
+	OnMiss        string
+}
+
+var readModelFields = []string{
+	"topic",
+	"key",
+	"collection",
+	"tombstoneOn",
+	"merge",
+	"maxLag",
+	"onUnavailable",
+	"onMiss",
+}
+
+func parseReadModel(v any, segs []segment, o *openapi3.Operation, secrets Secrets) (*ReadModel, error) {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return nil, errors.New("must be an object")
+	}
+	for k := range m {
+		if !slices.Contains(readModelFields, k) {
+			return nil, fmt.Errorf("unknown field %q", k)
+		}
+	}
+	if o.Responses == nil || o.Responses.Value("200") == nil {
+		return nil, errors.New("operation must declare a 200 response")
+	}
+
+	rm := &ReadModel{
+		Merge:         MergeReplace,
+		OnUnavailable: OnUnavailableFail,
+		OnMiss:        OnMissNotFound,
+	}
+
+	if rm.Topic, ok = m["topic"].(string); !ok || !topicRe.MatchString(rm.Topic) || rm.Topic == "." || rm.Topic == ".." {
+		return nil, errors.New("topic must be a valid Kafka topic name")
+	}
+	if strings.HasPrefix(rm.Topic, "http.") {
+		return nil, fmt.Errorf("topic %q: the http. prefix is reserved for commands, responses and results", rm.Topic)
+	}
+
+	if rawCol, exists := m["collection"]; exists {
+		col, isBool := rawCol.(bool)
+		if !isBool {
+			return nil, errors.New("collection must be a boolean")
+		}
+		rm.Collection = col
+	}
+
+	rawKey, hasKey := m["key"]
+	if rm.Collection {
+		if hasKey {
+			return nil, errors.New("key and collection: true are mutually exclusive")
+		}
+	} else {
+		if !hasKey {
+			return nil, errors.New("either key or collection: true is required")
+		}
+		keyStr, isStr := rawKey.(string)
+		if !isStr || strings.TrimSpace(keyStr) == "" {
+			return nil, errors.New("key must be a non-empty expression string")
+		}
+		key, err := ParseExpr(keyStr)
+		if err != nil {
+			return nil, fmt.Errorf("key: %w", err)
+		}
+		switch key.Source {
+		case RequestPath, RequestQuery, RequestHeaders:
+		default:
+			return nil, fmt.Errorf("key %s: source %q cannot be evaluated on GET requests (want %s, %s, or %s)",
+				key, key.Source, RequestPath, RequestQuery, RequestHeaders)
+		}
+		params := map[string]bool{}
+		for _, s := range segs {
+			if s.param != "" {
+				params[s.param] = true
+			}
+		}
+		name := key.Steps[0].Field
+		switch key.Source {
+		case RequestPath:
+			if !params[name] {
+				return nil, fmt.Errorf("key %s: no path parameter %q", key, name)
+			}
+		case RequestHeaders:
+			if len(wire.RequestHeaders(http.Header{name: {"x"}})) == 0 || slices.Contains(secrets.Headers, name) {
+				return nil, fmt.Errorf("key %s: header %q is a secret or hop-by-hop header", key, name)
+			}
+		case RequestQuery:
+			if slices.Contains(secrets.Query, name) {
+				return nil, fmt.Errorf("key %s: query parameter %q is a caller secret", key, name)
+			}
+		}
+		rm.Key = key
+	}
+
+	if rawTomb, exists := m["tombstoneOn"]; exists {
+		var items []string
+		switch ts := rawTomb.(type) {
+		case []any:
+			for _, elem := range ts {
+				s, isStr := elem.(string)
+				if !isStr || !eventTypeRe.MatchString(s) {
+					return nil, fmt.Errorf("tombstoneOn: %v must be an event type identifier such as OrderDeleted", elem)
+				}
+				if !slices.Contains(items, s) {
+					items = append(items, s)
+				}
+			}
+		case []string:
+			for _, s := range ts {
+				if !eventTypeRe.MatchString(s) {
+					return nil, fmt.Errorf("tombstoneOn: %q must be an event type identifier such as OrderDeleted", s)
+				}
+				if !slices.Contains(items, s) {
+					items = append(items, s)
+				}
+			}
+		default:
+			return nil, errors.New("tombstoneOn must be an array of event type identifiers")
+		}
+		rm.TombstoneOn = items
+	}
+
+	if rawMerge, exists := m["merge"]; exists {
+		s, isStr := rawMerge.(string)
+		if !isStr || (s != MergeReplace && s != MergeShallow) {
+			return nil, fmt.Errorf("merge: must be %q or %q", MergeReplace, MergeShallow)
+		}
+		rm.Merge = s
+	}
+
+	if rawLag, exists := m["maxLag"]; exists {
+		s, isStr := rawLag.(string)
+		if !isStr {
+			return nil, errors.New("maxLag must be a duration string")
+		}
+		d, err := time.ParseDuration(s)
+		if err != nil || d <= 0 {
+			return nil, fmt.Errorf("maxLag %q: must be a valid positive duration", s)
+		}
+		rm.MaxLag = d
+	}
+
+	if rawUnavail, exists := m["onUnavailable"]; exists {
+		s, isStr := rawUnavail.(string)
+		if !isStr || (s != OnUnavailableFail && s != OnUnavailablePassthrough) {
+			return nil, fmt.Errorf("onUnavailable: must be %q or %q", OnUnavailableFail, OnUnavailablePassthrough)
+		}
+		rm.OnUnavailable = s
+	}
+
+	if rawMiss, exists := m["onMiss"]; exists {
+		switch x := rawMiss.(type) {
+		case string:
+			if x != OnMissNotFound && x != OnMissPassthrough {
+				return nil, fmt.Errorf("onMiss: must be %q or %q", OnMissNotFound, OnMissPassthrough)
+			}
+			rm.OnMiss = x
+		case float64:
+			if x != 404 {
+				return nil, fmt.Errorf("onMiss: must be %q or %q", OnMissNotFound, OnMissPassthrough)
+			}
+			rm.OnMiss = OnMissNotFound
+		case int:
+			if x != 404 {
+				return nil, fmt.Errorf("onMiss: must be %q or %q", OnMissNotFound, OnMissPassthrough)
+			}
+			rm.OnMiss = OnMissNotFound
+		default:
+			return nil, fmt.Errorf("onMiss: must be %q or %q", OnMissNotFound, OnMissPassthrough)
+		}
+	}
+	if rm.Collection && rm.OnMiss == OnMissPassthrough {
+		return nil, fmt.Errorf("onMiss %q cannot be used with collection: true", OnMissPassthrough)
+	}
+
+	return rm, nil
+}

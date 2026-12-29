@@ -117,15 +117,17 @@ func cmdValidate(args []string, stdout, stderr io.Writer) int {
 		return exitErr
 	}
 
-	var mutations, reads, withEvents []*apispec.Operation
+	var mutations, passthroughReads, materializedReads, withEvents []*apispec.Operation
 	for _, op := range svc.Operations() {
 		if op.Transported() {
 			mutations = append(mutations, op)
 			if op.Event != nil {
 				withEvents = append(withEvents, op)
 			}
+		} else if op.ReadModel != nil {
+			materializedReads = append(materializedReads, op)
 		} else {
-			reads = append(reads, op)
+			passthroughReads = append(passthroughReads, op)
 		}
 	}
 
@@ -151,19 +153,40 @@ func cmdValidate(args []string, stdout, stderr io.Writer) int {
 		_ = tw.Flush()
 	}
 
-	fmt.Fprintf(stdout, "\nPassthrough Reads -> Direct HTTP [%d]:\n", len(reads))
-	if len(reads) == 0 {
+	fmt.Fprintf(stdout, "\nPassthrough Reads -> Direct HTTP [%d]:\n", len(passthroughReads))
+	if len(passthroughReads) == 0 {
 		fmt.Fprintln(stdout, "  (none)")
 	} else {
 		tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
 		fmt.Fprintln(tw, "  METHOD\tPATH\tOPERATION\tSECURITY")
-		for _, op := range reads {
+		for _, op := range passthroughReads {
 			id := op.ID
 			if id == "" {
 				id = "-"
 			}
 			fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\n",
 				op.Method, op.PathTemplate, id, formatSecurity(op.Security))
+		}
+		_ = tw.Flush()
+	}
+
+	if len(materializedReads) > 0 {
+		fmt.Fprintf(stdout, "\nMaterialized Reads -> Kafka Projection [%d]:\n", len(materializedReads))
+		tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
+		fmt.Fprintln(tw, "  METHOD\tPATH\tOPERATION\tTOPIC\tSELECTOR\tMERGE\tFALLBACK")
+		for _, op := range materializedReads {
+			id := op.ID
+			if id == "" {
+				id = "-"
+			}
+			rm := op.ReadModel
+			selector := rm.Key.String()
+			if rm.Collection {
+				selector = "collection"
+			}
+			fallback := fmt.Sprintf("unavail=%s,miss=%s", rm.OnUnavailable, rm.OnMiss)
+			fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+				op.Method, op.PathTemplate, id, rm.Topic, selector, rm.Merge, fallback)
 		}
 		_ = tw.Flush()
 	}

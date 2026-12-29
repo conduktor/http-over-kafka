@@ -123,6 +123,7 @@ type Gateway struct {
 	cfg                    Config
 	log                    *slog.Logger
 	services               map[string]*service
+	projectors             map[string]*topicProjector
 	replies                *replies
 	asyncStatuses          *asyncCache
 	observeClient          *http.Client
@@ -182,6 +183,7 @@ func New(cfg Config) (*Gateway, error) {
 		cfg:           cfg,
 		log:           cfg.Logger,
 		services:      map[string]*service{},
+		projectors:    map[string]*topicProjector{},
 		replies:       newReplies(),
 		asyncStatuses: newAsyncCache(cfg.AsyncCacheSize, cfg.AsyncCacheTTL),
 		observeClient: &http.Client{
@@ -196,20 +198,50 @@ func New(cfg Config) (*Gateway, error) {
 		if _, dup := g.services[name]; dup {
 			return nil, fmt.Errorf("gateway config: service %q configured twice", name)
 		}
-		if s.Upstream == nil || s.Upstream.Scheme == "" || s.Upstream.Host == "" {
+		hasUpstream := s.Upstream != nil && s.Upstream.Scheme != "" && s.Upstream.Host != ""
+		hasMalformedUpstream := s.Upstream != nil && s.Upstream.String() != "" && !hasUpstream
+		if hasMalformedUpstream || (serviceNeedsUpstream(s) && !hasUpstream) {
 			return nil, fmt.Errorf("gateway config: service %q needs an absolute upstream URL", name)
 		}
-		// The gateway calls B directly for read passthrough and observe-mode
-		// mutations; the bridge checks sync/async mutations.
-		direct := func(op *apispec.Operation) bool { return !op.Transported() || op.Mode == apispec.ModeObserve }
-		if err := s.Credentials.Check(s.Spec, direct); err != nil {
+		// The gateway calls B directly only for operations with a direct HTTP
+		// path (unmaterialized reads, read-model passthrough fallbacks, and
+		// observe-mode mutations); the bridge checks sync/async mutations.
+		if err := s.Credentials.Check(s.Spec, opCallsUpstream); err != nil {
 			return nil, fmt.Errorf("gateway config: %w", err)
 		}
 		svc := &service{Service: s, secrets: newSecretFilter(s.Spec.Secrets())}
-		svc.proxy = g.newPassthrough(svc)
+		if hasUpstream {
+			svc.proxy = g.newPassthrough(svc)
+		}
 		g.services[name] = svc
+		for _, op := range s.Spec.Operations() {
+			if op.ReadModel == nil {
+				continue
+			}
+			proj, exists := g.projectors[op.ReadModel.Topic]
+			if !exists {
+				proj = newTopicProjector(op.ReadModel.Topic, cfg.Brokers, cfg.Logger)
+				g.projectors[op.ReadModel.Topic] = proj
+			}
+			proj.registerOp(op.ReadModel)
+		}
 	}
 	return g, nil
+}
+
+func opCallsUpstream(op *apispec.Operation) bool {
+	if op.Transported() {
+		return op.Mode == apispec.ModeObserve
+	}
+	return op.ReadModel == nil ||
+		op.ReadModel.OnUnavailable != apispec.OnUnavailableFail ||
+		op.ReadModel.OnMiss != apispec.OnMissNotFound
+}
+
+func serviceNeedsUpstream(s Service) bool {
+	return s.PassthroughUndeclared ||
+		len(s.Spec.Operations()) == 0 ||
+		slices.ContainsFunc(s.Spec.Operations(), opCallsUpstream)
 }
 
 // Ready reports whether mutations can be accepted: topics exist and the reply
@@ -237,6 +269,16 @@ func (g *Gateway) UndeclaredPassthroughs() int64 { return g.undeclaredPassthroug
 // this instance's reply topic until ctx ends. Until connected, mutations get
 // 503; GETs never depend on Kafka.
 func (g *Gateway) Run(ctx context.Context) error {
+	var projWG sync.WaitGroup
+	for _, proj := range g.projectors {
+		projWG.Add(1)
+		go func(p *topicProjector) {
+			defer projWG.Done()
+			p.run(ctx)
+		}(proj)
+	}
+	defer projWG.Wait()
+
 	clientOpts := kafkaenv.ClientOpts(g.cfg.Brokers,
 		// franz-go lingers 10ms by default: pure latency for a request/reply
 		// path. Batching still happens under load while requests are in flight.
@@ -467,6 +509,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	span.SetString("hok.operation", match.Operation.ID)
 	if !match.Operation.Transported() {
+		if match.Operation.ReadModel != nil {
+			modeLabel = "readmodel"
+			g.serveReadModel(w, r, requestID, svc, match, caller)
+			return
+		}
 		modeLabel = "passthrough"
 		g.passthrough(w, r, requestID, svc, match.Operation, caller)
 		return
