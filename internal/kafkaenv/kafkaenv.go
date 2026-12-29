@@ -30,18 +30,51 @@ func BrokersFromEnv() ([]string, error) {
 	if v == "" {
 		return nil, fmt.Errorf("%s is not set (e.g. localhost:9092)", BrokersEnv)
 	}
-	return strings.Split(v, ","), nil
+	if err := ValidateEnv(); err != nil {
+		return nil, err
+	}
+	var brokers []string
+	for b := range strings.SplitSeq(v, ",") {
+		if b = strings.TrimSpace(b); b != "" {
+			brokers = append(brokers, b)
+		}
+	}
+	if len(brokers) == 0 {
+		return nil, fmt.Errorf("%s is not set (e.g. localhost:9092)", BrokersEnv)
+	}
+	return brokers, nil
 }
 
-// ClientOpts are the base options for every client. Producers are idempotent
-// with acks=all (franz-go defaults, restated so nobody weakens them by
-// accident); extra options are appended and may override.
-func ClientOpts(brokers []string, extra ...kgo.Opt) []kgo.Opt {
-	return append([]kgo.Opt{
+// ClientOptsFromEnv returns the base options for every client, including any
+// TLS and SASL options configured via HOK_KAFKA_* environment variables.
+// Producers are idempotent with acks=all (franz-go defaults, restated so
+// nobody weakens them by accident); extra options are appended and may override.
+func ClientOptsFromEnv(brokers []string, extra ...kgo.Opt) ([]kgo.Opt, error) {
+	sec, err := SecurityOptsFromEnv()
+	if err != nil {
+		return nil, err
+	}
+	opts := make([]kgo.Opt, 0, 3+len(sec)+len(extra))
+	opts = append(opts,
 		kgo.SeedBrokers(brokers...),
 		kgo.RequiredAcks(kgo.AllISRAcks()),
 		kgo.ProducerBatchMaxBytes(MaxMessageBytes),
-	}, extra...)
+	)
+	opts = append(opts, sec...)
+	return append(opts, extra...), nil
+}
+
+// ClientOpts are the base options for every client, automatically applying
+// TLS and SASL settings from HOK_KAFKA_* environment variables. Call
+// BrokersFromEnv or ValidateEnv at startup to surface configuration errors
+// cleanly; ClientOpts panics rather than silently dropping security settings
+// if invalid HOK_KAFKA_* variables are present.
+func ClientOpts(brokers []string, extra ...kgo.Opt) []kgo.Opt {
+	opts, err := ClientOptsFromEnv(brokers, extra...)
+	if err != nil {
+		panic(fmt.Sprintf("kafkaenv: %v", err))
+	}
+	return opts
 }
 
 type Topic struct {

@@ -10,7 +10,12 @@
 //	HOK_UPSTREAM_CREDENTIALS  service.scheme=value,...  B's own credential for
 //	                     passthrough operations whose contract requires one (D12)
 //	HOK_SPEC_DIR          optional: <dir>/<name>.openapi.yaml; else the embedded demo specs
-//	HOK_JWT_ISSUER, HOK_JWT_AUDIENCE, HOK_JWT_KEYS (kid:base64 Ed25519 public key,...)
+//	HOK_AUTH_MODE         jwt (default), trusted-header, or anonymous
+//	HOK_JWT_ISSUER, HOK_JWT_AUDIENCE, HOK_JWT_KEYS (kid:base64 or kid:/path/key.pem,...)
+//	HOK_JWT_JWKS_URL      OIDC JWKS endpoint (alternative or supplement to HOK_JWT_KEYS)
+//	HOK_JWT_APP_CLAIM     comma-separated claim priority for Caller.Application (default sub)
+//	HOK_JWT_OPTIONAL_INSTANCE  true allows tokens without an "instance" claim (default false)
+//	HOK_AUTH_HEADER, HOK_AUTH_INSTANCE_HEADER  caller headers for HOK_AUTH_MODE=trusted-header
 //	HOK_REQUEST_TIMEOUT   caller wait before 504 (default 10s)
 //	HOK_COMMAND_TTL       how long a command may still run after issue (default 5m)
 //	HOK_PARTITIONS        partitions of service topics it creates (default 6)
@@ -140,18 +145,16 @@ func config(logger *slog.Logger) (gateway.Config, error) {
 	errs = append(errs, err)
 	bridgeKeys, err := identity.TrustedKeysFromEnv(identity.RoleBridge)
 	errs = append(errs, err)
-	var keys identity.Keyring
-	if v := need("HOK_JWT_KEYS"); v != "" {
-		keys, err = identity.ParseKeyring(v)
-		errs = append(errs, err)
+	auth, err := gateway.AuthenticatorFromEnv()
+	errs = append(errs, err)
+	if auth != nil && auth.Mode == gateway.AuthModeAnonymous {
+		logger.Warn("anonymous caller authentication enabled (HOK_AUTH_MODE=anonymous): for dev/PoC evaluation only")
 	}
 	partitions, err := strconv.ParseInt(envOr("HOK_PARTITIONS", "6"), 10, 32)
 	errs = append(errs, err)
 	cfg := gateway.Config{
-		Instance: need("HOK_GATEWAY_INSTANCE"),
-		Auth: &gateway.Authenticator{
-			Keys: keys, Issuer: need("HOK_JWT_ISSUER"), Audience: need("HOK_JWT_AUDIENCE"), Leeway: 30 * time.Second,
-		},
+		Instance:   need("HOK_GATEWAY_INSTANCE"),
+		Auth:       auth,
 		Signer:     signer,
 		BridgeKeys: bridgeKeys,
 		Brokers:    brokers,

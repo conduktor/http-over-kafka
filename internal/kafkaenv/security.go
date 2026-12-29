@@ -1,0 +1,313 @@
+package kafkaenv
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/sasl"
+	"github.com/twmb/franz-go/pkg/sasl/oauth"
+	"github.com/twmb/franz-go/pkg/sasl/plain"
+	"github.com/twmb/franz-go/pkg/sasl/scram"
+)
+
+// Environment variables for enterprise Kafka TLS and SASL connectivity.
+const (
+	TLSEnv                   = "HOK_KAFKA_TLS"
+	TLSCAFileEnv             = "HOK_KAFKA_TLS_CA_FILE"
+	TLSCertFileEnv           = "HOK_KAFKA_TLS_CERT_FILE"
+	TLSKeyFileEnv            = "HOK_KAFKA_TLS_KEY_FILE"
+	TLSInsecureSkipVerifyEnv = "HOK_KAFKA_TLS_INSECURE_SKIP_VERIFY"
+
+	SASLMechanismEnv = "HOK_KAFKA_SASL_MECHANISM"
+	SASLUserEnv      = "HOK_KAFKA_SASL_USER"
+	SASLPassEnv      = "HOK_KAFKA_SASL_PASS"
+	SASLTokenEnv     = "HOK_KAFKA_SASL_TOKEN"
+
+	OAuthTokenURLEnv     = "HOK_KAFKA_OAUTH_TOKEN_URL"
+	OAuthClientIDEnv     = "HOK_KAFKA_OAUTH_CLIENT_ID"
+	OAuthClientSecretEnv = "HOK_KAFKA_OAUTH_CLIENT_SECRET"
+	OAuthScopesEnv       = "HOK_KAFKA_OAUTH_SCOPES"
+)
+
+// ValidateEnv checks that any configured HOK_KAFKA_* TLS or SASL environment
+// variables are valid and that referenced certificate files can be loaded.
+func ValidateEnv() error {
+	_, err := SecurityOptsFromEnv()
+	return err
+}
+
+// SecurityOptsFromEnv builds franz-go TLS and SASL client options from
+// HOK_KAFKA_* environment variables. When none are set it returns (nil, nil).
+func SecurityOptsFromEnv() ([]kgo.Opt, error) {
+	tlsCfg, err := TLSConfigFromEnv()
+	if err != nil {
+		return nil, err
+	}
+	mech, err := SASLMechanismFromEnv()
+	if err != nil {
+		return nil, err
+	}
+	var opts []kgo.Opt
+	if tlsCfg != nil {
+		opts = append(opts, kgo.DialTLSConfig(tlsCfg))
+	}
+	if mech != nil {
+		opts = append(opts, kgo.SASL(mech))
+	}
+	return opts, nil
+}
+
+// TLSConfigFromEnv builds a *tls.Config from HOK_KAFKA_TLS* environment
+// variables. It returns (nil, nil) when TLS is not enabled. TLS is enabled
+// when HOK_KAFKA_TLS is true/1, or automatically when any HOK_KAFKA_TLS_*
+// certificate/CA/skip-verify variable is configured.
+func TLSConfigFromEnv() (*tls.Config, error) {
+	tlsRaw := strings.TrimSpace(os.Getenv(TLSEnv))
+	caFile := strings.TrimSpace(os.Getenv(TLSCAFileEnv))
+	certFile := strings.TrimSpace(os.Getenv(TLSCertFileEnv))
+	keyFile := strings.TrimSpace(os.Getenv(TLSKeyFileEnv))
+	skipRaw := strings.TrimSpace(os.Getenv(TLSInsecureSkipVerifyEnv))
+
+	var skipVerify bool
+	if skipRaw != "" {
+		b, err := strconv.ParseBool(skipRaw)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", TLSInsecureSkipVerifyEnv, err)
+		}
+		skipVerify = b
+	}
+
+	hasTLSProps := caFile != "" || certFile != "" || keyFile != "" || skipVerify
+	var enabled bool
+	if tlsRaw == "" {
+		enabled = hasTLSProps
+	} else {
+		b, err := strconv.ParseBool(tlsRaw)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", TLSEnv, err)
+		}
+		if !b && hasTLSProps {
+			return nil, fmt.Errorf("%s is false while HOK_KAFKA_TLS_* properties are set", TLSEnv)
+		}
+		enabled = b
+	}
+	if !enabled {
+		return nil, nil
+	}
+
+	if (certFile == "") != (keyFile == "") {
+		return nil, fmt.Errorf("both %s and %s must be set for client mTLS", TLSCertFileEnv, TLSKeyFileEnv)
+	}
+
+	cfg := &tls.Config{
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: skipVerify,
+	}
+	if certFile != "" {
+		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+		if err != nil {
+			return nil, fmt.Errorf("load client certificate (%s, %s): %w", TLSCertFileEnv, TLSKeyFileEnv, err)
+		}
+		cfg.Certificates = []tls.Certificate{cert}
+	}
+	if caFile != "" {
+		pemBytes, err := os.ReadFile(caFile)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", TLSCAFileEnv, err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pemBytes) {
+			return nil, fmt.Errorf("%s: no valid PEM certificates found", TLSCAFileEnv)
+		}
+		cfg.RootCAs = pool
+	}
+	return cfg, nil
+}
+
+// SASLMechanismFromEnv builds a franz-go sasl.Mechanism from HOK_KAFKA_SASL_*
+// and HOK_KAFKA_OAUTH_* environment variables. Returns (nil, nil) when
+// HOK_KAFKA_SASL_MECHANISM is unset.
+func SASLMechanismFromEnv() (sasl.Mechanism, error) {
+	mech := strings.ToUpper(strings.TrimSpace(os.Getenv(SASLMechanismEnv)))
+	user := os.Getenv(SASLUserEnv)
+	pass := os.Getenv(SASLPassEnv)
+	token := strings.TrimSpace(os.Getenv(SASLTokenEnv))
+	tokenURL := strings.TrimSpace(os.Getenv(OAuthTokenURLEnv))
+	clientID := strings.TrimSpace(os.Getenv(OAuthClientIDEnv))
+	clientSecret := os.Getenv(OAuthClientSecretEnv)
+	scopes := strings.TrimSpace(os.Getenv(OAuthScopesEnv))
+
+	switch mech {
+	case "":
+		if user != "" || pass != "" || token != "" || tokenURL != "" || clientID != "" || clientSecret != "" {
+			return nil, fmt.Errorf("%s must be set when SASL or OAuth credentials are configured", SASLMechanismEnv)
+		}
+		return nil, nil
+	case "PLAIN":
+		if user == "" || pass == "" {
+			return nil, fmt.Errorf("SASL PLAIN requires %s and %s", SASLUserEnv, SASLPassEnv)
+		}
+		return plain.Auth{User: user, Pass: pass}.AsMechanism(), nil
+	case "SCRAM-SHA-256":
+		if user == "" || pass == "" {
+			return nil, fmt.Errorf("SASL SCRAM-SHA-256 requires %s and %s", SASLUserEnv, SASLPassEnv)
+		}
+		return scram.Auth{User: user, Pass: pass}.AsSha256Mechanism(), nil
+	case "SCRAM-SHA-512":
+		if user == "" || pass == "" {
+			return nil, fmt.Errorf("SASL SCRAM-SHA-512 requires %s and %s", SASLUserEnv, SASLPassEnv)
+		}
+		return scram.Auth{User: user, Pass: pass}.AsSha512Mechanism(), nil
+	case "OAUTHBEARER":
+		if token != "" && tokenURL != "" {
+			return nil, fmt.Errorf("SASL OAUTHBEARER: set either %s or %s, not both", SASLTokenEnv, OAuthTokenURLEnv)
+		}
+		if token != "" {
+			return oauth.Auth{Token: token}.AsMechanism(), nil
+		}
+		if tokenURL == "" || clientID == "" || clientSecret == "" {
+			return nil, fmt.Errorf("SASL OAUTHBEARER requires %s, or all of %s, %s and %s",
+				SASLTokenEnv, OAuthTokenURLEnv, OAuthClientIDEnv, OAuthClientSecretEnv)
+		}
+		src, err := NewOAuthTokenSource(OAuthConfig{
+			TokenURL:     tokenURL,
+			ClientID:     clientID,
+			ClientSecret: clientSecret,
+			Scopes:       parseScopes(scopes),
+		})
+		if err != nil {
+			return nil, err
+		}
+		return oauth.Oauth(func(ctx context.Context) (oauth.Auth, error) {
+			tok, err := src.Token(ctx)
+			if err != nil {
+				return oauth.Auth{}, err
+			}
+			return oauth.Auth{Token: tok}, nil
+		}), nil
+	default:
+		return nil, fmt.Errorf("%s %q: must be PLAIN, SCRAM-SHA-256, SCRAM-SHA-512 or OAUTHBEARER", SASLMechanismEnv, mech)
+	}
+}
+
+func parseScopes(s string) []string {
+	if s == "" {
+		return nil
+	}
+	return strings.Fields(strings.ReplaceAll(s, ",", " "))
+}
+
+// OAuthConfig configures an OAuth 2.0 client_credentials token fetcher for
+// SASL/OAUTHBEARER (OIDC IdPs, Conduktor Gateway, Confluent Cloud, MSK OIDC).
+type OAuthConfig struct {
+	TokenURL     string
+	ClientID     string
+	ClientSecret string
+	Scopes       []string
+	HTTPClient   *http.Client     // nil: 10s-timeout default client
+	Now          func() time.Time // nil: time.Now
+}
+
+// OAuthTokenSource fetches and caches OAuth 2.0 client_credentials tokens,
+// refreshing automatically ahead of expiry. Safe for concurrent use across
+// broker connections.
+type OAuthTokenSource struct {
+	cfg       OAuthConfig
+	client    *http.Client
+	now       func() time.Time
+	mu        sync.Mutex
+	token     string
+	refreshAt time.Time
+}
+
+var defaultOAuthHTTPClient = &http.Client{Timeout: 10 * time.Second}
+
+func NewOAuthTokenSource(cfg OAuthConfig) (*OAuthTokenSource, error) {
+	u, err := url.Parse(cfg.TokenURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, fmt.Errorf("invalid OAuth token URL %q: want http(s)://host/...", cfg.TokenURL)
+	}
+	if cfg.ClientID == "" || cfg.ClientSecret == "" {
+		return nil, errors.New("OAuth client_id and client_secret are required")
+	}
+	cl := cfg.HTTPClient
+	if cl == nil {
+		cl = defaultOAuthHTTPClient
+	}
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
+	return &OAuthTokenSource{cfg: cfg, client: cl, now: now}, nil
+}
+
+// Token returns a valid bearer token, reusing the cached token until shortly
+// before its expiry and fetching a fresh one otherwise.
+func (s *OAuthTokenSource) Token(ctx context.Context) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := s.now()
+	if s.token != "" && now.Before(s.refreshAt) {
+		return s.token, nil
+	}
+
+	form := url.Values{"grant_type": {"client_credentials"}}
+	if len(s.cfg.Scopes) > 0 {
+		form.Set("scope", strings.Join(s.cfg.Scopes, " "))
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.TokenURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return "", fmt.Errorf("oauth token request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	req.SetBasicAuth(s.cfg.ClientID, s.cfg.ClientSecret)
+
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("oauth token fetch: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err != nil {
+		return "", fmt.Errorf("oauth token read: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("oauth token endpoint returned HTTP %d", resp.StatusCode)
+	}
+
+	var parsed struct {
+		AccessToken string `json:"access_token"`
+		ExpiresIn   int64  `json:"expires_in"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return "", fmt.Errorf("oauth token decode: %w", err)
+	}
+	if parsed.AccessToken == "" {
+		return "", errors.New("oauth token response missing access_token")
+	}
+
+	ttl := 60 * time.Second
+	if parsed.ExpiresIn > 0 {
+		ttl = time.Duration(parsed.ExpiresIn) * time.Second
+	}
+	margin := min(30*time.Second, ttl/5)
+	s.token = parsed.AccessToken
+	s.refreshAt = now.Add(ttl - margin)
+	return s.token, nil
+}

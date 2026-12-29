@@ -9,11 +9,13 @@
 package identity
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"strings"
 )
@@ -102,10 +104,17 @@ func signedBytes(domain string, msg []byte) []byte {
 	return append(b, msg...)
 }
 
-// TrustedKeys are the public keys of one role.
+// TrustedKeys are the public keys of one role, optionally scoped per service.
+// Unscoped keys ("<kid>:<base64>") are trusted for all services; service-scoped
+// keys ("<service>@<kid>:<base64>") are trusted only when projected through
+// ForService(service) (or AnyService() when a record carries no service name).
 type TrustedKeys struct {
-	role Role
-	keys Keyring
+	role         Role
+	keys         Keyring            // active keys verified by Verify
+	global       Keyring            // preserved global keys when boundService != ""
+	scoped       map[string]Keyring // service -> scoped keys
+	all          Keyring            // union of global and all scoped keys
+	boundService string
 }
 
 func NewTrustedKeys(role Role, keys Keyring) (TrustedKeys, error) {
@@ -119,11 +128,70 @@ func NewTrustedKeys(role Role, keys Keyring) (TrustedKeys, error) {
 }
 
 func ParseTrustedKeys(role Role, s string) (TrustedKeys, error) {
-	k, err := ParseKeyring(s)
-	if err != nil {
+	if err := role.valid(); err != nil {
 		return TrustedKeys{}, err
 	}
-	return NewTrustedKeys(role, k)
+	global := Keyring{}
+	all := Keyring{}
+	var scoped map[string]Keyring
+	for part := range strings.SplitSeq(s, ",") {
+		entry := strings.TrimSpace(part)
+		lhs, b64, ok := strings.Cut(entry, ":")
+		if !ok {
+			return TrustedKeys{}, errors.New("expected [<service>@]<kid>:<base64>")
+		}
+		var svc, kid string
+		if before, after, hasScope := strings.Cut(lhs, "@"); hasScope {
+			svc, kid = before, after
+			if err := validService(svc); err != nil {
+				return TrustedKeys{}, err
+			}
+		} else {
+			kid = lhs
+		}
+		if err := validKid(kid); err != nil {
+			return TrustedKeys{}, err
+		}
+		raw, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			return TrustedKeys{}, fmt.Errorf("key %q: %w", kid, err)
+		}
+		if len(raw) != ed25519.PublicKeySize {
+			return TrustedKeys{}, fmt.Errorf("identity: key %q: public key must be %d bytes", kid, ed25519.PublicKeySize)
+		}
+		pub := ed25519.PublicKey(raw)
+		if svc == "" {
+			if _, dup := all[kid]; dup {
+				return TrustedKeys{}, fmt.Errorf("identity: duplicate key id %q", kid)
+			}
+			global[kid] = pub
+			all[kid] = pub
+		} else {
+			if _, dup := global[kid]; dup {
+				return TrustedKeys{}, fmt.Errorf("identity: duplicate key id %q", kid)
+			}
+			if scoped == nil {
+				scoped = map[string]Keyring{}
+			}
+			ring := scoped[svc]
+			if ring == nil {
+				ring = Keyring{}
+				scoped[svc] = ring
+			}
+			if _, dup := ring[kid]; dup {
+				return TrustedKeys{}, fmt.Errorf("identity: duplicate key id %q for service %q", kid, svc)
+			}
+			if prev, exists := all[kid]; exists && !bytes.Equal(prev, pub) {
+				return TrustedKeys{}, fmt.Errorf("identity: conflicting public keys for key id %q", kid)
+			}
+			ring[kid] = pub
+			all[kid] = pub
+		}
+	}
+	if len(all) == 0 {
+		return TrustedKeys{}, fmt.Errorf("identity: no trusted %s keys", role)
+	}
+	return TrustedKeys{role: role, keys: global, scoped: scoped, all: all}, nil
 }
 
 // Role is the role these keys vouch for; the zero value has none and
@@ -131,6 +199,46 @@ func ParseTrustedKeys(role Role, s string) (TrustedKeys, error) {
 func (t TrustedKeys) Role() Role { return t.role }
 
 func (t TrustedKeys) IsZero() bool { return t.role == "" }
+
+// ForService returns a TrustedKeys trusting keys scoped to service plus any
+// unscoped global keys. Calling ForService on an already service-bound
+// TrustedKeys never widens trust to another service.
+func (t TrustedKeys) ForService(service string) TrustedKeys {
+	if t.role == "" {
+		return TrustedKeys{}
+	}
+	if t.boundService != "" {
+		if service == t.boundService {
+			return t
+		}
+		return TrustedKeys{role: t.role, keys: t.global, global: t.global, boundService: service}
+	}
+	if len(t.scoped) == 0 {
+		return TrustedKeys{role: t.role, keys: t.keys, global: t.keys, boundService: service}
+	}
+	svcKeys := t.scoped[service]
+	if len(svcKeys) == 0 {
+		return TrustedKeys{role: t.role, keys: t.keys, global: t.keys, boundService: service}
+	}
+	merged := make(Keyring, len(t.keys)+len(svcKeys))
+	maps.Copy(merged, t.keys)
+	maps.Copy(merged, svcKeys)
+	return TrustedKeys{role: t.role, keys: merged, global: t.keys, boundService: service}
+}
+
+// AnyService returns a TrustedKeys trusting both unscoped global keys and all
+// service-scoped keys (unless t was already narrowed via ForService). Use only
+// when verifying a record that carries no service field (e.g. Response) or as
+// a pre-decode signature gate before checking ForService.
+func (t TrustedKeys) AnyService() TrustedKeys {
+	if t.role == "" {
+		return TrustedKeys{}
+	}
+	if t.boundService != "" || len(t.scoped) == 0 {
+		return TrustedKeys{role: t.role, keys: t.keys, global: t.global, boundService: t.boundService}
+	}
+	return TrustedKeys{role: t.role, keys: t.all}
+}
 
 func (t TrustedKeys) Verify(kid, domain string, msg, sig []byte) error {
 	if t.role == "" {
@@ -213,8 +321,21 @@ func parsePair(s string) (string, []byte, error) {
 }
 
 func validKid(kid string) error {
-	if kid == "" || len(kid) > 64 || strings.ContainsAny(kid, ":, \t\r\n") {
+	if kid == "" || len(kid) > 64 || strings.ContainsAny(kid, "@:, \t\r\n") {
 		return fmt.Errorf("identity: invalid key id %q", kid)
+	}
+	return nil
+}
+
+func validService(s string) error {
+	if s == "" || len(s) > 48 || s[0] < 'a' || s[0] > 'z' {
+		return fmt.Errorf("identity: invalid service scope %q", s)
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+			return fmt.Errorf("identity: invalid service scope %q", s)
+		}
 	}
 	return nil
 }

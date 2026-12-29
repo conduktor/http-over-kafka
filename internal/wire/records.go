@@ -196,17 +196,28 @@ func EncodeResponse(resp Response, replyTo string, s *identity.Signer) (*kgo.Rec
 	return signedRecord(TypeResponse, replyTo, []byte(resp.RequestID), value, s)
 }
 
-// DecodeResponse authenticates rec against bridge keys, then decodes it. On
-// ErrNotAuthentic the gateway drops the record and keeps waiting for the
-// genuine one: a forgery must neither reach the caller nor end the wait.
-// Lenient on unknown fields: a gateway must not drop a genuine reply because
-// a newer bridge added information.
+// DecodeResponse authenticates rec against bridge keys (global or any
+// service-scoped bridge key), then decodes it. On ErrNotAuthentic the gateway
+// drops the record and keeps waiting for the genuine one: a forgery must
+// neither reach the caller nor end the wait. Lenient on unknown fields: a
+// gateway must not drop a genuine reply because a newer bridge added
+// information.
 func DecodeResponse(rec *kgo.Record, bridge identity.TrustedKeys) (Response, error) {
+	return decodeResponse(rec, bridge.AnyService())
+}
+
+// DecodeResponseForService authenticates rec against bridge keys trusted for
+// service (scoped to service or global), then decodes it.
+func DecodeResponseForService(rec *kgo.Record, bridge identity.TrustedKeys, service string) (Response, error) {
+	return decodeResponse(rec, bridge.ForService(service))
+}
+
+func decodeResponse(rec *kgo.Record, trust identity.TrustedKeys) (Response, error) {
 	var r Response
 	if h := header(rec, HeaderType); h != TypeResponse {
 		return r, fmt.Errorf("%w: record type %q, want %q", ErrNotAuthentic, h, TypeResponse)
 	}
-	if err := VerifySignature(rec, bridge); err != nil {
+	if err := VerifySignature(rec, trust); err != nil {
 		return r, err
 	}
 	if err := json.Unmarshal(rec.Value, &r); err != nil {
@@ -230,9 +241,10 @@ func EncodeResult(res Result, s *identity.Signer) (*kgo.Record, error) {
 	return signedRecord(TypeResult, ResultTopic(res.Command.Service), []byte(res.Command.DedupKey()), value, s)
 }
 
-// DecodeResult authenticates rec against bridge keys, then decodes it. The
-// only way to get a Result that may feed event derivation. It also rejects a
-// genuine result copied to another service's result topic.
+// DecodeResult authenticates rec against bridge keys trusted for the result's
+// service, then decodes it. The only way to get a Result that may feed event
+// derivation. It also rejects a genuine result copied to another service's
+// result topic, or signed by a bridge key scoped to a different service.
 //
 // A byte-identical copy of a genuine result record verifies: signatures prove
 // origin, not uniqueness. Consumers dedup by Command.RequestID.
@@ -240,11 +252,14 @@ func DecodeResult(rec *kgo.Record, bridge identity.TrustedKeys) (Result, error) 
 	if h := header(rec, HeaderType); h != TypeResult {
 		return Result{}, fmt.Errorf("%w: record type %q, want %q", ErrNotAuthentic, h, TypeResult)
 	}
-	if err := VerifySignature(rec, bridge); err != nil {
+	if err := VerifySignature(rec, bridge.AnyService()); err != nil {
 		return Result{}, err
 	}
 	r, err := DecodeResultUnverified(rec)
 	if err != nil {
+		return Result{}, err
+	}
+	if err := VerifySignature(rec, bridge.ForService(r.Command.Service)); err != nil {
 		return Result{}, err
 	}
 	if rec.Topic != ResultTopic(r.Command.Service) {
