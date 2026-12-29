@@ -4,7 +4,7 @@ name: hok-e2e
 
 services:
   kafka:
-    image: apache/kafka:3.9.1
+    image: apache/kafka:4.4.0
     container_name: hok-e2e-kafka
     ports: ["19092:19092"]
     environment:

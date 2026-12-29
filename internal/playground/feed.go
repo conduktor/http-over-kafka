@@ -213,6 +213,7 @@ func (d describer) expect(res wire.Result) *Expect {
 		case wire.ExecutionUnknown:
 			x.Reason = "the outcome is unknown (" + string(resp.Fault) + "): an unknown outcome never produces an event"
 			return x
+		case wire.ExecutionDone:
 		}
 		status = resp.UpstreamStatus
 		if status == m.On {

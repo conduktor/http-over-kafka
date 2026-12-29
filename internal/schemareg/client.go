@@ -24,8 +24,8 @@ import (
 const (
 	EnvURL             = "HOK_SCHEMA_REGISTRY_URL"
 	EnvUser            = "HOK_SCHEMA_REGISTRY_USER"
-	EnvPass            = "HOK_SCHEMA_REGISTRY_PASS"
-	EnvBearerToken     = "HOK_SCHEMA_REGISTRY_BEARER_TOKEN"
+	EnvPass            = "HOK_SCHEMA_REGISTRY_PASS"         //nolint:gosec // G101: environment variable name, not a credential
+	EnvBearerToken     = "HOK_SCHEMA_REGISTRY_BEARER_TOKEN" //nolint:gosec // G101: environment variable name, not a credential
 	EnvCACert          = "HOK_SCHEMA_REGISTRY_CA_CERT"
 	EnvSubjectStrategy = "HOK_SCHEMA_REGISTRY_SUBJECT_STRATEGY"
 
@@ -97,7 +97,7 @@ type Config struct {
 
 // ConfigFromEnv builds a Config from HOK_SCHEMA_REGISTRY_* environment variables.
 func ConfigFromEnv() (Config, error) {
-	strat, err := ParseSubjectStrategy(os.Getenv(EnvSubjectStrategy))
+	strategy, err := ParseSubjectStrategy(os.Getenv(EnvSubjectStrategy))
 	if err != nil {
 		return Config{}, err
 	}
@@ -107,7 +107,7 @@ func ConfigFromEnv() (Config, error) {
 		Password:        os.Getenv(EnvPass),
 		BearerToken:     strings.TrimSpace(os.Getenv(EnvBearerToken)),
 		CACertFile:      strings.TrimSpace(os.Getenv(EnvCACert)),
-		SubjectStrategy: strat,
+		SubjectStrategy: strategy,
 	}, nil
 }
 

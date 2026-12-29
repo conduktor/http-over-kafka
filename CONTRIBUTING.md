@@ -10,7 +10,7 @@ The design decisions live in [docs/SPEC.md](docs/SPEC.md), numbered D1, D2, and 
 
 ## Development setup
 
-You need Go 1.26 and Docker.
+You need Go 1.27.5 and Docker.
 
 ```sh
 make up          # local stack: Kafka, demo services, gateway, bridges, deriver, audit

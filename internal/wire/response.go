@@ -179,6 +179,8 @@ func OutcomeOf(r Response) Outcome {
 			return OutcomeNotExecuted
 		case ExecutionUnknown:
 			return OutcomeUnknown
+		case ExecutionDone:
+			return statusOutcome(r.UpstreamStatus)
 		}
 		return statusOutcome(r.UpstreamStatus)
 	}

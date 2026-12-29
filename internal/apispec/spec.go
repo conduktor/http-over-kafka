@@ -163,6 +163,9 @@ func LoadFile(service, path string) (*Service, error) {
 }
 
 func LoadFileWithOptions(service, path string, opts LoadOptions) (*Service, error) {
+	if err := wire.ValidateName("service", service); err != nil {
+		return nil, err
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -451,7 +454,7 @@ func parseEvent(v any, segs []segment, o *openapi3.Operation) (*EventMapping, er
 func (s *Service) Resolve(method, escapedPath string) (Match, error) {
 	segs, err := splitPath(escapedPath)
 	if err != nil {
-		return Match{}, fmt.Errorf("%w: %v", ErrNoOperation, err)
+		return Match{}, fmt.Errorf("%w: %s", ErrNoOperation, err.Error())
 	}
 	var best *route
 	for i := range s.routes {

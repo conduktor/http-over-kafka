@@ -2,6 +2,10 @@ package asyncapi_test
 
 import (
 	"fmt"
+	"strings"
+	"testing"
+	"time"
+
 	"github.com/conduktor/http-over-kafka/internal/apispec"
 	"github.com/conduktor/http-over-kafka/internal/asyncapi"
 	"github.com/conduktor/http-over-kafka/internal/audit"
@@ -9,9 +13,6 @@ import (
 	"github.com/conduktor/http-over-kafka/internal/identity"
 	"github.com/conduktor/http-over-kafka/internal/suggest"
 	"github.com/conduktor/http-over-kafka/internal/wire"
-	"strings"
-	"testing"
-	"time"
 )
 
 const rawTemplate = `

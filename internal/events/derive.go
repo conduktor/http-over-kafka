@@ -50,7 +50,7 @@ const (
 	ReasonNotAuthentic      = "not_authentic"
 	ReasonMisrouted         = "misrouted"
 	ReasonDuplicateResult   = "duplicate_result"
-	ReasonBeyondDedupWindow = "beyond_dedup_window"
+	ReasonBeyondDedupWindow = "beyond_dedup_window" //nolint:gosec // G101: failure reason code, not a credential
 )
 
 func fail(reason string, format string, a ...any) *Error {

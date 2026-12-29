@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,12 +34,12 @@ const (
 
 	SASLMechanismEnv = "HOK_KAFKA_SASL_MECHANISM"
 	SASLUserEnv      = "HOK_KAFKA_SASL_USER"
-	SASLPassEnv      = "HOK_KAFKA_SASL_PASS"
-	SASLTokenEnv     = "HOK_KAFKA_SASL_TOKEN"
+	SASLPassEnv      = "HOK_KAFKA_SASL_PASS"  //nolint:gosec // G101: environment variable name, not a credential
+	SASLTokenEnv     = "HOK_KAFKA_SASL_TOKEN" //nolint:gosec // G101: environment variable name, not a credential
 
-	OAuthTokenURLEnv     = "HOK_KAFKA_OAUTH_TOKEN_URL"
+	OAuthTokenURLEnv     = "HOK_KAFKA_OAUTH_TOKEN_URL" //nolint:gosec // G101: environment variable name, not a credential
 	OAuthClientIDEnv     = "HOK_KAFKA_OAUTH_CLIENT_ID"
-	OAuthClientSecretEnv = "HOK_KAFKA_OAUTH_CLIENT_SECRET"
+	OAuthClientSecretEnv = "HOK_KAFKA_OAUTH_CLIENT_SECRET" //nolint:gosec // G101: environment variable name, not a credential
 	OAuthScopesEnv       = "HOK_KAFKA_OAUTH_SCOPES"
 )
 
@@ -114,7 +115,7 @@ func TLSConfigFromEnv() (*tls.Config, error) {
 
 	cfg := &tls.Config{
 		MinVersion:         tls.VersionTLS12,
-		InsecureSkipVerify: skipVerify,
+		InsecureSkipVerify: skipVerify, //nolint:gosec // G402: explicit opt-in via HOK_KAFKA_TLS_INSECURE_SKIP_VERIFY
 	}
 	if certFile != "" {
 		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
@@ -124,7 +125,7 @@ func TLSConfigFromEnv() (*tls.Config, error) {
 		cfg.Certificates = []tls.Certificate{cert}
 	}
 	if caFile != "" {
-		pemBytes, err := os.ReadFile(caFile)
+		pemBytes, err := os.ReadFile(filepath.Clean(caFile)) //nolint:gosec // G703: operator-configured HOK_KAFKA_TLS_CA_FILE path
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", TLSCAFileEnv, err)
 		}
@@ -245,7 +246,7 @@ var defaultOAuthHTTPClient = &http.Client{Timeout: 10 * time.Second}
 func NewOAuthTokenSource(cfg OAuthConfig) (*OAuthTokenSource, error) {
 	u, err := url.Parse(cfg.TokenURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return nil, fmt.Errorf("invalid OAuth token URL %q: want http(s)://host/...", cfg.TokenURL)
+		return nil, fmt.Errorf("invalid OAuth token URL %q: want http(s)://host[/path]", cfg.TokenURL)
 	}
 	if cfg.ClientID == "" || cfg.ClientSecret == "" {
 		return nil, errors.New("OAuth client_id and client_secret are required")
@@ -280,7 +281,7 @@ func (s *OAuthTokenSource) Token(ctx context.Context) (string, error) {
 	if call == nil {
 		call = &oauthRefresh{done: make(chan struct{})}
 		s.inflight = call
-		go s.refresh(call)
+		go s.refresh(call) //nolint:gosec // G118: shared singleflight OAuth refresh outlives individual caller ctx
 	}
 	s.mu.Unlock()
 

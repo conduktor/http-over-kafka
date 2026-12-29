@@ -640,12 +640,6 @@ func (p *topicProjector) applyRecordLocked(rec *kgo.Record) bool {
 	return true
 }
 
-func (p *topicProjector) isAvailable(maxLag time.Duration, now time.Time) (bool, string) {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return p.isAvailableLocked(maxLag, now)
-}
-
 func (p *topicProjector) isAvailableLocked(maxLag time.Duration, now time.Time) (bool, string) {
 	if !p.discovered {
 		return false, fmt.Sprintf("event topic %q is not available yet", p.topic)
@@ -709,8 +703,8 @@ func computeCollectionETag(count int, applied map[int32]int64) string {
 	h := sha256.New()
 	var buf [12]byte
 	for _, partID := range parts {
-		binary.BigEndian.PutUint32(buf[:4], uint32(partID))
-		binary.BigEndian.PutUint64(buf[4:], uint64(applied[partID]))
+		binary.BigEndian.PutUint32(buf[:4], uint32(max(0, partID)))
+		binary.BigEndian.PutUint64(buf[4:], uint64(max(0, applied[partID])))
 		_, _ = h.Write(buf[:])
 	}
 	sum := h.Sum(nil)
@@ -942,7 +936,7 @@ func parseCollectionQuery(rawQuery string) (collectionQuery, error) {
 	}
 	vals, err := url.ParseQuery(rawQuery)
 	if err != nil {
-		return collectionQuery{}, fmt.Errorf("malformed query string: %v", err)
+		return collectionQuery{}, fmt.Errorf("malformed query string: %w", err)
 	}
 	if len(vals) == 0 {
 		return collectionQuery{}, nil
@@ -1162,7 +1156,7 @@ func evalReadModelKey(e apispec.Expr, r *http.Request, svc *service, pathParams 
 	case apispec.RequestQuery:
 		q, err := url.ParseQuery(r.URL.RawQuery)
 		if err != nil {
-			return "", fmt.Errorf("malformed query string: %v", err)
+			return "", fmt.Errorf("malformed query string: %w", err)
 		}
 		switch vs := q[name]; len(vs) {
 		case 0:

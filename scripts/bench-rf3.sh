@@ -184,11 +184,11 @@ for svc in orders payments; do
     /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka-1:9092 \
     --describe --topic "http.bridge-state.${svc}")"
   echo "$desc" | head -n 2
-  echo "$desc" | grep -qE 'ReplicationFactor:[[:space:]]*3' \
+  grep -qE 'ReplicationFactor:[[:space:]]*3' <<< "$desc" \
     || fail "http.bridge-state.${svc} does not have ReplicationFactor=3"
-  echo "$desc" | grep -q 'min.insync.replicas=2' \
+  grep -q 'min.insync.replicas=2' <<< "$desc" \
     || fail "http.bridge-state.${svc} missing min.insync.replicas=2"
-  echo "$desc" | grep -q 'cleanup.policy=compact' \
+  grep -q 'cleanup.policy=compact' <<< "$desc" \
     || fail "http.bridge-state.${svc} missing cleanup.policy=compact"
 
   if grep -q 'single-broker cluster' "$WORK/logs/bridge-${svc}.log"; then

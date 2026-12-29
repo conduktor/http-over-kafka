@@ -2,15 +2,16 @@ package gateway_test
 
 import (
 	"fmt"
-	"github.com/conduktor/http-over-kafka/internal/apispec"
-	"github.com/conduktor/http-over-kafka/internal/bridge"
-	"github.com/conduktor/http-over-kafka/internal/kafkatest"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/conduktor/http-over-kafka/internal/apispec"
+	"github.com/conduktor/http-over-kafka/internal/bridge"
+	"github.com/conduktor/http-over-kafka/internal/kafkatest"
 )
 
 const reviewSpec = `
@@ -108,7 +109,7 @@ func TestReviewPause(t *testing.T) {
 	svc.Credentials = apispec.Credentials{"k": "provider", "q": "configured"}
 	g := startGateway(t, gwOpts{brokers: b.Brokers, timeout: 250 * time.Millisecond, observeQueueSize: 2}, svc)
 	g.waitReady(t)
-	for i := 0; i < 12; i++ {
+	for i := range 12 {
 		resp, _ := call(t, g, "test", "PATCH", fmt.Sprintf("/echo/%d", i), "", nil)
 		if resp.StatusCode != 202 {
 			t.Fatal(resp.StatusCode)
@@ -125,7 +126,7 @@ func TestReviewPause(t *testing.T) {
 	wait := make(chan int, 1)
 	go func() { r, _ := call(t, g, "test", "PATCH", "/echo/0", "", nil); wait <- r.StatusCode }()
 	var n int
-	for i := 0; i < 20; i++ {
+	for range 20 {
 		r, _ := call(t, g, "test", "POST", "/echo/1", "", nil)
 		if r.StatusCode == 200 {
 			n++

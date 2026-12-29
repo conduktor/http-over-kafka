@@ -5,6 +5,7 @@ package e2e
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"testing"
 	"time"
 
@@ -266,7 +267,7 @@ func TestD3_RepartitionThenPrescribedReset(t *testing.T) {
 	}
 }
 
-func itoa(i int) string { return fmt.Sprint(i) }
+func itoa(i int) string { return strconv.Itoa(i) }
 
 func ptr(s string) *string { return &s }
 

@@ -2,6 +2,12 @@ package bridge_test
 
 import (
 	"context"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
 	"github.com/conduktor/http-over-kafka/api"
 	"github.com/conduktor/http-over-kafka/internal/bridge"
 	"github.com/conduktor/http-over-kafka/internal/demo/payments"
@@ -9,11 +15,6 @@ import (
 	"github.com/conduktor/http-over-kafka/internal/kafkatest"
 	"github.com/conduktor/http-over-kafka/internal/wire"
 	"github.com/twmb/franz-go/pkg/kgo"
-	"net/http/httptest"
-	"strings"
-	"sync/atomic"
-	"testing"
-	"time"
 )
 
 func TestReviewPinned(t *testing.T) {

@@ -1,13 +1,14 @@
 package bridge_test
 
 import (
-	"github.com/conduktor/http-over-kafka/api"
-	"github.com/conduktor/http-over-kafka/internal/demo/payments"
-	"github.com/conduktor/http-over-kafka/internal/wire"
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/conduktor/http-over-kafka/api"
+	"github.com/conduktor/http-over-kafka/internal/demo/payments"
+	"github.com/conduktor/http-over-kafka/internal/wire"
 )
 
 func TestReviewExpiry(t *testing.T) {

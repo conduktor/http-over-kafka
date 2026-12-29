@@ -1,0 +1,154 @@
+version: "2"
+
+run:
+  timeout: 5m
+  tests: true
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+
+linters:
+  default: none
+  enable:
+    - asasalint
+    - asciicheck
+    - bidichk
+    - bodyclose
+    - copyloopvar
+    - depguard
+    - durationcheck
+    - errcheck
+    - errorlint
+    - exhaustive
+    - exptostd
+    - fatcontext
+    - forbidigo
+    - gocheckcompilerdirectives
+    - gocritic
+    - gosec
+    - govet
+    - ineffassign
+    - intrange
+    - loggercheck
+    - makezero
+    - mirror
+    - misspell
+    - nilerr
+    - nilnesserr
+    - noctx
+    - nolintlint
+    - nosprintfhostport
+    - perfsprint
+    - reassign
+    - staticcheck
+    - unconvert
+    - unparam
+    - unused
+    - wastedassign
+
+  settings:
+    depguard:
+      rules:
+        deterministic-no-prng:
+          files:
+            - "!**/*_test.go"
+          deny:
+            - pkg: "math/rand$"
+              desc: "use crypto/rand or deterministic algorithms instead of non-deterministic math/rand"
+            - pkg: "math/rand/v2"
+              desc: "use crypto/rand or deterministic algorithms instead of non-deterministic math/rand/v2"
+        dataplane-purity:
+          files:
+            - "**/internal/gateway/**"
+            - "**/internal/bridge/**"
+            - "**/internal/events/**"
+            - "**/internal/audit/**"
+            - "**/internal/wire/**"
+            - "**/internal/identity/**"
+            - "**/internal/telemetry/**"
+          deny:
+            - pkg: "github.com/conduktor/http-over-kafka/internal/conduktor"
+              desc: "runtime data-plane packages must remain vendor-neutral and must not import GitOps CLI generators"
+        demo-zero-kafka:
+          files:
+            - "**/internal/demo/**"
+            - "!**/*_test.go"
+          deny:
+            - pkg: "github.com/twmb/franz-go"
+              desc: "demo HTTP services must never import Kafka clients (D2)"
+            - pkg: "github.com/conduktor/http-over-kafka/internal/wire"
+              desc: "demo HTTP services must never import HOK wire types (D2)"
+
+    errcheck:
+      check-type-assertions: false
+      check-blank: false
+      exclude-functions:
+        - fmt.Fprint
+        - fmt.Fprintf
+        - fmt.Fprintln
+        - (net/http.ResponseWriter).Write
+        - (*bytes.Buffer).Write
+        - (*bytes.Buffer).WriteByte
+        - (*bytes.Buffer).WriteString
+        - (*strings.Builder).Write
+        - (*strings.Builder).WriteByte
+        - (*strings.Builder).WriteString
+        - (hash.Hash).Write
+
+    errorlint:
+      errorf: true
+      asserts: true
+      comparison: true
+
+    exhaustive:
+      default-signifies-exhaustive: true
+
+    forbidigo:
+      forbid:
+        - pattern: '^fmt\.Print(|f|ln)$'
+          msg: "use structured log/slog or an explicit io.Writer instead of writing directly to stdout in internal packages"
+
+    gosec:
+      excludes:
+        - G304 # CLI flags and operator-configured local file paths legitimately open files by path variable.
+
+    govet:
+      enable:
+        - nilness
+        - sortslice
+        - timeformat
+        - unusedwrite
+        - waitgroup
+
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+
+  exclusions:
+    generated: lax
+    presets:
+      - std-error-handling
+    rules:
+      # CLI commands in cmd/ and tests legitimately write to stdout via fmt.Print*.
+      - path: '^(cmd/|e2e/)'
+        linters:
+          - forbidigo
+      - path: '_test\.go$'
+        linters:
+          - bodyclose
+          - contextcheck
+          - errcheck
+          - forbidigo
+          - gosec
+          - noctx
+          - unparam
+      # e2e harness drives local subprocesses, test HTTP clients, and fault injection.
+      - path: '^e2e/'
+        linters:
+          - bodyclose
+          - contextcheck
+          - errcheck
+          - gosec
+          - noctx

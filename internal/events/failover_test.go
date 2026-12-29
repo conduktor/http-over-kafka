@@ -232,5 +232,5 @@ func childMain() {
 		fmt.Println(childReady)
 		select {}
 	})
-	fail(fmt.Errorf("deriver returned: %v", d.Run(context.Background())))
+	fail(fmt.Errorf("deriver returned: %w", d.Run(context.Background())))
 }

@@ -42,6 +42,7 @@ import (
 	"github.com/conduktor/http-over-kafka/internal/kafkaenv"
 	"github.com/conduktor/http-over-kafka/internal/schemareg"
 	"github.com/conduktor/http-over-kafka/internal/telemetry"
+	"github.com/conduktor/http-over-kafka/internal/wire"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
@@ -141,9 +142,12 @@ func run() error {
 }
 
 func loadSpec(service, dir string, opts apispec.LoadOptions) (*apispec.Service, []byte, error) {
+	if err := wire.ValidateName("service", service); err != nil {
+		return nil, nil, err
+	}
 	if dir != "" {
 		p := filepath.Join(dir, service+".openapi.yaml")
-		raw, err := os.ReadFile(p)
+		raw, err := os.ReadFile(p) //nolint:gosec // G703: service validated by wire.ValidateName and dir is operator HOK_SPEC_DIR
 		if err != nil {
 			return nil, nil, err
 		}

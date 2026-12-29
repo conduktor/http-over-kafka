@@ -11,6 +11,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"flag"
 	"fmt"
 	"io"
@@ -38,8 +39,9 @@ func main() {
 	token := flag.String("token", os.Getenv("HOK_TOKEN"), "bearer token (default: go run ./cmd/devtoken)")
 	flag.Parse()
 
+	ctx := context.Background()
 	if *token == "" {
-		out, err := exec.Command("go", "run", "./cmd/devtoken", "-app", "latency").Output()
+		out, err := exec.CommandContext(ctx, "go", "run", "./cmd/devtoken", "-app", "latency").Output()
 		if err != nil {
 			log.Fatalf("minting token: %v", err)
 		}
@@ -47,7 +49,7 @@ func main() {
 	}
 	client := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: *c * 2}}
 	send := func(base, hostHeader string) (time.Duration, error) {
-		req, err := http.NewRequest(*method, base+*path, strings.NewReader(*body))
+		req, err := http.NewRequestWithContext(ctx, *method, base+*path, strings.NewReader(*body))
 		if err != nil {
 			return 0, err
 		}
@@ -62,7 +64,7 @@ func main() {
 			return 0, err
 		}
 		b, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		elapsed := time.Since(start)
 		if err != nil {
 			return 0, err

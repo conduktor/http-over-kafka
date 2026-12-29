@@ -27,28 +27,28 @@ var httpMethods = []string{"get", "put", "post", "delete", "options", "head", "p
 // are returned untouched.
 func NormalizeOpenAPI(data []byte) ([]byte, error) { return normalizeOpenAPI31(data) }
 
+func parseOpenAPIRoot(data, trimmed []byte) (map[string]any, bool) {
+	var root map[string]any
+	if trimmed[0] == '{' && json.Unmarshal(trimmed, &root) == nil {
+		return root, root != nil
+	}
+	if _, err := yaml.Unmarshal(data, &root, yaml.DecodeOpts{DisableTimestamps: true}); err == nil {
+		return root, root != nil
+	}
+	return nil, false
+}
+
 // normalizeOpenAPI31 pre-normalizes an OpenAPI 3.1.x YAML or JSON document
 // into an OpenAPI 3.0.3 JSON document before kin-openapi loads and validates
 // it. Non-3.1 documents (and syntactically invalid inputs, so the loader emits
 // its standard parse error) are returned untouched.
 func normalizeOpenAPI31(data []byte) ([]byte, error) {
-	var root map[string]any
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 {
 		return data, nil
 	}
-	if trimmed[0] == '{' {
-		if err := json.Unmarshal(trimmed, &root); err != nil {
-			if _, yerr := yaml.Unmarshal(data, &root, yaml.DecodeOpts{DisableTimestamps: true}); yerr != nil {
-				return data, nil
-			}
-		}
-	} else {
-		if _, err := yaml.Unmarshal(data, &root, yaml.DecodeOpts{DisableTimestamps: true}); err != nil {
-			return data, nil
-		}
-	}
-	if root == nil {
+	root, ok := parseOpenAPIRoot(data, trimmed)
+	if !ok {
 		return data, nil
 	}
 	ver, ok := root["openapi"].(string)

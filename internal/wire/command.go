@@ -5,8 +5,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -93,7 +96,7 @@ func (c Command) Validate() error {
 	if !strings.HasPrefix(c.Path, "/") || !strings.HasPrefix(c.PathTemplate, "/") {
 		add(errors.New("path and pathTemplate must start with /"))
 	}
-	if strings.ContainsAny(c.Path+c.RawQuery, " \r\n\x00#") {
+	if strings.ContainsAny(c.Path, " \r\n\x00#") || strings.ContainsAny(c.RawQuery, " \r\n\x00#") {
 		add(errors.New("path or query contains forbidden characters"))
 	}
 	if c.Caller.Application == "" || c.Caller.Instance == "" {
@@ -119,7 +122,7 @@ func ValidateIdempotencyKey(k string) error {
 	if len(k) > 255 {
 		return errors.New("idempotency key longer than 255")
 	}
-	for i := 0; i < len(k); i++ {
+	for i := range len(k) {
 		if k[i] < 0x20 || k[i] > 0x7e {
 			return errors.New("idempotency key must be printable ASCII")
 		}
@@ -136,7 +139,17 @@ func (c Command) DedupKey() string {
 	if c.IdempotencyKey == "" {
 		return "r:" + c.RequestID
 	}
-	return "i:" + hashFields(c.Caller.Application, c.Service, c.OperationID, c.IdempotencyKey)
+	sh := getSHA256()
+	sh.writeString(c.Caller.Application)
+	sh.writeString(c.Service)
+	sh.writeString(c.OperationID)
+	sh.writeString(c.IdempotencyKey)
+	var out [2 + sha256.Size*2]byte
+	out[0] = 'i'
+	out[1] = ':'
+	hex.Encode(out[2:], sh.h.Sum(sh.sum[:0]))
+	putSHA256(sh)
+	return string(out[:])
 }
 
 // Fingerprint identifies the request payload within an idempotency scope. Same
@@ -144,16 +157,61 @@ func (c Command) DedupKey() string {
 // Headers other than Content-Type are excluded: retries legitimately differ
 // in tracing, user-agent, date headers.
 func (c Command) Fingerprint() string {
-	return hashFields(c.Method, c.Path, c.RawQuery, c.Headers.Get("content-type"), string(c.Body.b))
+	sh := getSHA256()
+	sh.writeString(c.Method)
+	sh.writeString(c.Path)
+	sh.writeString(c.RawQuery)
+	sh.writeString(c.Headers.Get("content-type"))
+	sh.writeBytes(c.Body.b)
+	var out [sha256.Size * 2]byte
+	hex.Encode(out[:], sh.h.Sum(sh.sum[:0]))
+	putSHA256(sh)
+	return string(out[:])
 }
 
-func hashFields(fields ...string) string {
-	h := sha256.New()
-	for _, f := range fields {
-		fmt.Fprintf(h, "%d:", len(f))
-		h.Write([]byte(f))
+type sha256Hasher struct {
+	h       hash.Hash
+	scratch [128]byte
+	sum     [sha256.Size]byte
+}
+
+var sha256Pool = sync.Pool{
+	New: func() any { return &sha256Hasher{h: sha256.New()} },
+}
+
+func getSHA256() *sha256Hasher {
+	sh := sha256Pool.Get().(*sha256Hasher)
+	sh.h.Reset()
+	return sh
+}
+
+func putSHA256(sh *sha256Hasher) {
+	sha256Pool.Put(sh)
+}
+
+func (sh *sha256Hasher) writeString(s string) {
+	b := strconv.AppendInt(sh.scratch[:0], int64(len(s)), 10)
+	b = append(b, ':')
+	if len(b)+len(s) <= len(sh.scratch) {
+		b = append(b, s...)
+		_, _ = sh.h.Write(b)
+		return
 	}
-	return hex.EncodeToString(h.Sum(nil))
+	_, _ = sh.h.Write(b)
+	for len(s) > 0 {
+		n := copy(sh.scratch[:], s)
+		_, _ = sh.h.Write(sh.scratch[:n])
+		s = s[n:]
+	}
+}
+
+func (sh *sha256Hasher) writeBytes(p []byte) {
+	b := strconv.AppendInt(sh.scratch[:0], int64(len(p)), 10)
+	b = append(b, ':')
+	_, _ = sh.h.Write(b)
+	if len(p) > 0 {
+		_, _ = sh.h.Write(p)
+	}
 }
 
 // URL returns path and query relative to B's base URL.

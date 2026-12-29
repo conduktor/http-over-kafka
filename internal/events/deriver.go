@@ -206,7 +206,6 @@ func (d *Deriver) Run(ctx context.Context) error {
 		kgo.ConsumeTopics(wire.ResultTopic(svc)),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
 		kgo.FetchIsolationLevel(kgo.ReadCommitted()),
-		kgo.RequireStableFetchOffsets(),
 		kgo.MetadataMinAge(50*time.Millisecond),
 		kgo.MetadataMaxAge(2*time.Second),
 		// Partitions acquired may have been derived by another instance
@@ -422,7 +421,7 @@ func (d *Deriver) routed(ctx context.Context, r *kgo.Record, cmd wire.Command) e
 			d.partitions = n
 		}
 		want := d.hash.Partition(&kgo.Record{Key: r.Key}, int(d.partitions))
-		if int32(want) == r.Partition {
+		if r.Partition >= 0 && want == int(r.Partition) {
 			return nil
 		}
 		if refreshed {
@@ -443,10 +442,17 @@ func (d *Deriver) resultPartitions(ctx context.Context) (int32, error) {
 		return 0, err
 	}
 	t, ok := td[topic]
-	if !ok || t.Err != nil {
-		return 0, fmt.Errorf("metadata of %s: %v", topic, t.Err)
+	if !ok {
+		return 0, fmt.Errorf("metadata of %s unavailable", topic)
 	}
-	return int32(len(t.Partitions)), nil
+	if t.Err != nil {
+		return 0, fmt.Errorf("metadata of %s: %w", topic, t.Err)
+	}
+	n := len(t.Partitions)
+	if n <= 0 || n > 1<<30 {
+		return 0, fmt.Errorf("metadata of %s: invalid partition count %d", topic, n)
+	}
+	return int32(n), nil
 }
 
 func (d *Deriver) failure(f Failure, pos Position, metrics *pendingMetrics) *kgo.Record {

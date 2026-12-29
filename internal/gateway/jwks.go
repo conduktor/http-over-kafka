@@ -97,7 +97,7 @@ func (a *Authenticator) lookupJWKSKey(ctx context.Context, kid string) (crypto.P
 		c.lastRefreshAttempt = now
 		client := a.jwksHTTPClient()
 		jwksURL := a.JWKSURL
-		go func() {
+		go func() { //nolint:gosec // G118: shared singleflight JWKS refresh outlives individual caller ctx
 			timeout := 10 * time.Second
 			if client.Timeout > 0 {
 				timeout = client.Timeout

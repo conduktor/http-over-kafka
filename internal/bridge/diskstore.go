@@ -49,6 +49,13 @@ var (
 
 	errDiskGenChanged = errors.New("disk blob generation changed")
 	errDiskTampered   = errors.New("disk state failed integrity check")
+
+	diskHashBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 64<<10)
+			return &b
+		},
+	}
 )
 
 func mustDiskZstdDecoder() *zstd.Decoder {
@@ -254,22 +261,36 @@ func marshalDiskPayload(v any) ([]byte, error) {
 	return raw, nil
 }
 
+func mustUint32Len(n int) uint32 {
+	if n < 0 || int64(n) > int64(^uint32(0)) {
+		panic(fmt.Sprintf("blob size %d overflows uint32", n))
+	}
+	return uint32(n)
+}
+
+func mustUint16Len(n int) uint16 {
+	if n < 0 || n > int(^uint16(0)) {
+		panic(fmt.Sprintf("header size %d overflows uint16", n))
+	}
+	return uint16(n)
+}
+
 func encodeDiskFrame(magic [4]byte, signer *identity.Signer, signedMsg, payload []byte) []byte {
 	kid := signer.KeyID()
 	sig := signer.Sign(signDomainDisk, signedMsg)
 	hdrLen := 4 + 4 + 2 + len(kid) + ed25519.SignatureSize
 	out := make([]byte, hdrLen+len(payload))
 	copy(out[0:4], magic[:])
-	binary.BigEndian.PutUint32(out[4:8], uint32(len(payload)))
-	binary.BigEndian.PutUint16(out[8:10], uint16(len(kid)))
+	binary.BigEndian.PutUint32(out[4:8], mustUint32Len(len(payload)))
+	binary.BigEndian.PutUint16(out[8:10], mustUint16Len(len(kid)))
 	copy(out[10:10+len(kid)], kid)
 	copy(out[10+len(kid):hdrLen], sig)
 	copy(out[hdrLen:], payload)
 	return out
 }
 
-func (d *diskStore) openTrackedFile(path string, flag int, perm os.FileMode) (*os.File, error) {
-	f, err := os.OpenFile(path, flag, perm)
+func (d *diskStore) openTrackedFile(path string, flag int) (*os.File, error) {
+	f, err := os.OpenFile(path, flag, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -387,11 +408,11 @@ func (d *diskStore) initFresh() (store, error) {
 	d.replayGenesis = nil
 	d.replayOps = nil
 
-	rf, err := d.openTrackedFile(d.respPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	rf, err := d.openTrackedFile(d.respPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC)
 	if err != nil {
 		return store{}, fmt.Errorf("init responses file: %w", err)
 	}
-	wf, err := d.openTrackedFile(d.walPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	wf, err := d.openTrackedFile(d.walPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC)
 	if err != nil {
 		_ = d.closeTrackedFile(&rf)
 		return store{}, fmt.Errorf("init wal file: %w", err)
@@ -488,15 +509,15 @@ func (d *diskStore) tryLoadExisting(fenceOffset int64) (store, error) {
 		payload := rem[hdrLen:frameLen]
 		signedMsg := diskWALSigned(d.id.Service, d.id.Partition, snap.EpochID, seq, payload)
 		if err := trust.Verify(kid, signDomainDisk, signedMsg, sig); err != nil {
-			return store{}, fmt.Errorf("%w: wal frame %d signature: %v", errDiskTampered, seq, err)
+			return store{}, fmt.Errorf("%w: wal frame %d signature: %s", errDiskTampered, seq, err.Error())
 		}
 		raw, err := decodeDiskPayload(payload)
 		if err != nil {
-			return store{}, fmt.Errorf("%w: decode wal frame %d: %v", errDiskTampered, seq, err)
+			return store{}, fmt.Errorf("%w: decode wal frame %d: %s", errDiskTampered, seq, err.Error())
 		}
 		var batch diskWALBatch
 		if err := json.Unmarshal(raw, &batch); err != nil {
-			return store{}, fmt.Errorf("%w: unmarshal wal frame %d: %v", errDiskTampered, seq, err)
+			return store{}, fmt.Errorf("%w: unmarshal wal frame %d: %s", errDiskTampered, seq, err.Error())
 		}
 		if batch.LastStateOffset < lastStateOffset || batch.LastStateOffset >= fenceOffset {
 			return store{}, fmt.Errorf("wal frame %d offset %d out of range [%d, %d)", seq, batch.LastStateOffset, lastStateOffset, fenceOffset)
@@ -550,7 +571,7 @@ func (d *diskStore) tryLoadExisting(fenceOffset int64) (store, error) {
 	}
 
 	// Open and verify responses.dat against the signed cumulative SHA-256 digest.
-	rf, err := d.openTrackedFile(d.respPath, os.O_RDWR, 0o600)
+	rf, err := d.openTrackedFile(d.respPath, os.O_RDWR)
 	if err != nil {
 		return store{}, fmt.Errorf("open responses file: %w", err)
 	}
@@ -571,9 +592,12 @@ func (d *diskStore) tryLoadExisting(fenceOffset int64) (store, error) {
 	}
 
 	hasher := sha256.New()
-	if _, err := io.CopyN(hasher, io.NewSectionReader(rf, 0, respSize), respSize); err != nil {
+	copyBuf := diskHashBufPool.Get().(*[]byte)
+	copied, copyErr := io.CopyBuffer(hasher, io.NewSectionReader(rf, 0, respSize), *copyBuf)
+	diskHashBufPool.Put(copyBuf)
+	if copyErr != nil || copied != respSize {
 		_ = d.closeTrackedFile(&rf)
-		return store{}, fmt.Errorf("hash responses.dat: %w", err)
+		return store{}, fmt.Errorf("hash responses.dat: %w", copyErr)
 	}
 	if sum32(hasher) != respSHA {
 		_ = d.closeTrackedFile(&rf)
@@ -583,7 +607,7 @@ func (d *diskStore) tryLoadExisting(fenceOffset int64) (store, error) {
 	// Rewrite verified WAL prefix onto a fresh inode so any unlinked/fenced writer
 	// FD cannot interleave bytes with this epoch, and any incomplete tail is gone.
 	walTmp := d.walPath + ".tmp"
-	wf, err := d.openTrackedFile(walTmp, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	wf, err := d.openTrackedFile(walTmp, os.O_RDWR|os.O_CREATE|os.O_TRUNC)
 	if err != nil {
 		_ = d.closeTrackedFile(&rf)
 		return store{}, fmt.Errorf("create clean wal: %w", err)
@@ -633,15 +657,15 @@ func (d *diskStore) verifyAndDecodeSnapshot(buf []byte) (diskSnapshot, error) {
 	payload := buf[hdrLen:]
 	signedMsg := diskSnapSigned(d.id.Service, d.id.Partition, payload)
 	if err := d.signer.Self().Verify(kid, signDomainDisk, signedMsg, sig); err != nil {
-		return diskSnapshot{}, fmt.Errorf("%w: snapshot signature: %v", errDiskTampered, err)
+		return diskSnapshot{}, fmt.Errorf("%w: snapshot signature: %s", errDiskTampered, err.Error())
 	}
 	raw, err := decodeDiskPayload(payload)
 	if err != nil {
-		return diskSnapshot{}, fmt.Errorf("%w: decode snapshot: %v", errDiskTampered, err)
+		return diskSnapshot{}, fmt.Errorf("%w: decode snapshot: %s", errDiskTampered, err.Error())
 	}
 	var snap diskSnapshot
 	if err := json.Unmarshal(raw, &snap); err != nil {
-		return diskSnapshot{}, fmt.Errorf("%w: unmarshal snapshot: %v", errDiskTampered, err)
+		return diskSnapshot{}, fmt.Errorf("%w: unmarshal snapshot: %s", errDiskTampered, err.Error())
 	}
 	if snap.EpochID == "" {
 		return diskSnapshot{}, fmt.Errorf("%w: empty snapshot epoch", errDiskTampered)
@@ -683,7 +707,7 @@ func (d *diskStore) offloadDuringReplay(key string, e *entry, prevHadResp bool) 
 		}
 		_, _ = d.respHasher.Write(e.zresp)
 		e.respOff = d.respSize
-		e.respLen = uint32(len(e.zresp))
+		e.respLen = mustUint32Len(len(e.zresp))
 		e.respGen = d.gen
 		e.respSum = sum
 		d.respSize += int64(len(e.zresp))
@@ -893,7 +917,7 @@ func (d *diskStore) commitBatch(
 				return fmt.Errorf("append response blob: %w", err)
 			}
 			_, _ = hasherCopy.Write(e.zresp)
-			sb := stagedBlob{off: pos, len: uint32(len(e.zresp)), sum: sum}
+			sb := stagedBlob{off: pos, len: mustUint32Len(len(e.zresp)), sum: sum}
 			staged[k] = sb
 			de.RespOff = sb.off
 			de.RespLen = sb.len
@@ -981,7 +1005,7 @@ func (d *diskStore) compactWithLock(mu *sync.Mutex, st *store) error {
 	respTmpPath := d.respPath + ".tmp"
 	walTmpPath := d.walPath + ".tmp"
 
-	respTmp, err := d.openTrackedFile(respTmpPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	respTmp, err := d.openTrackedFile(respTmpPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC)
 	if err != nil {
 		return fmt.Errorf("create compacted responses.tmp: %w", err)
 	}
@@ -1048,7 +1072,7 @@ func (d *diskStore) compactWithLock(mu *sync.Mutex, st *store) error {
 		return fmt.Errorf("sync compacted responses.tmp: %w", err)
 	}
 
-	walTmp, err := d.openTrackedFile(walTmpPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	walTmp, err := d.openTrackedFile(walTmpPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC)
 	if err != nil {
 		cleanupRespTmp()
 		return fmt.Errorf("create compacted wal.tmp: %w", err)

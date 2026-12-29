@@ -51,7 +51,7 @@ var (
 func ParseExpr(s string) (Expr, error) {
 	rest, ok := strings.CutPrefix(s, "$.")
 	if !ok {
-		return Expr{}, fmt.Errorf("expression %q must start with $.", s)
+		return Expr{}, fmt.Errorf("expression %q must start with '$.'", s)
 	}
 	var src Source
 	for _, cand := range sources {

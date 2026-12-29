@@ -300,6 +300,8 @@ func (g *Gateway) encodeAsyncStatus(ar asyncStatusRecord) (*kgo.Record, error) {
 		return nil, err
 	}
 	sig := g.cfg.Signer.Sign(signDomainAsyncStatus, value)
+	sigB64 := make([]byte, base64.StdEncoding.EncodedLen(len(sig)))
+	base64.StdEncoding.Encode(sigB64, sig)
 	return &kgo.Record{
 		Topic: asyncStatusTopic,
 		Key:   []byte(ar.Status.RequestID),
@@ -307,7 +309,7 @@ func (g *Gateway) encodeAsyncStatus(ar asyncStatusRecord) (*kgo.Record, error) {
 		Headers: []kgo.RecordHeader{
 			{Key: wire.HeaderType, Value: []byte(typeAsyncStatus)},
 			{Key: wire.HeaderKeyID, Value: []byte(g.cfg.Signer.KeyID())},
-			{Key: wire.HeaderSig, Value: []byte(base64.StdEncoding.EncodeToString(sig))},
+			{Key: wire.HeaderSig, Value: sigB64},
 		},
 	}, nil
 }
@@ -669,7 +671,7 @@ func (g *Gateway) mutateAsync(w http.ResponseWriter, r *http.Request, requestID 
 	}
 	deadline := cmd.Deadline
 	produced := make(chan asyncProduceOutcome, 1)
-	go func() {
+	go func() { //nolint:gosec // G118: D4 async command produce outlives caller disconnect up to command deadline
 		pctx, cancel := context.WithDeadline(context.WithoutCancel(r.Context()), deadline)
 		defer cancel()
 		results := producer.ProduceSync(pctx, cmdRec, acceptedStatusRec)
@@ -707,7 +709,7 @@ func (g *Gateway) mutateAsync(w http.ResponseWriter, r *http.Request, requestID 
 		}
 		if out.statusErr != nil {
 			log.Warn("async status produce failed after command publish", "err", out.statusErr)
-			detail := fmt.Sprintf("async status could not be persisted; the operation may still be applied until %s", cmd.ExpiresAt.Format(time.RFC3339))
+			detail := "async status could not be persisted; the operation may still be applied until " + cmd.ExpiresAt.Format(time.RFC3339)
 			if cmd.IdempotencyKey != "" {
 				detail += "; retry with the same Idempotency-Key to get its outcome"
 			}

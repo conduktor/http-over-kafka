@@ -103,7 +103,7 @@ func cmdConduktor(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if *outFlag != "" {
-		if err := os.WriteFile(*outFlag, outBytes, 0o644); err != nil {
+		if err := os.WriteFile(*outFlag, outBytes, 0o600); err != nil {
 			fmt.Fprintf(stderr, "hok conduktor: write %s: %v\n", *outFlag, err)
 			return exitErr
 		}

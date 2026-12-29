@@ -66,47 +66,47 @@ sleep 1
 topic orders.events | grep "demo-$RUN" | cut -c1-400
 
 step "4. Idempotency: two POST /charges with the same Idempotency-Key"
-ACCT=acct-$RUN
-show "$(charge key-$RUN-a $ACCT)"
-show "$(charge key-$RUN-a $ACCT)"
-note "B's ledger (ground truth):"; ledger $ACCT
+ACCT="acct-$RUN"
+show "$(charge "key-$RUN-a" "$ACCT")"
+show "$(charge "key-$RUN-a" "$ACCT")"
+note "B's ledger (ground truth):"; ledger "$ACCT"
 
 step "5. Same key, different body: 422, B not called again"
 curl -s -w '\nHTTP %{http_code}\n' -H 'Host: payments' -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' -H "Idempotency-Key: key-$RUN-a" \
-  -d "{\"accountId\":\"$ACCT\",\"amountCents\":9999,\"currency\":\"EUR\"}" $GW/charges
-ledger $ACCT
+  -d "{\"accountId\":\"$ACCT\",\"amountCents\":9999,\"currency\":\"EUR\"}" "$GW/charges"
+ledger "$ACCT"
 
 step "6. Timeout is not cancellation: B takes 3 s, the gateway waits 1 s"
 gateway_timeout 1s
-ACCT=acct-$RUN-t
-show "$(charge key-$RUN-t $ACCT)"
+ACCT="acct-$RUN-t"
+show "$(charge "key-$RUN-t" "$ACCT")"
 note "The command keeps running. Waiting for B to finish..."
-until [ "$(curl -s localhost:8082/accounts/$ACCT | jq -r .debitCount 2>/dev/null)" = 1 ]; do sleep 0.3; done
-ledger $ACCT
+until [ "$(curl -s "localhost:8082/accounts/$ACCT" | jq -r .debitCount 2>/dev/null)" = 1 ]; do sleep 0.3; done
+ledger "$ACCT"
 gateway_timeout 10s
 note "Retry with the same key (gateway back to 10 s): original answer replayed, no new execution:"
-show "$(charge key-$RUN-t $ACCT)"
-ledger $ACCT
+show "$(charge "key-$RUN-t" "$ACCT")"
+ledger "$ACCT"
 
 step "7. Crash: kill -9 of the bridge while B is debiting"
 gateway_timeout 30s
-ACCT=acct-$RUN-k
-( charge key-$RUN-k $ACCT > /tmp/demo.crash.code ) &
-until [ "$(curl -s localhost:8082/accounts/$ACCT | jq -r .debitCount 2>/dev/null)" = 1 ]; do sleep 0.1; done
-note "B has debited, its answer has not left yet (3 s delay):"; ledger $ACCT
+ACCT="acct-$RUN-k"
+( charge "key-$RUN-k" "$ACCT" > /tmp/demo.crash.code ) &
+until [ "$(curl -s "localhost:8082/accounts/$ACCT" | jq -r .debitCount 2>/dev/null)" = 1 ]; do sleep 0.1; done
+note "B has debited, its answer has not left yet (3 s delay):"; ledger "$ACCT"
 docker compose kill -s KILL bridge-payments >/dev/null 2>&1
 note "bridge-payments killed (SIGKILL). Restarting..."
 docker compose start bridge-payments >/dev/null 2>&1
 wait
 show "$(cat /tmp/demo.crash.code)"
 note "Retry with the same key after the crash:"
-show "$(charge key-$RUN-k $ACCT)"
-note "B's ledger: never two debits"; ledger $ACCT
+show "$(charge "key-$RUN-k" "$ACCT")"
+note "B's ledger: never two debits"; ledger "$ACCT"
 
 step "8. A GET writes nothing to Kafka"
 end_offsets > /tmp/demo.before
-for i in 1 2 3 4 5; do curl -s -o /dev/null -w '%{http_code} ' -H 'Host: orders' -H "Authorization: Bearer $TOKEN" $GW/orders; done; echo
+for _ in 1 2 3 4 5; do curl -s -o /dev/null -w '%{http_code} ' -H 'Host: orders' -H "Authorization: Bearer $TOKEN" "$GW/orders"; done; echo
 end_offsets > /tmp/demo.after
 if diff -q /tmp/demo.before /tmp/demo.after >/dev/null; then echo "No offset moved across $(wc -l < /tmp/demo.after | tr -d ' ') partitions http.*"; else diff /tmp/demo.before /tmp/demo.after; fi
 

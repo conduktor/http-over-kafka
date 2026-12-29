@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -195,7 +194,7 @@ func TestCLIKeygenAndDevtoken(t *testing.T) {
 	}
 	rawTok := strings.TrimSpace(out.String())
 	parsed, err := jwt.Parse(rawTok, func(tok *jwt.Token) (any, error) {
-		return ed25519.PublicKey(keyring["test-idp-1"]), nil
+		return keyring["test-idp-1"], nil
 	}, jwt.WithIssuer("unit-idp"), jwt.WithAudience("hok-test"))
 	if err != nil || !parsed.Valid {
 		t.Fatalf("jwt.Parse failed: %v", err)

@@ -3,6 +3,7 @@ package events
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -84,7 +85,7 @@ func (x *exchange) eval(e apispec.Expr) (any, error) {
 	case apispec.RequestQuery:
 		q, err := url.ParseQuery(x.cmd.RawQuery)
 		if err != nil {
-			return nil, fmt.Errorf("query is malformed: %v", err)
+			return nil, fmt.Errorf("query is malformed: %w", err)
 		}
 		switch vs := q[name]; len(vs) {
 		case 0:
@@ -163,7 +164,7 @@ func (x *exchange) renderKey(e apispec.Expr) ([]byte, error) {
 	switch k := v.(type) {
 	case string:
 		if k == "" {
-			return nil, fmt.Errorf("key is an empty string")
+			return nil, errors.New("key is an empty string")
 		}
 		return []byte(k), nil
 	case json.Number:

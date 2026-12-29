@@ -1,14 +1,15 @@
 package events_test
 
 import (
-	"github.com/conduktor/http-over-kafka/internal/events"
-	"github.com/conduktor/http-over-kafka/internal/identity"
-	"github.com/conduktor/http-over-kafka/internal/kafkatest"
-	"github.com/conduktor/http-over-kafka/internal/telemetry"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/conduktor/http-over-kafka/internal/events"
+	"github.com/conduktor/http-over-kafka/internal/identity"
+	"github.com/conduktor/http-over-kafka/internal/kafkatest"
+	"github.com/conduktor/http-over-kafka/internal/telemetry"
 )
 
 func eventCounter() int {

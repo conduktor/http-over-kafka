@@ -122,14 +122,15 @@ func cmdValidate(args []string, stdout, stderr io.Writer) int {
 
 	var mutations, passthroughReads, materializedReads, withEvents []*apispec.Operation
 	for _, op := range svc.Operations() {
-		if op.Transported() {
+		switch {
+		case op.Transported():
 			mutations = append(mutations, op)
 			if op.Event != nil {
 				withEvents = append(withEvents, op)
 			}
-		} else if op.ReadModel != nil {
+		case op.ReadModel != nil:
 			materializedReads = append(materializedReads, op)
-		} else {
+		default:
 			passthroughReads = append(passthroughReads, op)
 		}
 	}
@@ -350,7 +351,7 @@ func cmdAsyncAPI(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if *outFlag != "" {
-		if err := os.WriteFile(*outFlag, outBytes, 0o644); err != nil {
+		if err := os.WriteFile(*outFlag, outBytes, 0o600); err != nil {
 			fmt.Fprintf(stderr, "hok asyncapi: write %s: %v\n", *outFlag, err)
 			return exitErr
 		}
@@ -412,12 +413,12 @@ func cmdSchemas(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		return exitErr
 	}
 	if *strategyFlag != "" {
-		strat, err := schemareg.ParseSubjectStrategy(*strategyFlag)
+		strategy, err := schemareg.ParseSubjectStrategy(*strategyFlag)
 		if err != nil {
 			fmt.Fprintf(stderr, "hok schemas: %v\n", err)
 			return exitUsage
 		}
-		cfg.SubjectStrategy = strat
+		cfg.SubjectStrategy = strategy
 	}
 
 	if *registerFlag != "" {

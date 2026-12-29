@@ -273,14 +273,24 @@ const (
 )
 
 func stateSigned(topic string, partition int32, key string, value []byte) []byte {
-	return []byte(fmt.Sprintf("%s\x00%d\x00%s\x00%s", topic, partition, key, value))
+	out := make([]byte, 0, len(topic)+1+12+1+len(key)+1+len(value))
+	out = append(out, topic...)
+	out = append(out, 0)
+	out = strconv.AppendInt(out, int64(partition), 10)
+	out = append(out, 0)
+	out = append(out, key...)
+	out = append(out, 0)
+	out = append(out, value...)
+	return out
 }
 
 func signedStateRecord(s *identity.Signer, topic string, partition int32, key string, value []byte) *kgo.Record {
 	sig := s.Sign(signDomainState, stateSigned(topic, partition, key, value))
+	sigB64 := make([]byte, base64.StdEncoding.EncodedLen(len(sig)))
+	base64.StdEncoding.Encode(sigB64, sig)
 	return &kgo.Record{Topic: topic, Partition: partition, Key: []byte(key), Value: value, Headers: []kgo.RecordHeader{
 		{Key: headerKeyID, Value: []byte(s.KeyID())},
-		{Key: headerSig, Value: []byte(base64.StdEncoding.EncodeToString(sig))},
+		{Key: headerSig, Value: sigB64},
 	}}
 }
 
@@ -321,7 +331,7 @@ func verifyStateRecord(trust identity.TrustedKeys, rec *kgo.Record) error {
 		return fmt.Errorf("%w: unsigned record %q at offset %d", errStateTampered, rec.Key, rec.Offset)
 	}
 	if err := trust.Verify(kid, signDomainState, stateSigned(rec.Topic, rec.Partition, string(rec.Key), rec.Value), raw); err != nil {
-		return fmt.Errorf("%w: record %q at offset %d: %v", errStateTampered, rec.Key, rec.Offset, err)
+		return fmt.Errorf("%w: record %q at offset %d: %s", errStateTampered, rec.Key, rec.Offset, err.Error())
 	}
 	return nil
 }

@@ -84,8 +84,8 @@ func run() error {
 	case <-ctx.Done():
 	case err := <-adminErr:
 		stopRun()
-		<-runErr
-		return err
+		rerr := <-runErr
+		return errors.Join(err, rerr)
 	case err := <-runErr:
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()

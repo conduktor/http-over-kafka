@@ -18,7 +18,23 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
-const defaultObserveQueueSize = 4096
+const (
+	defaultObserveQueueSize     = 4096
+	defaultObserveMaxQueueBytes = 64 << 20 // 64 MiB deterministic memory bound
+)
+
+type queuedObserved struct {
+	rec   *kgo.Record
+	bytes int64
+}
+
+func recordApproxBytes(rec *kgo.Record) int64 {
+	n := int64(len(rec.Topic) + len(rec.Key) + len(rec.Value) + 128)
+	for _, h := range rec.Headers {
+		n += int64(len(h.Key) + len(h.Value))
+	}
+	return n
+}
 
 // observeEmptyBody prevents net/http's Transport from treating an empty-body
 // mutation carrying Idempotency-Key as replayable on a broken idle connection.
@@ -42,7 +58,7 @@ func (g *Gateway) observe(w http.ResponseWriter, r *http.Request, requestID stri
 	ctx, cancel := context.WithTimeoutCause(r.Context(), g.cfg.Timeout, errPassthroughTimeout)
 	defer cancel()
 
-	reqPrefix, err := io.ReadAll(io.LimitReader(r.Body, wire.MaxBodyBytes+1))
+	reqPrefix, err := readBoundedBody(io.LimitReader(r.Body, wire.MaxBodyBytes+1))
 	if err != nil {
 		g.log.Info("request body read failed", "requestId", requestID, "operation", match.Operation.ID, "err", err)
 		writeProblem(w, requestID, http.StatusBadRequest, ProblemInvalidRequest, "Invalid request", "request body could not be read")
@@ -96,7 +112,7 @@ func (g *Gateway) observe(w http.ResponseWriter, r *http.Request, requestID stri
 	}
 	outReq.GetBody = nil
 
-	resp, err := g.observeClient.Do(outReq)
+	resp, err := g.observeClient.Do(outReq) //nolint:gosec // G704: upstream host/scheme are pinned to operator-configured Service.Upstream
 	if err != nil {
 		switch {
 		case errors.Is(context.Cause(ctx), errPassthroughTimeout):
@@ -113,7 +129,7 @@ func (g *Gateway) observe(w http.ResponseWriter, r *http.Request, requestID stri
 	}
 	defer resp.Body.Close()
 
-	respPrefix, respReadErr := io.ReadAll(io.LimitReader(resp.Body, wire.MaxBodyBytes+1))
+	respPrefix, respReadErr := readBoundedBody(io.LimitReader(resp.Body, wire.MaxBodyBytes+1))
 	completedAt := time.Now().UTC()
 	respTooLarge := len(respPrefix) > wire.MaxBodyBytes
 
@@ -192,6 +208,13 @@ func (g *Gateway) recordObserved(
 			"requestId", requestID, "service", svc.Spec.Name(), "operation", match.Operation.ID)
 		return
 	}
+	// Fast pre-check before marshaling JSON and computing an Ed25519 signature:
+	// when Kafka is disconnected, drop immediately with zero cryptographic waste.
+	if !g.KafkaConnected() {
+		g.dropObserved("kafka not ready, dropping observed result",
+			"requestId", requestID, "service", svc.Spec.Name(), "operation", match.Operation.ID)
+		return
+	}
 
 	var idemKey string
 	if keys := r.Header.Values(wire.IdempotencyKeyHeader); len(keys) == 1 && keys[0] != "" {
@@ -233,6 +256,7 @@ func (g *Gateway) recordObserved(
 }
 
 func (g *Gateway) enqueueObserved(rec *kgo.Record, requestID, service, operation string) {
+	recBytes := recordApproxBytes(rec)
 	g.obsMu.Lock()
 	if !g.obsAccepting || !g.KafkaConnected() {
 		g.obsMu.Unlock()
@@ -240,8 +264,15 @@ func (g *Gateway) enqueueObserved(rec *kgo.Record, requestID, service, operation
 			"requestId", requestID, "service", service, "operation", operation)
 		return
 	}
+	if g.obsQueuedBytes.Load()+recBytes > g.obsMaxQueueBytes {
+		g.obsMu.Unlock()
+		g.dropObserved("observed result queue byte budget exceeded, dropping observed result",
+			"requestId", requestID, "service", service, "operation", operation, "recordBytes", recBytes)
+		return
+	}
 	select {
-	case g.observedCh <- rec:
+	case g.observedCh <- queuedObserved{rec: rec, bytes: recBytes}:
+		g.obsQueuedBytes.Add(recBytes)
 		g.obsMu.Unlock()
 	default:
 		g.obsMu.Unlock()
@@ -263,8 +294,9 @@ func (g *Gateway) drainObserved(ctx context.Context, producer *kgo.Client, inFli
 		g.obsAccepting = false
 		for {
 			select {
-			case rec := <-g.observedCh:
-				g.dropObserved("gateway stopping, dropping queued observed result", "topic", rec.Topic)
+			case item := <-g.observedCh:
+				g.obsQueuedBytes.Add(-item.bytes)
+				g.dropObserved("gateway stopping, dropping queued observed result", "topic", item.rec.Topic)
 			default:
 				g.obsMu.Unlock()
 				return
@@ -276,7 +308,9 @@ func (g *Gateway) drainObserved(ctx context.Context, producer *kgo.Client, inFli
 		case <-ctx.Done():
 			stopAndDrain()
 			return
-		case rec := <-g.observedCh:
+		case item := <-g.observedCh:
+			g.obsQueuedBytes.Add(-item.bytes)
+			rec := item.rec
 			select {
 			case sem <- struct{}{}:
 			case <-ctx.Done():

@@ -1,10 +1,11 @@
 package gateway_test
 
 import (
-	"github.com/conduktor/http-over-kafka/internal/gateway"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/conduktor/http-over-kafka/internal/gateway"
 )
 
 func TestReviewNoOperationID(t *testing.T) {

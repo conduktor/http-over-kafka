@@ -153,16 +153,17 @@ type gw struct {
 }
 
 type gwOpts struct {
-	instance           string
-	brokers            []string
-	timeout            time.Duration
-	onTiming           func(gateway.Timing)
-	onLog              func(line string)
-	observeQueueSize   int
-	asyncCacheSize     int
-	asyncCacheTTL      time.Duration
-	signer             *identity.Signer
-	trustedGatewayKeys identity.TrustedKeys
+	instance             string
+	brokers              []string
+	timeout              time.Duration
+	onTiming             func(gateway.Timing)
+	onLog                func(line string)
+	observeQueueSize     int
+	observeMaxQueueBytes int64
+	asyncCacheSize       int
+	asyncCacheTTL        time.Duration
+	signer               *identity.Signer
+	trustedGatewayKeys   identity.TrustedKeys
 }
 
 // startGateway runs a gateway for the given services and waits until it can
@@ -184,21 +185,22 @@ func startGateway(t testing.TB, o gwOpts, services ...gateway.Service) *gw {
 		signer = k.gateway
 	}
 	g, err := gateway.New(gateway.Config{
-		Instance:           o.instance,
-		Services:           services,
-		Auth:               &gateway.Authenticator{Keys: k.idpRing, Issuer: testIssuer, Audience: testAudience, Leeway: 30 * time.Second},
-		Signer:             signer,
-		TrustedGatewayKeys: o.trustedGatewayKeys,
-		BridgeKeys:         k.bridgeTrust,
-		Brokers:            o.brokers,
-		Timeout:            o.timeout,
-		CommandTTL:         5 * time.Minute,
-		Partitions:         3,
-		Logger:             slog.New(slog.NewTextHandler(testWriter{t, o.onLog}, &slog.HandlerOptions{Level: slog.LevelWarn})),
-		OnTiming:           o.onTiming,
-		ObserveQueueSize:   o.observeQueueSize,
-		AsyncCacheSize:     o.asyncCacheSize,
-		AsyncCacheTTL:      o.asyncCacheTTL,
+		Instance:             o.instance,
+		Services:             services,
+		Auth:                 &gateway.Authenticator{Keys: k.idpRing, Issuer: testIssuer, Audience: testAudience, Leeway: 30 * time.Second},
+		Signer:               signer,
+		TrustedGatewayKeys:   o.trustedGatewayKeys,
+		BridgeKeys:           k.bridgeTrust,
+		Brokers:              o.brokers,
+		Timeout:              o.timeout,
+		CommandTTL:           5 * time.Minute,
+		Partitions:           3,
+		Logger:               slog.New(slog.NewTextHandler(testWriter{t, o.onLog}, &slog.HandlerOptions{Level: slog.LevelWarn})),
+		OnTiming:             o.onTiming,
+		ObserveQueueSize:     o.observeQueueSize,
+		ObserveMaxQueueBytes: o.observeMaxQueueBytes,
+		AsyncCacheSize:       o.asyncCacheSize,
+		AsyncCacheTTL:        o.asyncCacheTTL,
 	})
 	if err != nil {
 		t.Fatal(err)

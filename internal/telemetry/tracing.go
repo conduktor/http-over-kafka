@@ -113,7 +113,7 @@ func NewSpanID() string {
 func isLowerHex(s string) bool {
 	for i := range len(s) {
 		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
 			return false
 		}
 	}
@@ -435,7 +435,9 @@ func (t *Tracer) postBatch(spans []otlpSpan) error {
 		t.dropped.Add(uint64(len(spans)))
 		return err
 	}
-	req, err := http.NewRequest(http.MethodPost, t.url, bytes.NewReader(body))
+	reqCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, t.url, bytes.NewReader(body))
 	if err != nil {
 		t.dropped.Add(uint64(len(spans)))
 		return err
@@ -447,7 +449,7 @@ func (t *Tracer) postBatch(spans []otlpSpan) error {
 		return err
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		t.dropped.Add(uint64(len(spans)))
 		return &otlpHTTPError{status: resp.StatusCode}

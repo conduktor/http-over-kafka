@@ -561,7 +561,8 @@ func (w *partition) genesisClaims(ctx context.Context, st *store, currOps []stri
 	}
 	offsets := map[int32]kgo.Offset{}
 	pending := map[int32]int64{} // partition -> last offset to read
-	for p := range int32(len(l.MemoryStart)) {
+	for idx := range l.MemoryStart {
+		p := mustPartitionInt32(idx)
 		if l.ScanFrom[p] < l.MemoryStart[p] {
 			offsets[p] = kgo.NewOffset().At(l.ScanFrom[p])
 			pending[p] = l.MemoryStart[p] - 1

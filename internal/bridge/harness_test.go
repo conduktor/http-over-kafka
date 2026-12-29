@@ -471,7 +471,7 @@ func (e *env) proc(spec, crashAt string, session time.Duration) *proc {
 			base = append(base, kv)
 		}
 	}
-	c.Env = append(base,
+	base = append(base,
 		helperEnv+"=1",
 		kafkaenv.BrokersEnv+"="+strings.Join(kafkatest.Brokers(e.t), ","),
 		identity.TrustedKeysEnv(identity.RoleGateway)+"="+e.trusted,
@@ -484,6 +484,7 @@ func (e *env) proc(spec, crashAt string, session time.Duration) *proc {
 		"HOK_MAX_INFLIGHT="+os.Getenv("HOK_MAX_INFLIGHT"),
 		"HOK_STATE_DIR="+e.stateDir,
 	)
+	c.Env = base
 	p := &proc{cmd: c, exit: make(chan error, 1)}
 	defer e.awaitMemory()
 	c.Stdout = io.MultiWriter(testWriter{e.t}, p)

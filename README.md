@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/conduktor/http-over-kafka/actions/workflows/ci.yml/badge.svg)](https://github.com/conduktor/http-over-kafka/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
-[![Go](https://img.shields.io/badge/go-1.26-00ADD8.svg)](go.mod)
+[![Go](https://img.shields.io/badge/go-1.27-00ADD8.svg)](go.mod)
 
 **Website:** https://conduktor.github.io/http-over-kafka/ · **Open Source by [Conduktor](https://www.conduktor.io)**
 
@@ -165,7 +165,7 @@ Full design decisions (`D1`–`D22`) are documented in [docs/SPEC.md](docs/SPEC.
 
 ## Verification & Benchmarks
 
-All tests run against real Apache Kafka 3.9.1 brokers (zero mocks):
+All tests run against real Apache Kafka 4.4.0 brokers (zero mocks):
 
 ```sh
 make test                                           # unit + Testcontainers integration suite

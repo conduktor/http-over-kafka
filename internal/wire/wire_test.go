@@ -648,3 +648,44 @@ func TestObservedResultD10Separation(t *testing.T) {
 		t.Errorf("observed result on foreign topic accepted: %v", err)
 	}
 }
+
+func BenchmarkCommandFingerprint256K(b *testing.B) {
+	cmd := validCommand()
+	cmd.Body = wire.NewBody(bytes.Repeat([]byte(`{"sku":"widget","qty":1}`), (256<<10)/24))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		_ = cmd.Fingerprint()
+	}
+}
+
+func BenchmarkCommandDedupKey(b *testing.B) {
+	cmd := validCommand()
+	cmd.IdempotencyKey = "idem-checkout-9c4f1d2e-0001"
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		_ = cmd.DedupKey()
+	}
+}
+
+func BenchmarkEncodeCommand(b *testing.B) {
+	signing, _, err := identity.Generate("gw-bench")
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Setenv(identity.SigningKeyEnv(identity.RoleGateway), signing)
+	signer, err := identity.SignerFromEnv(identity.RoleGateway)
+	if err != nil {
+		b.Fatal(err)
+	}
+	cmd := validCommand()
+	cmd.IdempotencyKey = "idem-bench-1"
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := wire.EncodeCommand(cmd, signer); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

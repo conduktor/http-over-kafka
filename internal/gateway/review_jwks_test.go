@@ -23,7 +23,7 @@ func TestReviewJWKS(t *testing.T) {
 	var wg sync.WaitGroup
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
 	defer cancel()
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		wg.Add(1)
 		go func() { defer wg.Done(); a.lookupJWKSKey(ctx, "rotating") }()
 	}

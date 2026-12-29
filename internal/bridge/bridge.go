@@ -419,8 +419,15 @@ func (b *Bridge) idemWindow() time.Duration {
 	return b.cfg.IdempotencyRetention + b.cfg.MaxTTL + 2*b.cfg.ClockSkew
 }
 
+func mustPartitionInt32(n int) int32 {
+	if n < 0 || n > 1<<30 {
+		panic(fmt.Sprintf("invalid partition index/count %d", n))
+	}
+	return int32(n)
+}
+
 func (b *Bridge) expectedPartition(key []byte) int32 {
-	return int32(b.hasher.Partition(&kgo.Record{Key: key}, b.partitions))
+	return mustPartitionInt32(b.hasher.Partition(&kgo.Record{Key: key}, b.partitions))
 }
 
 // Run consumes until ctx ends, then hands its partitions over cleanly.
@@ -530,8 +537,11 @@ func (b *Bridge) prepareTopics(ctx context.Context) error {
 		out := map[string]int{}
 		for _, t := range topics {
 			d, ok := td[t]
-			if !ok || d.Err != nil {
-				return nil, fmt.Errorf("topic %s: %v", t, d.Err)
+			if !ok {
+				return nil, fmt.Errorf("topic %s missing from metadata", t)
+			}
+			if d.Err != nil {
+				return nil, fmt.Errorf("topic %s: %w", t, d.Err)
 			}
 			out[t] = len(d.Partitions)
 		}
@@ -550,17 +560,18 @@ func (b *Bridge) prepareTopics(ctx context.Context) error {
 		return fmt.Errorf("waiting for %s, created by the gateway: %w", b.cmdTopic, err)
 	}
 	n := c[b.cmdTopic]
+	partCount := mustPartitionInt32(n)
 	md, err := b.admin.BrokerMetadata(ctx)
 	if err != nil {
 		return err
 	}
-	state := stateTopicDef(b.cfg.Service, int32(n))
+	state := stateTopicDef(b.cfg.Service, partCount)
 	if brokers := len(md.Brokers); brokers > 1 {
 		state.ReplicationFactor = int16(min(3, brokers))
 		two := "2"
 		state.Configs["min.insync.replicas"] = &two
 	}
-	if err := kafkaenv.EnsureTopics(ctx, b.admin, kafkaenv.ResultTopic(b.cfg.Service, int32(n)), state); err != nil {
+	if err := kafkaenv.EnsureTopics(ctx, b.admin, kafkaenv.ResultTopic(b.cfg.Service, partCount), state); err != nil {
 		return err
 	}
 	resultTopic := wire.ResultTopic(b.cfg.Service)
@@ -691,7 +702,8 @@ func (b *Bridge) genesis(ctx context.Context, topic string, current layout) erro
 	current.MemoryStart = make([]int64, n)
 	current.ScanFrom = make([]int64, n)
 	blind := false
-	for p := range int32(n) {
+	for idx := range n {
+		p := mustPartitionInt32(idx)
 		end, ok1 := cends.Lookup(b.cmdTopic, p)
 		start, ok2 := starts.Lookup(b.cmdTopic, p)
 		from, ok3 := after.Lookup(b.cmdTopic, p)
@@ -756,8 +768,11 @@ func (b *Bridge) readLayout(ctx context.Context, topic string) (layout, bool, er
 		return layout{}, false, err
 	}
 	end, ok := ends.Lookup(topic, 0)
-	if !ok || end.Err != nil {
-		return layout{}, false, fmt.Errorf("layout end offset: %v", end.Err)
+	if !ok {
+		return layout{}, false, errors.New("layout end offset unavailable")
+	}
+	if end.Err != nil {
+		return layout{}, false, fmt.Errorf("layout end offset: %w", end.Err)
 	}
 	if end.Offset == 0 {
 		return layout{}, false, nil
@@ -942,7 +957,7 @@ func (b *Bridge) assigned(_ context.Context, cl *kgo.Client, m map[string][]int3
 		}
 		w := newPartition(b, cl, p)
 		b.workers[p] = w
-		go w.run()
+		go w.run() //nolint:gosec // G118: partition worker lifetime is governed by rebalance revoke/lost, not assign callback ctx
 	}
 	b.log.Info("partitions assigned", "partitions", m[b.cmdTopic])
 	cl.ResumeFetchPartitions(m)

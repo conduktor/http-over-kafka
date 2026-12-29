@@ -216,7 +216,7 @@ func (a *Authenticator) authenticateJWT(r *http.Request) (wire.Caller, error) {
 
 func (a *Authenticator) resolveKey(ctx context.Context, kid string) (crypto.PublicKey, error) {
 	if pub, ok := a.Keys[kid]; ok {
-		return ed25519.PublicKey(pub), nil
+		return pub, nil
 	}
 	if pub, ok := a.PEMKeys[kid]; ok {
 		return pub, nil
@@ -261,7 +261,7 @@ func AuthenticatorFromEnv() (*Authenticator, error) {
 		if jwksURL != "" {
 			u, err := url.Parse(jwksURL)
 			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-				errs = append(errs, fmt.Errorf("HOK_JWT_JWKS_URL %q: want http(s)://host/...", jwksURL))
+				errs = append(errs, fmt.Errorf("HOK_JWT_JWKS_URL %q: want http(s)://host[/path]", jwksURL))
 			}
 		}
 		var appClaims []string

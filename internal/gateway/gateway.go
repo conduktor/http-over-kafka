@@ -9,6 +9,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -57,7 +58,45 @@ var (
 		"hok_gateway_undeclared_passthroughs_total",
 		"Requests proxied directly because PassthroughUndeclared was enabled.",
 	)
+	gwObservedQueueBytes = telemetry.RegisterGauge(
+		"hok_gateway_observed_queue_bytes",
+		"Approximate bytes currently buffered in the gateway ModeObserve async queue.",
+	)
 )
+
+var statusCodeStrings = func() [600]string {
+	var t [600]string
+	for i := 100; i < len(t); i++ {
+		t[i] = strconv.Itoa(i)
+	}
+	return t
+}()
+
+func statusString(code int) string {
+	if code >= 100 && code < len(statusCodeStrings) {
+		return statusCodeStrings[code]
+	}
+	return strconv.Itoa(code)
+}
+
+var bodyBufPool = sync.Pool{
+	New: func() any { return bytes.NewBuffer(make([]byte, 0, 4096)) },
+}
+
+func readBoundedBody(r io.Reader) ([]byte, error) {
+	buf := bodyBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer func() {
+		if buf.Cap() <= 64<<10 {
+			bodyBufPool.Put(buf)
+		}
+	}()
+	_, err := buf.ReadFrom(r)
+	if buf.Len() == 0 {
+		return nil, err
+	}
+	return bytes.Clone(buf.Bytes()), err
+}
 
 // Service is one upstream B: its routing table and, for GET/observe/undeclared
 // passthrough, its base URL.
@@ -107,6 +146,9 @@ type Config struct {
 	// ObserveQueueSize bounds the non-blocking async queue for ModeObserve
 	// result records (0 means 4096).
 	ObserveQueueSize int
+	// ObserveMaxQueueBytes bounds the total approximate memory buffered in the
+	// ModeObserve async queue (0 means 64 MiB).
+	ObserveMaxQueueBytes int64
 	// AsyncCacheSize bounds the LRU status cache for ModeAsync requests
 	// (0 means 16384).
 	AsyncCacheSize int
@@ -133,7 +175,9 @@ type Gateway struct {
 	replies                *replies
 	asyncStatuses          *asyncCache
 	observeClient          *http.Client
-	observedCh             chan *kgo.Record
+	observedCh             chan queuedObserved
+	obsMaxQueueBytes       int64
+	obsQueuedBytes         atomic.Int64
 	obsMu                  sync.Mutex
 	obsAccepting           bool
 	tracer                 *telemetry.Tracer
@@ -197,6 +241,10 @@ func New(cfg Config) (*Gateway, error) {
 	if qSize <= 0 {
 		qSize = defaultObserveQueueSize
 	}
+	qBytes := cfg.ObserveMaxQueueBytes
+	if qBytes <= 0 {
+		qBytes = defaultObserveMaxQueueBytes
+	}
 	g := &Gateway{
 		cfg:           cfg,
 		log:           cfg.Logger,
@@ -208,7 +256,8 @@ func New(cfg Config) (*Gateway, error) {
 			Transport:     cfg.Transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
-		observedCh: make(chan *kgo.Record, qSize),
+		observedCh:       make(chan queuedObserved, qSize),
+		obsMaxQueueBytes: qBytes,
 	}
 	g.asyncProgressCond = sync.NewCond(&g.asyncProgressMu)
 
@@ -324,6 +373,9 @@ func (g *Gateway) DroppedReplies() int64 { return g.dropped.Load() }
 // produced to Kafka. Callers are never affected.
 func (g *Gateway) ObservedDropped() int64 { return g.observedDropped.Load() }
 
+// ObservedQueuedBytes reports the approximate bytes buffered in the ModeObserve queue.
+func (g *Gateway) ObservedQueuedBytes() int64 { return g.obsQueuedBytes.Load() }
+
 // UndeclaredPassthroughs counts requests proxied directly to B because
 // Service.PassthroughUndeclared was enabled and the path or method was not in
 // the OpenAPI document.
@@ -339,6 +391,11 @@ func (g *Gateway) Run(ctx context.Context) error {
 	defer g.runID.Store(nil)
 	g.running.Store(true)
 	defer g.running.Store(false)
+
+	unregObsBytes := gwObservedQueueBytes.Func(telemetry.Labels{"instance": g.cfg.Instance}, func() float64 {
+		return float64(g.obsQueuedBytes.Load())
+	})
+	defer unregObsBytes()
 
 	projectorsByTopic := map[string][]*topicProjector{}
 	for _, proj := range g.projectors {
@@ -683,17 +740,18 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	span.SetString("http.request.method", r.Method)
 	defer func() {
 		elapsed := time.Since(start)
+		codeStr := statusString(sw.status)
 		labels := telemetry.Labels{
 			"service": svc.Spec.Name(),
 			"mode":    modeLabel,
-			"status":  strconv.Itoa(sw.status),
+			"status":  codeStr,
 		}
 		gwRequestsTotal.Inc(labels)
 		gwRequestDuration.ObserveDuration(telemetry.Labels{"service": svc.Spec.Name(), "mode": modeLabel}, elapsed)
 		span.SetString("hok.mode", modeLabel)
 		span.SetInt("http.response.status_code", int64(sw.status))
 		if sw.status >= 500 {
-			span.SetError("HTTP " + strconv.Itoa(sw.status))
+			span.SetError("HTTP " + codeStr)
 		}
 		span.End()
 	}()
@@ -731,11 +789,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			w.Header().Set("Allow", strings.Join(allow, ", "))
 			writeProblem(w, requestID, http.StatusMethodNotAllowed, ProblemMethodNotAllowed, "Method not allowed",
-				fmt.Sprintf("%s is not declared on this path", r.Method))
+				r.Method+" is not declared on this path")
 			return
 		}
 		writeProblem(w, requestID, http.StatusNotFound, ProblemNoOperation, "No such operation",
-			fmt.Sprintf("%s declares no operation for this path", svc.Spec.Name()))
+			svc.Spec.Name()+" declares no operation for this path")
 		return
 	}
 	span.SetString("hok.operation", match.Operation.ID)
@@ -811,7 +869,7 @@ func (g *Gateway) buildSignedCommand(w http.ResponseWriter, r *http.Request, req
 			return wire.Command{}, nil, false
 		}
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, wire.MaxBodyBytes))
+	body, err := readBoundedBody(http.MaxBytesReader(w, r.Body, wire.MaxBodyBytes))
 	if err != nil {
 		var tooBig *http.MaxBytesError
 		if errors.As(err, &tooBig) {

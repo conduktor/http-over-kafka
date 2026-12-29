@@ -107,8 +107,8 @@ func run() error {
 	defer cancel()
 	err = errors.Join(srv.Shutdown(shutdownCtx), admin.Shutdown(shutdownCtx))
 	stopKafka()
-	<-runErr
-	return err
+	rerr := <-runErr
+	return errors.Join(err, rerr)
 }
 
 func adminHandler(g *gateway.Gateway) http.Handler {

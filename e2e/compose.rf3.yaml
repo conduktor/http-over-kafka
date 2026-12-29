@@ -5,7 +5,7 @@
 name: hok-rf3
 
 x-kafka-common: &kafka-common
-  image: apache/kafka:3.9.1
+  image: apache/kafka:4.4.0
   environment: &kafka-env
     CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
     KAFKA_PROCESS_ROLES: broker,controller

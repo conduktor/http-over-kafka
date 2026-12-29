@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -396,7 +397,7 @@ func TestConcurrentTwoInstancesNoCrossDelivery(t *testing.T) {
 				g = g2
 			}
 			want := fmt.Sprintf("payload-%d-%s", i, ulid.Make())
-			req, _ := http.NewRequest("POST", g.srv.URL+"/echo/"+fmt.Sprint(i), strings.NewReader(want))
+			req, _ := http.NewRequest("POST", g.srv.URL+"/echo/"+strconv.Itoa(i), strings.NewReader(want))
 			req.Host = name
 			req.Header.Set("Authorization", "Bearer "+tok)
 			resp, err := g.srv.Client().Do(req)
@@ -406,7 +407,7 @@ func TestConcurrentTwoInstancesNoCrossDelivery(t *testing.T) {
 			}
 			got, _ := io.ReadAll(resp.Body)
 			resp.Body.Close()
-			if resp.StatusCode != 200 || string(got) != want || resp.Header.Get("X-Echo-Uri") != "/echo/"+fmt.Sprint(i) {
+			if resp.StatusCode != 200 || string(got) != want || resp.Header.Get("X-Echo-Uri") != "/echo/"+strconv.Itoa(i) {
 				errs <- fmt.Errorf("request %d: %d %q", i, resp.StatusCode, got)
 			}
 		}()

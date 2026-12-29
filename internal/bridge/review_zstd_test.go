@@ -2,10 +2,11 @@ package bridge
 
 import (
 	"bytes"
-	"github.com/conduktor/http-over-kafka/internal/wire"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/conduktor/http-over-kafka/internal/wire"
 )
 
 func TestReviewZstd(t *testing.T) {

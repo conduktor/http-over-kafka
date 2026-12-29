@@ -597,7 +597,7 @@ func splitWords(s string) []string {
 			switch {
 			case unicode.IsLower(prev) && unicode.IsUpper(r):
 				flush()
-			case unicode.IsDigit(prev) && unicode.IsLetter(r) && !(prev == 'v' || prev == 'V'):
+			case unicode.IsDigit(prev) && unicode.IsLetter(r) && prev != 'v' && prev != 'V':
 				// Keep "v1" together, split "2Orders"
 				if len(cur) > 1 || (cur[0] != 'v' && cur[0] != 'V') {
 					flush()
@@ -634,7 +634,7 @@ func sanitizeEventType(s string) string {
 	var b strings.Builder
 	for _, r := range s {
 		if (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '.' {
-			if b.Len() == 0 && !((r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z')) {
+			if b.Len() == 0 && (r < 'A' || r > 'Z') && (r < 'a' || r > 'z') {
 				continue
 			}
 			b.WriteRune(r)

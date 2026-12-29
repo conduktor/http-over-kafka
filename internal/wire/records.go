@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/conduktor/http-over-kafka/internal/identity"
@@ -52,6 +53,9 @@ func signedRecord(typ, topic string, key, value []byte, s *identity.Signer) (*kg
 	if s == nil || s.Role() != spec.role {
 		return nil, fmt.Errorf("%s records must be signed with a %s key", typ, spec.role)
 	}
+	sig := s.Sign(spec.domain, value)
+	sigB64 := make([]byte, base64.StdEncoding.EncodedLen(len(sig)))
+	base64.StdEncoding.Encode(sigB64, sig)
 	return &kgo.Record{
 		Topic: topic,
 		Key:   key,
@@ -59,7 +63,7 @@ func signedRecord(typ, topic string, key, value []byte, s *identity.Signer) (*kg
 		Headers: []kgo.RecordHeader{
 			{Key: HeaderType, Value: []byte(typ)},
 			{Key: HeaderKeyID, Value: []byte(s.KeyID())},
-			{Key: HeaderSig, Value: []byte(base64.StdEncoding.EncodeToString(s.Sign(spec.domain, value)))},
+			{Key: HeaderSig, Value: sigB64},
 		},
 	}, nil
 }
@@ -82,7 +86,7 @@ func VerifySignature(rec *kgo.Record, trust identity.TrustedKeys) error {
 		return fmt.Errorf("%w: missing or malformed signature", ErrNotAuthentic)
 	}
 	if err := trust.Verify(header(rec, HeaderKeyID), spec.domain, rec.Value, sig); err != nil {
-		return fmt.Errorf("%w: %v", ErrNotAuthentic, err)
+		return fmt.Errorf("%w: %s", ErrNotAuthentic, err.Error())
 	}
 	return nil
 }
@@ -352,14 +356,24 @@ func DecodeCommandUnverified(rec *kgo.Record) (Command, error) {
 	return c, c.Validate()
 }
 
+var marshalBufPool = sync.Pool{
+	New: func() any { return bytes.NewBuffer(make([]byte, 0, 1024)) },
+}
+
 func marshal(v any) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
+	buf := marshalBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer func() {
+		if buf.Cap() <= 64<<10 {
+			marshalBufPool.Put(buf)
+		}
+	}()
+	enc := json.NewEncoder(buf)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(v); err != nil {
 		return nil, err
 	}
-	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+	return bytes.Clone(bytes.TrimSuffix(buf.Bytes(), []byte("\n"))), nil
 }
 
 func header(rec *kgo.Record, key string) string {

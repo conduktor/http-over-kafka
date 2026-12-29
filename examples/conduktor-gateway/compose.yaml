@@ -12,7 +12,7 @@ name: hok-conduktor-gateway
 
 services:
   kafka:
-    image: apache/kafka:3.9.1
+    image: apache/kafka:4.4.0
     hostname: kafka
     environment:
       KAFKA_NODE_ID: 1
@@ -54,7 +54,7 @@ services:
       retries: 30
 
   conduktor-gateway:
-    image: ${GATEWAY_IMAGE:-conduktor/conduktor-gateway:3.17.2}
+    image: ${GATEWAY_IMAGE:-conduktor/conduktor-gateway:3.24.0}
     hostname: conduktor-gateway
     depends_on:
       kafka: { condition: service_healthy }
@@ -159,7 +159,7 @@ services:
 
   # Optional Conduktor Console UI (--profile console) on http://localhost:${CONSOLE_PORT:-18088}
   console-db:
-    image: postgres:17
+    image: postgres:18
     profiles: ["console"]
     environment:
       POSTGRES_DB: console

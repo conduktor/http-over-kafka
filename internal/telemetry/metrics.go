@@ -493,16 +493,55 @@ func writeHeader(w io.Writer, name, help, typ string) {
 	fmt.Fprintf(w, "# TYPE %s %s\n", name, typ)
 }
 
+var (
+	helpReplacer       = strings.NewReplacer(`\`, `\\`, "\n", `\n`)
+	labelValueReplacer = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`)
+)
+
 func canonicalLabels(m Labels) string {
-	if len(m) == 0 {
+	n := len(m)
+	if n == 0 {
 		return ""
 	}
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
+	if n == 1 {
+		for k, v := range m {
+			ev := escapeLabelValue(v)
+			var b strings.Builder
+			b.Grow(len(k) + len(ev) + 3)
+			b.WriteString(k)
+			b.WriteString(`="`)
+			b.WriteString(ev)
+			b.WriteByte('"')
+			return b.String()
+		}
 	}
-	slices.Sort(keys)
+	var stackKeys [8]string
+	var keys []string
+	if n <= len(stackKeys) {
+		keys = stackKeys[:0]
+	} else {
+		keys = make([]string, 0, n)
+	}
+	totalLen := n - 1
+	for k, v := range m {
+		keys = append(keys, k)
+		totalLen += len(k) + len(v) + 3
+	}
+	if len(keys) <= 8 {
+		for i := 1; i < len(keys); i++ {
+			cur := keys[i]
+			j := i - 1
+			for j >= 0 && keys[j] > cur {
+				keys[j+1] = keys[j]
+				j--
+			}
+			keys[j+1] = cur
+		}
+	} else {
+		slices.Sort(keys)
+	}
 	var b strings.Builder
+	b.Grow(totalLen)
 	for i, k := range keys {
 		if i > 0 {
 			b.WriteByte(',')
@@ -516,13 +555,17 @@ func canonicalLabels(m Labels) string {
 }
 
 func escapeHelp(s string) string {
-	r := strings.NewReplacer(`\`, `\\`, "\n", `\n`)
-	return r.Replace(s)
+	if !strings.ContainsAny(s, "\\\n") {
+		return s
+	}
+	return helpReplacer.Replace(s)
 }
 
 func escapeLabelValue(s string) string {
-	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`)
-	return r.Replace(s)
+	if !strings.ContainsAny(s, "\\\"\n") {
+		return s
+	}
+	return labelValueReplacer.Replace(s)
 }
 
 func formatFloat(v float64) string {

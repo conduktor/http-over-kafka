@@ -274,3 +274,27 @@ func TestTracerOTLPHTTPJSONExport(t *testing.T) {
 		}
 	}
 }
+
+func BenchmarkCounterInc3Labels(b *testing.B) {
+	reg := telemetry.NewRegistry()
+	cv := reg.Counter("hok_bench_requests_total", "Bench counter")
+	labels := telemetry.Labels{"service": "orders", "mode": "observe", "status": "201"}
+	cv.Inc(labels)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		cv.Inc(labels)
+	}
+}
+
+func BenchmarkHistogramObserve2Labels(b *testing.B) {
+	reg := telemetry.NewRegistry()
+	hv := reg.Histogram("hok_bench_duration_seconds", "Bench histogram", nil)
+	labels := telemetry.Labels{"service": "orders", "mode": "observe"}
+	hv.Observe(labels, 0.0015)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		hv.Observe(labels, 0.0015)
+	}
+}

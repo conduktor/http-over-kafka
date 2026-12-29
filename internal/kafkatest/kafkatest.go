@@ -31,7 +31,7 @@ import (
 // Image is the broker used by tests, the same as compose.yaml. The
 // Testcontainers kafka module is not used: it only supports confluent-local,
 // whose recent versions fail to start under it.
-const Image = "apache/kafka:3.9.1"
+const Image = "apache/kafka:4.4.0"
 
 var (
 	once      sync.Once

@@ -150,7 +150,7 @@ func TestReset_UnderKeyedTraffic(t *testing.T) {
 					last = a.via(g, pay.name, keyed(acct))
 					v := classify(last)
 					seen = append(seen, v)
-					if !(v == vTimeout || v == vTransport || v == vNotApplied) || time.Now().After(giveUp) {
+					if (v != vTimeout && v != vTransport && v != vNotApplied) || time.Now().After(giveUp) {
 						break
 					}
 					time.Sleep(200 * time.Millisecond)

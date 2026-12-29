@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"unicode/utf8"
 )
@@ -72,7 +73,7 @@ func (b *Body) UnmarshalJSON(data []byte) error {
 	}
 	switch {
 	case w.JSON != nil && w.Base64 != nil:
-		return fmt.Errorf("body: both json and base64 set")
+		return errors.New("body: both json and base64 set")
 	case w.JSON != nil:
 		*b = Body{b: bytes.Clone(w.JSON)}
 	case w.Base64 != nil:
@@ -82,7 +83,7 @@ func (b *Body) UnmarshalJSON(data []byte) error {
 		}
 		*b = NewBody(raw)
 	default:
-		return fmt.Errorf("body: neither json nor base64 set")
+		return errors.New("body: neither json nor base64 set")
 	}
 	if len(b.b) > MaxBodyBytes {
 		return fmt.Errorf("body: %d bytes exceeds %d", len(b.b), MaxBodyBytes)

@@ -466,7 +466,7 @@ func TestModeAsyncLifecycleAndIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	kafkatest.Eventually(t, 10*time.Second, func() bool { return g.DroppedReplies() == 1 }, "forged async reply dropped")
-	pollResp, pollBody = call(t, g, name, "GET", loc, "", nil)
+	_, pollBody = call(t, g, name, "GET", loc, "", nil)
 	_ = json.Unmarshal(pollBody, &pending)
 	if pending.Status != "accepted" {
 		t.Fatalf("forged reply altered async status: %+v", pending)
@@ -629,5 +629,21 @@ func TestPassthroughUndeclaredBrownfield(t *testing.T) {
 	pollResp, _ := call(t, g, name, "GET", "/_hok/requests/"+ulid.Make().String(), "", nil)
 	if pollResp.StatusCode != http.StatusNotFound || len(rec.all()) != 2 {
 		t.Fatalf("/_hok/requests/ must be handled by gateway, status=%d B calls=%d", pollResp.StatusCode, len(rec.all()))
+	}
+}
+
+func TestModeObserveMaxQueueBytesBudget(t *testing.T) {
+	name := kafkatest.Service(t, "obsbytes")
+	b, _ := echoB(t)
+	// Allow a large item count (4096) so ONLY the 1 byte budget triggers deterministic dropping.
+	g := startGateway(t, gwOpts{observeQueueSize: 4096, observeMaxQueueBytes: 1}, loadService(t, name, []byte("x-conduktor-mode: observe\n"+echoSpec), b.URL))
+	g.waitReady(t)
+
+	resp, body := call(t, g, name, "POST", "/echo/1", "application/json", []byte(`{"hello":"world"}`))
+	if resp.StatusCode != http.StatusOK || string(body) != `{"hello":"world"}` {
+		t.Fatalf("observe HTTP response affected by byte budget: %d %s", resp.StatusCode, body)
+	}
+	if g.ObservedDropped() != 1 || g.ObservedQueuedBytes() != 0 {
+		t.Fatalf("ObservedDropped=%d ObservedQueuedBytes=%d, want 1 and 0", g.ObservedDropped(), g.ObservedQueuedBytes())
 	}
 }

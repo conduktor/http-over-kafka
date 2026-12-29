@@ -102,8 +102,11 @@ func loadDedup(ctx context.Context, brokers []string, service string, cutoff tim
 		return nil, fmt.Errorf("dedup end offset: %w", err)
 	}
 	end, ok := ends.Lookup(topic, 0)
-	if !ok || end.Err != nil {
-		return nil, fmt.Errorf("dedup end offset of %s: %v", topic, end.Err)
+	if !ok {
+		return nil, fmt.Errorf("dedup end offset of %s unavailable", topic)
+	}
+	if end.Err != nil {
+		return nil, fmt.Errorf("dedup end offset of %s: %w", topic, end.Err)
 	}
 	set := dedupSet{}
 	for pos := int64(0); pos < end.Offset; {
@@ -122,8 +125,12 @@ func loadDedup(ctx context.Context, brokers []string, service string, cutoff tim
 				return
 			}
 			var e dedupEntry
-			if err := json.Unmarshal(r.Value, &e); err != nil || e.RequestID == "" {
-				ferr = fmt.Errorf("dedup record at %d unreadable: %v", r.Offset, err)
+			if err := json.Unmarshal(r.Value, &e); err != nil {
+				ferr = fmt.Errorf("dedup record at %d unreadable: %w", r.Offset, err)
+				return
+			}
+			if e.RequestID == "" {
+				ferr = fmt.Errorf("dedup record at %d unreadable: empty requestId", r.Offset)
 				return
 			}
 			if !e.CompletedAt.Before(cutoff) {

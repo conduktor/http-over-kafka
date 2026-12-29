@@ -146,7 +146,7 @@ func diffLines(a, b []string) []editOp {
 	}
 
 	var out []editOp
-	for i := 0; i < prefix; i++ {
+	for i := range prefix {
 		out = append(out, editOp{kind: '=', text: a[i], aIdx: i, bIdx: i})
 	}
 

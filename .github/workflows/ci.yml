@@ -9,6 +9,40 @@ permissions:
   contents: read
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v10
+        with:
+          version: v2.15.0
+      - name: golangci-lint (e2e)
+        run: golangci-lint run --build-tags=e2e ./e2e/...
+      - name: staticcheck
+        run: |
+          go run honnef.co/go/tools/cmd/staticcheck@2026.1 ./...
+          go run honnef.co/go/tools/cmd/staticcheck@2026.1 -tags e2e ./e2e
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+      - name: shellcheck
+        run: shellcheck scripts/*.sh examples/conduktor-gateway/demo.sh
+      - name: helm lint (strict)
+        run: helm lint --strict charts/http-over-kafka
+      - name: actionlint
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+      - name: docker compose config
+        run: |
+          for f in compose.yaml site/quickstart.yml e2e/compose.yaml e2e/compose.rf3.yaml examples/conduktor-gateway/compose.yaml; do
+            docker compose -f "$f" config --quiet
+          done
+      - name: reproducible binary build
+        run: make verify-reproducible
+
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -17,13 +51,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - name: gofmt
-        run: test -z "$(gofmt -l . | tee /dev/stderr)"
-      - name: build
-        run: go build ./...
-      - name: vet
-        run: go vet ./... && go vet -tags e2e ./e2e
-      # Integration tests start their own Kafka with Testcontainers (Docker is
-      # available on GitHub-hosted Ubuntu runners).
-      - name: test
-        run: go test ./... -count=1
+      # Integration tests start their own Kafka 4.4.0 with Testcontainers
+      # (Docker is available on GitHub-hosted Ubuntu runners) under -race.
+      - name: test (-race)
+        run: go test -race ./... -count=1

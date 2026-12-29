@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -72,6 +73,25 @@ func newUpstream(base string, timeout time.Duration) (*upstream, error) {
 // every request non-replayable for the transport; it still goes out as
 // Content-Length: 0.
 type emptyBody struct{}
+
+var upstreamBodyBufPool = sync.Pool{
+	New: func() any { return bytes.NewBuffer(make([]byte, 0, 4096)) },
+}
+
+func readUpstreamBody(r io.Reader) ([]byte, error) {
+	buf := upstreamBodyBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer func() {
+		if buf.Cap() <= 64<<10 {
+			upstreamBodyBufPool.Put(buf)
+		}
+	}()
+	_, err := buf.ReadFrom(r)
+	if buf.Len() == 0 {
+		return nil, err
+	}
+	return bytes.Clone(buf.Bytes()), err
+}
 
 func (emptyBody) Read([]byte) (int, error) { return 0, io.EOF }
 func (emptyBody) Close() error             { return nil }
@@ -160,7 +180,7 @@ func (u *upstream) call(ctx context.Context, cmd wire.Command, op *apispec.Opera
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, wire.MaxBodyBytes+1))
+	body, err := readUpstreamBody(io.LimitReader(resp.Body, wire.MaxBodyBytes+1))
 	if err != nil {
 		r := wire.FaultResponse(cmd.RequestID, wire.FaultResponseIncomplete, describe(err))
 		r.UpstreamStatus = resp.StatusCode

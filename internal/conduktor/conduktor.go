@@ -630,7 +630,7 @@ func buildServiceResources(cfg Options, svc *apispec.Service, info openAPIInfo, 
 				Name:                  topic,
 				Labels:                mkLabels("domain-events"),
 				CatalogVisibility:     "PUBLIC",
-				Description:           buildEventTopicDescription(name, topic, evs),
+				Description:           buildEventTopicDescription(name, evs),
 				DescriptionIsEditable: &locked,
 			},
 			Spec: TopicSpec{
@@ -718,7 +718,7 @@ func buildApplicationDescription(svc *apispec.Service, info openAPIInfo, derived
 	return b.String()
 }
 
-func buildEventTopicDescription(service, topic string, evs []asyncapi.DerivedEvent) string {
+func buildEventTopicDescription(service string, evs []asyncapi.DerivedEvent) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "CloudEvents 1.0 domain event stream derived from authenticated HTTP results of service %q.\n", service)
 	for _, ev := range evs {
@@ -1059,10 +1059,7 @@ func isSensitiveFieldName(name string, prop *asyncapi.JSONSchema) bool {
 			return true
 		}
 	}
-	if slices.Contains(tokens, "address") {
-		return true
-	}
-	return false
+	return slices.Contains(tokens, "address")
 }
 
 func normalizeIdentifier(s string) string {

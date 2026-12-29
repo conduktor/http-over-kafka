@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -134,7 +135,7 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request) {
 		prev, ok := s.recall(in.Of)
 		if !ok || prev.idemKey == "" {
 			writeJSON(w, http.StatusNotFound, Failure{Title: "Nothing to retry",
-				Detail: "the playground no longer knows that request (it keeps the last " + fmt.Sprint(maxStored) + ", and forgets them on restart)",
+				Detail: "the playground no longer knows that request (it keeps the last " + strconv.Itoa(maxStored) + ", and forgets them on restart)",
 				Hint:   "Create an order or charge a card, then retry it."})
 			return
 		}

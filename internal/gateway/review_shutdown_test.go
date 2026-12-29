@@ -3,12 +3,13 @@ package gateway_test
 import (
 	"context"
 	"fmt"
+	"testing"
+	"time"
+
 	"github.com/conduktor/http-over-kafka/internal/kafkatest"
 	"github.com/conduktor/http-over-kafka/internal/wire"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
-	"testing"
-	"time"
 )
 
 func TestReviewObserveShutdown(t *testing.T) {
@@ -24,7 +25,7 @@ func TestReviewObserveShutdown(t *testing.T) {
 			b.Unpause(t)
 		}
 	}()
-	for i := 0; i < 32; i++ {
+	for i := range 32 {
 		resp, _ := call(t, g, name, "POST", fmt.Sprintf("/echo/%d", i), "", nil)
 		if resp.StatusCode != 200 {
 			t.Fatal(resp.StatusCode)

@@ -89,7 +89,7 @@ func TestC3_RetriesQueuedWhileBridgeDown(t *testing.T) {
 
 	acct := randName("acct-")
 	r := req{method: "POST", path: "/charges", body: charge(acct), header: map[string]string{"Idempotency-Key": "k-" + acct}}
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		if got := a.via(g, pay.name, r); got.status != 504 {
 			t.Fatalf("no bridge: want 504, got %s", got)
 		}

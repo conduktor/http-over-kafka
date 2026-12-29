@@ -144,6 +144,8 @@ func parseReadModel(v any, segs []segment, o *openapi3.Operation, secrets Secret
 			if slices.Contains(secrets.Query, name) {
 				return nil, fmt.Errorf("key %s: query parameter %q is a caller secret", key, name)
 			}
+		case RequestBody, ResponseBody, ResponseHeaders:
+			return nil, fmt.Errorf("key %s: unsupported source %q", key, key.Source)
 		}
 		rm.Key = key
 	}
