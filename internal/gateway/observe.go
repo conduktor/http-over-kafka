@@ -9,7 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
-	"strings"
+	"sync"
 	"time"
 
 	"github.com/conduktor/http-over-kafka/internal/apispec"
@@ -32,6 +32,13 @@ func (observeEmptyBody) Close() error             { return nil }
 // TypeObservedResult record to http.results.<service> on a best-effort basis.
 func (g *Gateway) observe(w http.ResponseWriter, r *http.Request, requestID string, svc *service, match apispec.Match, caller wire.Caller) {
 	start := time.Now().UTC()
+	upstream := svc.Upstream
+	unescapedPath, rawPath, err := joinUpstreamPath(upstream, r.URL)
+	if err != nil {
+		writeProblem(w, requestID, http.StatusBadRequest, ProblemInvalidRequest, "Invalid request", "invalid URL path escaping")
+		return
+	}
+
 	ctx, cancel := context.WithTimeoutCause(r.Context(), g.cfg.Timeout, errPassthroughTimeout)
 	defer cancel()
 
@@ -43,7 +50,6 @@ func (g *Gateway) observe(w http.ResponseWriter, r *http.Request, requestID stri
 	}
 	reqTooLarge := len(reqPrefix) > wire.MaxBodyBytes
 
-	upstream := svc.Upstream
 	rawQuery := svc.secrets.rawQuery(r.URL.RawQuery)
 	filteredHeaders := svc.secrets.requestHeaders(r.Header)
 	h := filteredHeaders.HTTP()
@@ -63,8 +69,8 @@ func (g *Gateway) observe(w http.ResponseWriter, r *http.Request, requestID stri
 	outURL := &url.URL{
 		Scheme:   upstream.Scheme,
 		Host:     upstream.Host,
-		Path:     strings.TrimSuffix(upstream.Path, "/") + r.URL.Path,
-		RawPath:  strings.TrimSuffix(upstream.EscapedPath(), "/") + r.URL.EscapedPath(),
+		Path:     unescapedPath,
+		RawPath:  rawPath,
 		RawQuery: outQuery,
 	}
 	outReq, err := http.NewRequestWithContext(ctx, r.Method, upstream.Scheme+"://"+upstream.Host, nil)
@@ -112,32 +118,78 @@ func (g *Gateway) observe(w http.ResponseWriter, r *http.Request, requestID stri
 	respTooLarge := len(respPrefix) > wire.MaxBodyBytes
 
 	respHeaders := wire.ResponseHeaders(resp.Header)
-	wh := w.Header()
-	for name, values := range respHeaders.HTTP() {
-		wh[name] = values
-	}
-	wh.Set(wire.RequestIDHeader, requestID)
-	if !respTooLarge && respReadErr == nil && bodyAllowed(resp.StatusCode) {
-		wh.Set("Content-Length", strconv.Itoa(len(respPrefix)))
-	}
-	w.WriteHeader(resp.StatusCode)
-	if bodyAllowed(resp.StatusCode) {
-		if len(respPrefix) > 0 {
-			_, _ = w.Write(respPrefix)
+	var (
+		wireResp wire.Response
+		copyErr  error
+	)
+	if !respTooLarge && respReadErr != nil {
+		wireResp = wire.FaultResponse(requestID, wire.FaultResponseIncomplete, respReadErr.Error())
+		wireResp.UpstreamStatus = resp.StatusCode
+		writeResponse(w, requestID, wireResp)
+	} else {
+		wh := w.Header()
+		for name, values := range respHeaders.HTTP() {
+			wh[name] = values
 		}
-		if respTooLarge {
-			_, _ = io.Copy(w, resp.Body)
+		wh.Set(wire.RequestIDHeader, requestID)
+		if !respTooLarge && bodyAllowed(resp.StatusCode) {
+			wh.Set("Content-Length", strconv.Itoa(len(respPrefix)))
+		}
+		w.WriteHeader(resp.StatusCode)
+		if bodyAllowed(resp.StatusCode) {
+			if len(respPrefix) > 0 {
+				_, _ = w.Write(respPrefix)
+			}
+			if respTooLarge {
+				_, copyErr = io.Copy(w, resp.Body)
+			}
+		}
+		switch {
+		case copyErr != nil:
+			wireResp = wire.FaultResponse(requestID, wire.FaultResponseIncomplete, copyErr.Error())
+			wireResp.UpstreamStatus = resp.StatusCode
+		case respTooLarge && respReadErr != nil:
+			wireResp = wire.FaultResponse(requestID, wire.FaultResponseIncomplete, respReadErr.Error())
+			wireResp.UpstreamStatus = resp.StatusCode
+			copyErr = respReadErr
+		case respTooLarge:
+			wireResp = wire.FaultResponse(requestID, wire.FaultResponseTooLarge,
+				fmt.Sprintf("body exceeds %d bytes", wire.MaxBodyBytes))
+			wireResp.UpstreamStatus = resp.StatusCode
+		default:
+			wireResp = wire.Response{
+				V:         wire.Version,
+				RequestID: requestID,
+				Status:    resp.StatusCode,
+				Headers:   respHeaders,
+				Body:      wire.NewBody(respPrefix),
+			}
 		}
 	}
 
+	g.recordObserved(r, requestID, svc, match, caller, start, completedAt, rawQuery, filteredHeaders, reqPrefix, reqTooLarge, wireResp)
+
+	if copyErr != nil {
+		panic(http.ErrAbortHandler)
+	}
+}
+
+func (g *Gateway) recordObserved(
+	r *http.Request,
+	requestID string,
+	svc *service,
+	match apispec.Match,
+	caller wire.Caller,
+	start, completedAt time.Time,
+	rawQuery string,
+	filteredHeaders wire.Headers,
+	reqPrefix []byte,
+	reqTooLarge bool,
+	wireResp wire.Response,
+) {
 	if reqTooLarge {
 		g.dropObserved("observed request body exceeds max bytes, result dropped",
 			"requestId", requestID, "service", svc.Spec.Name(), "operation", match.Operation.ID)
-		return
-	}
-	if respReadErr != nil {
-		g.dropObserved("observed response body incomplete, result dropped",
-			"requestId", requestID, "service", svc.Spec.Name(), "operation", match.Operation.ID, "err", respReadErr)
 		return
 	}
 
@@ -167,20 +219,6 @@ func (g *Gateway) observe(w http.ResponseWriter, r *http.Request, requestID stri
 		IssuedAt:       start,
 		ExpiresAt:      start.Add(g.cfg.CommandTTL),
 	}
-	var wireResp wire.Response
-	if respTooLarge {
-		wireResp = wire.FaultResponse(requestID, wire.FaultResponseTooLarge,
-			fmt.Sprintf("body exceeds %d bytes", wire.MaxBodyBytes))
-		wireResp.UpstreamStatus = resp.StatusCode
-	} else {
-		wireResp = wire.Response{
-			V:         wire.Version,
-			RequestID: requestID,
-			Status:    resp.StatusCode,
-			Headers:   respHeaders,
-			Body:      wire.NewBody(respPrefix),
-		}
-	}
 	res, err := wire.NewResult(cmd, wireResp, completedAt)
 	if err != nil {
 		g.dropObserved("observed result invalid, dropped", "requestId", requestID, "err", err)
@@ -191,16 +229,24 @@ func (g *Gateway) observe(w http.ResponseWriter, r *http.Request, requestID stri
 		g.dropObserved("observed result encode failed, dropped", "requestId", requestID, "err", err)
 		return
 	}
-	if !g.Ready() {
+	g.enqueueObserved(rec, requestID, svc.Spec.Name(), match.Operation.ID)
+}
+
+func (g *Gateway) enqueueObserved(rec *kgo.Record, requestID, service, operation string) {
+	g.obsMu.Lock()
+	if !g.obsAccepting || !g.KafkaConnected() {
+		g.obsMu.Unlock()
 		g.dropObserved("kafka not ready, dropping observed result",
-			"requestId", requestID, "service", svc.Spec.Name(), "operation", match.Operation.ID)
+			"requestId", requestID, "service", service, "operation", operation)
 		return
 	}
 	select {
 	case g.observedCh <- rec:
+		g.obsMu.Unlock()
 	default:
+		g.obsMu.Unlock()
 		g.dropObserved("observed result queue full, dropping observed result",
-			"requestId", requestID, "service", svc.Spec.Name(), "operation", match.Operation.ID)
+			"requestId", requestID, "service", service, "operation", operation)
 	}
 }
 
@@ -210,20 +256,37 @@ func (g *Gateway) dropObserved(msg string, args ...any) {
 	g.log.Warn(msg, args...)
 }
 
-func (g *Gateway) drainObserved(ctx context.Context, producer *kgo.Client) {
+func (g *Gateway) drainObserved(ctx context.Context, producer *kgo.Client, inFlight *sync.WaitGroup) {
 	sem := make(chan struct{}, cap(g.observedCh))
+	stopAndDrain := func() {
+		g.obsMu.Lock()
+		g.obsAccepting = false
+		for {
+			select {
+			case rec := <-g.observedCh:
+				g.dropObserved("gateway stopping, dropping queued observed result", "topic", rec.Topic)
+			default:
+				g.obsMu.Unlock()
+				return
+			}
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
+			stopAndDrain()
 			return
 		case rec := <-g.observedCh:
 			select {
 			case sem <- struct{}{}:
 			case <-ctx.Done():
 				g.dropObserved("gateway stopping, dropping queued observed result", "topic", rec.Topic)
+				stopAndDrain()
 				return
 			}
+			inFlight.Add(1)
 			producer.Produce(ctx, rec, func(r *kgo.Record, err error) {
+				defer inFlight.Done()
 				<-sem
 				if err != nil {
 					g.dropObserved("observed result produce failed", "topic", r.Topic, "err", err)

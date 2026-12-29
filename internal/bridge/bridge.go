@@ -284,7 +284,9 @@ func New(cfg Config) (*Bridge, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := cfg.Credentials.Check(cfg.Spec, (*apispec.Operation).Transported); err != nil {
+	if err := cfg.Credentials.Check(cfg.Spec, func(op *apispec.Operation) bool {
+		return op.Transported() && op.Mode != apispec.ModeObserve
+	}); err != nil {
 		return nil, err
 	}
 	up.spec, up.creds = cfg.Spec, cfg.Credentials
@@ -331,9 +333,31 @@ func (b *Bridge) AssignedPartitions() int {
 	return len(b.workers)
 }
 
-// Ready reports whether at least one partition is assigned or the consumer is connected.
+// Ready reports whether the consumer is connected, at least one partition is
+// assigned, and every assigned partition has finished restoring its dedup store.
 func (b *Bridge) Ready() bool {
-	return b.AssignedPartitions() > 0 || b.connected.Load()
+	if !b.connected.Load() {
+		return false
+	}
+	b.mu.Lock()
+	if len(b.workers) == 0 {
+		b.mu.Unlock()
+		return false
+	}
+	ws := make([]*partition, 0, len(b.workers))
+	for _, w := range b.workers {
+		ws = append(ws, w)
+	}
+	b.mu.Unlock()
+	for _, w := range ws {
+		w.mu.Lock()
+		ready := w.gen > 0
+		w.mu.Unlock()
+		if !ready {
+			return false
+		}
+	}
+	return true
 }
 
 // DedupEntries returns the total number of in-memory dedup entries across assigned partitions.

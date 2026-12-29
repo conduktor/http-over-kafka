@@ -30,7 +30,9 @@ import (
 	"github.com/conduktor/http-over-kafka/internal/telemetry"
 	"github.com/conduktor/http-over-kafka/internal/wire"
 	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
 var (
@@ -79,6 +81,10 @@ type Config struct {
 	Auth     *Authenticator
 	// Signer signs commands and observed results (gateway role).
 	Signer *identity.Signer
+	// TrustedGatewayKeys optionally trusts peer or rotated gateway public keys
+	// (unioned with Signer.Self()) when verifying replicated async status
+	// records on http.async-status.
+	TrustedGatewayKeys identity.TrustedKeys
 	// BridgeKeys authenticate Responses (D10): anything else on the reply
 	// topic is dropped and never reaches a caller.
 	BridgeKeys identity.TrustedKeys
@@ -128,8 +134,17 @@ type Gateway struct {
 	asyncStatuses          *asyncCache
 	observeClient          *http.Client
 	observedCh             chan *kgo.Record
+	obsMu                  sync.Mutex
+	obsAccepting           bool
 	tracer                 *telemetry.Tracer
+	kafkaRequired          bool
+	hasAsync               bool
+	running                atomic.Bool
+	runID                  atomic.Pointer[string]
 	producer               atomic.Pointer[kgo.Client]
+	asyncProgressMu        sync.Mutex
+	asyncProgressCond      *sync.Cond
+	asyncAppliedOffset     atomic.Int64
 	dropped                atomic.Int64
 	observedDropped        atomic.Int64
 	undeclaredPassthroughs atomic.Int64
@@ -151,6 +166,9 @@ func New(cfg Config) (*Gateway, error) {
 	}
 	if cfg.Signer != nil && cfg.Signer.Role() != identity.RoleGateway {
 		errs = append(errs, fmt.Errorf("signer has role %q, commands need %q", cfg.Signer.Role(), identity.RoleGateway))
+	}
+	if !cfg.TrustedGatewayKeys.IsZero() && cfg.TrustedGatewayKeys.Role() != identity.RoleGateway {
+		errs = append(errs, fmt.Errorf("trusted gateway keys must have role %q (have %q)", identity.RoleGateway, cfg.TrustedGatewayKeys.Role()))
 	}
 	if cfg.BridgeKeys.Role() != identity.RoleBridge {
 		errs = append(errs, fmt.Errorf("bridge keys required to authenticate responses (have role %q)", cfg.BridgeKeys.Role()))
@@ -191,8 +209,9 @@ func New(cfg Config) (*Gateway, error) {
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 		observedCh: make(chan *kgo.Record, qSize),
-		tracer:     telemetry.TracerFromEnv("hok-gateway"),
 	}
+	g.asyncProgressCond = sync.NewCond(&g.asyncProgressMu)
+
 	for _, s := range cfg.Services {
 		name := s.Spec.Name()
 		if _, dup := g.services[name]; dup {
@@ -215,8 +234,19 @@ func New(cfg Config) (*Gateway, error) {
 		}
 		g.services[name] = svc
 		for _, op := range s.Spec.Operations() {
+			if op.Transported() {
+				if op.Mode == apispec.ModeSync || op.Mode == apispec.ModeAsync {
+					g.kafkaRequired = true
+				}
+				if op.Mode == apispec.ModeAsync {
+					g.hasAsync = true
+				}
+			}
 			if op.ReadModel == nil {
 				continue
+			}
+			if op.ReadModel.OnUnavailable == apispec.OnUnavailableFail {
+				g.kafkaRequired = true
 			}
 			proj, exists := g.projectors[op.ReadModel.Topic]
 			if !exists {
@@ -226,7 +256,22 @@ func New(cfg Config) (*Gateway, error) {
 			proj.registerOp(op.ReadModel)
 		}
 	}
+	// Start the OTLP exporter only after all validation succeeds so a rejected
+	// config never leaks a background loop.
+	g.tracer = telemetry.TracerFromEnv("hok-gateway")
 	return g, nil
+}
+
+// Close flushes and stops the gateway's background telemetry exporter. Run
+// calls Close automatically before returning; callers that construct a Gateway
+// with New and never call Run should call Close when done.
+func (g *Gateway) Close() error {
+	if g.tracer == nil {
+		return nil
+	}
+	sctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return g.tracer.Shutdown(sctx)
 }
 
 func opCallsUpstream(op *apispec.Operation) bool {
@@ -244,9 +289,27 @@ func serviceNeedsUpstream(s Service) bool {
 		slices.ContainsFunc(s.Spec.Operations(), opCallsUpstream)
 }
 
-// Ready reports whether mutations can be accepted: topics exist and the reply
-// consumer is positioned.
-func (g *Gateway) Ready() bool { return g.producer.Load() != nil }
+func (g *Gateway) needsKafka() bool { return g.kafkaRequired }
+
+// KafkaConnected reports whether the gateway has provisioned its Kafka topics,
+// caught up any replicated async state, and opened its producer and reply
+// consumer.
+func (g *Gateway) KafkaConnected() bool { return g.producer.Load() != nil }
+
+// Ready reports whether the gateway can serve its configured routes. Services
+// using ModeSync, ModeAsync, or fail-closed read models require Kafka; pure
+// ModeObserve / passthrough rollouts are ready as soon as Run is active even
+// while Kafka is unreachable.
+func (g *Gateway) Ready() bool {
+	return g.KafkaConnected() || (!g.needsKafka() && g.running.Load())
+}
+
+func (g *Gateway) currentRunID() string {
+	if p := g.runID.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
 
 // Pending is the number of requests waiting for a Response.
 func (g *Gateway) Pending() int { return g.replies.len() }
@@ -266,9 +329,16 @@ func (g *Gateway) ObservedDropped() int64 { return g.observedDropped.Load() }
 func (g *Gateway) UndeclaredPassthroughs() int64 { return g.undeclaredPassthroughs.Load() }
 
 // Run connects to Kafka, retrying until it succeeds or ctx ends, then consumes
-// this instance's reply topic until ctx ends. Until connected, mutations get
-// 503; GETs never depend on Kafka.
+// this instance's reply topic until ctx ends. Until connected, transported
+// sync/async mutations get 503; GETs and ModeObserve never block on Kafka.
 func (g *Gateway) Run(ctx context.Context) error {
+	defer func() { _ = g.Close() }()
+	runID := wire.NewRequestID()
+	g.runID.Store(&runID)
+	defer g.runID.Store(nil)
+	g.running.Store(true)
+	defer g.running.Store(false)
+
 	var projWG sync.WaitGroup
 	for _, proj := range g.projectors {
 		projWG.Add(1)
@@ -283,6 +353,13 @@ func (g *Gateway) Run(ctx context.Context) error {
 		// franz-go lingers 10ms by default: pure latency for a request/reply
 		// path. Batching still happens under load while requests are in flight.
 		kgo.ProducerLinger(0),
+		// Avoid 5s default metadata refresh throttling and 250ms initial retry
+		// backoff right after startup topic creation so tight-timeout callers
+		// (e.g. 250ms) succeed on the very first produce after Ready().
+		kgo.MetadataMinAge(20*time.Millisecond),
+		kgo.RetryBackoffFn(func(tries int) time.Duration {
+			return min(time.Duration(tries)*20*time.Millisecond, 200*time.Millisecond)
+		}),
 		// Stated, not inherited: the bridge rejects a command whose partition
 		// is not murmur2(key) % N (a signed command copied to another
 		// partition would otherwise reach a second consumer and run twice).
@@ -292,12 +369,21 @@ func (g *Gateway) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer producer.Close()
+	producerClosed := false
+	defer func() {
+		if !producerClosed {
+			producer.Close()
+		}
+	}()
 	replyTopic := wire.ReplyTopic(g.cfg.Instance)
 
-	var start int64
+	var (
+		offsets       prepareOffsets
+		asyncConsumer *kgo.Client
+	)
 	for backoff := 250 * time.Millisecond; ; backoff = min(backoff*2, maxPrepareBackoff) {
-		if start, err = g.prepare(ctx, kadm.NewClient(producer), replyTopic); err == nil {
+		offsets, asyncConsumer, err = g.prepareAndCatchUp(ctx, producer, replyTopic, runID)
+		if err == nil {
 			break
 		}
 		g.log.Warn("kafka not ready, retrying", "err", err, "in", backoff)
@@ -307,10 +393,20 @@ func (g *Gateway) Run(ctx context.Context) error {
 		case <-time.After(backoff):
 		}
 	}
+	start := offsets.replyEnd
+
+	var asyncWG sync.WaitGroup
+	if asyncConsumer != nil {
+		defer func() {
+			asyncConsumer.Close()
+			asyncWG.Wait()
+		}()
+	}
 
 	// Start at the end offset read above, not "at end" resolved lazily: any
 	// Response to a command produced after Ready is at or past it. Older
-	// Responses belong to connections that died with the previous process.
+	// Responses were already reconciled for ModeAsync above and otherwise
+	// belong to sync connections that died with the previous process.
 	consumer, err := kgo.NewClient(kafkaenv.ClientOpts(g.cfg.Brokers,
 		kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{replyTopic: {0: kgo.NewOffset().At(start)}}),
 		// The bridge writes Response, Result and dedup state in one
@@ -323,15 +419,39 @@ func (g *Gateway) Run(ctx context.Context) error {
 		return err
 	}
 	defer consumer.Close()
+
+	var (
+		obsLoopWG     sync.WaitGroup
+		obsInFlightWG sync.WaitGroup
+	)
+	g.obsMu.Lock()
+	g.obsAccepting = true
+	g.obsMu.Unlock()
+
 	g.producer.Store(producer)
-	defer g.producer.Store(nil)
-	var obsWG sync.WaitGroup
-	obsWG.Add(1)
-	go func() {
-		defer obsWG.Done()
-		g.drainObserved(ctx, producer)
+	producerClosed = true
+	defer func() {
+		g.producer.Store(nil)
+		g.wakeAsyncWaiters()
+		obsLoopWG.Wait()
+		producer.Close()
+		obsInFlightWG.Wait()
 	}()
-	defer obsWG.Wait()
+
+	obsLoopWG.Add(1)
+	go func() {
+		defer obsLoopWG.Done()
+		g.drainObserved(ctx, producer, &obsInFlightWG)
+	}()
+
+	if asyncConsumer != nil {
+		asyncWG.Add(1)
+		go func() {
+			defer asyncWG.Done()
+			g.consumeAsyncStatus(ctx, asyncConsumer, runID)
+		}()
+	}
+
 	g.log.Info("gateway ready", "instance", g.cfg.Instance, "replyTopic", replyTopic, "startOffset", start)
 
 	for {
@@ -370,7 +490,11 @@ func (g *Gateway) Run(ctx context.Context) error {
 				return
 			}
 			if !g.replies.deliver(resp) {
-				if g.asyncStatuses.complete(resp, time.Now()) {
+				now := time.Now()
+				if entry, transitioned, matched := g.asyncStatuses.complete(resp, now); matched {
+					if transitioned {
+						g.publishAsyncStatus(producer, entry, now, runID)
+					}
 					return
 				}
 				g.dropped.Add(1)
@@ -392,13 +516,60 @@ const (
 	maxPrepareBackoff = 2 * time.Second
 )
 
-func (g *Gateway) prepare(ctx context.Context, adm *kadm.Client, replyTopic string) (int64, error) {
+type prepareOffsets struct {
+	replyStart int64
+	replyEnd   int64
+	asyncStart int64
+	asyncEnd   int64
+}
+
+func (g *Gateway) prepareAndCatchUp(ctx context.Context, producer *kgo.Client, replyTopic, runID string) (prepareOffsets, *kgo.Client, error) {
+	offsets, err := g.prepare(ctx, kadm.NewClient(producer), replyTopic)
+	if err != nil {
+		return prepareOffsets{}, nil, err
+	}
+	initReq := kmsg.NewPtrInitProducerIDRequest()
+	initResp, err := initReq.RequestWith(ctx, producer)
+	if err != nil {
+		return prepareOffsets{}, nil, err
+	}
+	if err := kerr.ErrorForCode(initResp.ErrorCode); err != nil {
+		return prepareOffsets{}, nil, fmt.Errorf("init producer id: %w", err)
+	}
+	if !g.hasAsync {
+		return offsets, nil, nil
+	}
+	g.resetAsyncAppliedOffset()
+	asyncConsumer, err := kgo.NewClient(kafkaenv.ClientOpts(g.cfg.Brokers,
+		kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{
+			asyncStatusTopic: {0: kgo.NewOffset().AtStart()},
+		}),
+		kgo.FetchIsolationLevel(kgo.ReadCommitted()),
+		kgo.KeepControlRecords(),
+	)...)
+	if err != nil {
+		return prepareOffsets{}, nil, err
+	}
+	if err := g.catchUpAsyncStatus(ctx, asyncConsumer, offsets.asyncStart, offsets.asyncEnd); err != nil {
+		asyncConsumer.Close()
+		return prepareOffsets{}, nil, err
+	}
+	if err := g.scanReplyTopicForAsync(ctx, producer, replyTopic, offsets.replyStart, offsets.replyEnd, runID); err != nil {
+		asyncConsumer.Close()
+		return prepareOffsets{}, nil, err
+	}
+	return offsets, asyncConsumer, nil
+}
+
+func (g *Gateway) prepare(ctx context.Context, adm *kadm.Client, replyTopic string) (prepareOffsets, error) {
 	ctx, cancel := context.WithTimeout(ctx, prepareTimeout)
 	defer cancel()
 	// Each topic has one creator, its producer: the gateway creates the
 	// command topics and its reply topic, plus http.results.<svc> only when a
 	// service declares at least one ModeObserve operation (where the gateway
-	// itself produces TypeObservedResult without needing a bridge).
+	// itself produces TypeObservedResult without needing a bridge), and
+	// http.async-status when any service declares at least one ModeAsync
+	// operation.
 	topics := []kafkaenv.Topic{kafkaenv.ReplyTopic(g.cfg.Instance)}
 	for name, svc := range g.services {
 		topics = append(topics, kafkaenv.CommandTopic(name, g.cfg.Partitions))
@@ -406,18 +577,59 @@ func (g *Gateway) prepare(ctx context.Context, adm *kadm.Client, replyTopic stri
 			topics = append(topics, kafkaenv.ResultTopic(name, g.cfg.Partitions))
 		}
 	}
+	if g.hasAsync {
+		topics = append(topics, asyncStatusTopicDef())
+	}
 	if err := kafkaenv.EnsureTopics(ctx, adm, topics...); err != nil {
-		return 0, err
+		return prepareOffsets{}, err
 	}
-	ends, err := adm.ListEndOffsets(ctx, replyTopic)
+	allTopicNames := make([]string, 0, len(topics))
+	for _, tp := range topics {
+		allTopicNames = append(allTopicNames, tp.Name)
+	}
+	offsetTopics := []string{replyTopic}
+	if g.hasAsync {
+		offsetTopics = append(offsetTopics, asyncStatusTopic)
+	}
+	starts, err := adm.ListStartOffsets(ctx, offsetTopics...)
 	if err != nil {
-		return 0, err
+		return prepareOffsets{}, err
 	}
-	o, ok := ends.Lookup(replyTopic, 0)
-	if !ok {
-		return 0, fmt.Errorf("no end offset for %s", replyTopic)
+	ends, err := adm.ListEndOffsets(ctx, allTopicNames...)
+	if err != nil {
+		return prepareOffsets{}, err
 	}
-	return o.Offset, o.Err
+	var leaderErr error
+	ends.Each(func(o kadm.ListedOffset) {
+		if o.Err != nil && leaderErr == nil {
+			leaderErr = fmt.Errorf("topic %s partition %d not ready: %w", o.Topic, o.Partition, o.Err)
+		}
+	})
+	if leaderErr != nil {
+		return prepareOffsets{}, leaderErr
+	}
+	rs, ok1 := starts.Lookup(replyTopic, 0)
+	re, ok2 := ends.Lookup(replyTopic, 0)
+	if !ok1 || !ok2 {
+		return prepareOffsets{}, fmt.Errorf("no offsets for %s", replyTopic)
+	}
+	if err := errors.Join(rs.Err, re.Err); err != nil {
+		return prepareOffsets{}, err
+	}
+	out := prepareOffsets{replyStart: rs.Offset, replyEnd: re.Offset}
+	if g.hasAsync {
+		as, ok1 := starts.Lookup(asyncStatusTopic, 0)
+		ae, ok2 := ends.Lookup(asyncStatusTopic, 0)
+		if !ok1 || !ok2 {
+			return prepareOffsets{}, fmt.Errorf("no offsets for %s", asyncStatusTopic)
+		}
+		if err := errors.Join(as.Err, ae.Err); err != nil {
+			return prepareOffsets{}, err
+		}
+		out.asyncStart = as.Offset
+		out.asyncEnd = ae.Offset
+	}
+	return out, nil
 }
 
 func serviceHasMode(spec *apispec.Service, m apispec.Mode) bool {
@@ -478,11 +690,14 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, requestID, http.StatusUnauthorized, ProblemUnauthorized, "Unauthorized", ae.detail)
 		return
 	}
-	method := r.Method
-	if method == http.MethodHead {
-		method = http.MethodGet // as net/http serves HEAD for every GET route
+	match, err := svc.Spec.Resolve(r.Method, r.URL.EscapedPath())
+	if err != nil && r.Method == http.MethodHead {
+		var mna *apispec.MethodNotAllowedError
+		if errors.As(err, &mna) {
+			// Serve HEAD via the GET operation only when no explicit HEAD route exists.
+			match, err = svc.Spec.Resolve(http.MethodGet, r.URL.EscapedPath())
+		}
 	}
-	match, err := svc.Spec.Resolve(method, r.URL.EscapedPath())
 	if err != nil {
 		if svc.PassthroughUndeclared && (errors.Is(err, apispec.ErrNoOperation) || errors.Is(err, apispec.ErrMethodNotAllowed)) {
 			modeLabel = "undeclared"
@@ -494,7 +709,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var mna *apispec.MethodNotAllowedError
 		if errors.As(err, &mna) {
 			allow := mna.Allow
-			if slices.Contains(allow, http.MethodGet) {
+			if slices.Contains(allow, http.MethodGet) && !slices.Contains(allow, http.MethodHead) {
 				allow = append(slices.Clone(allow), http.MethodHead)
 				slices.Sort(allow)
 			}

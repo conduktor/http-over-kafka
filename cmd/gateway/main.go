@@ -5,6 +5,7 @@
 //	KAFKA_BROKERS        broker list
 //	HOK_GATEWAY_INSTANCE  stable instance id, names the reply topic (D11)
 //	HOK_GATEWAY_SIGNING_KEY  command signing key (cmd/keygen)
+//	HOK_TRUSTED_GATEWAY_KEYS optional: peer/rotated gateway public keys for replicated async status
 //	HOK_TRUSTED_BRIDGE_KEYS  bridge public keys, to authenticate responses (D10)
 //	HOK_SERVICES          name=upstreamURL,...  e.g. orders=http://orders:8081
 //	HOK_UPSTREAM_CREDENTIALS  service.scheme=value,...  B's own credential for
@@ -70,6 +71,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	defer func() { _ = g.Close() }()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -117,7 +119,18 @@ func adminHandler(g *gateway.Gateway) http.Handler {
 			http.Error(w, "kafka not ready", http.StatusServiceUnavailable)
 			return
 		}
+		if !g.KafkaConnected() {
+			fmt.Fprintln(w, "ready (observe-only, kafka disconnected)")
+			return
+		}
 		fmt.Fprintf(w, "ready, %d pending, %d replies dropped\n", g.Pending(), g.DroppedReplies())
+	})
+	mux.HandleFunc("GET /kafkaz", func(w http.ResponseWriter, _ *http.Request) {
+		if !g.KafkaConnected() {
+			http.Error(w, "kafka not connected", http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprintln(w, "kafka connected")
 	})
 	metrics := telemetry.DefaultHandler()
 	mux.Handle("GET /metrics", metrics)
@@ -149,6 +162,11 @@ func config(logger *slog.Logger) (gateway.Config, error) {
 	errs = append(errs, err)
 	signer, err := identity.SignerFromEnv(identity.RoleGateway)
 	errs = append(errs, err)
+	var gatewayKeys identity.TrustedKeys
+	if os.Getenv(identity.TrustedKeysEnv(identity.RoleGateway)) != "" {
+		gatewayKeys, err = identity.TrustedKeysFromEnv(identity.RoleGateway)
+		errs = append(errs, err)
+	}
 	bridgeKeys, err := identity.TrustedKeysFromEnv(identity.RoleBridge)
 	errs = append(errs, err)
 	auth, err := gateway.AuthenticatorFromEnv()
@@ -175,15 +193,16 @@ func config(logger *slog.Logger) (gateway.Config, error) {
 		errs = append(errs, fmt.Errorf("HOK_PASSTHROUGH_UNDECLARED %q: want true or false", v))
 	}
 	cfg := gateway.Config{
-		Instance:   need("HOK_GATEWAY_INSTANCE"),
-		Auth:       auth,
-		Signer:     signer,
-		BridgeKeys: bridgeKeys,
-		Brokers:    brokers,
-		Timeout:    dur("HOK_REQUEST_TIMEOUT", 10*time.Second),
-		CommandTTL: dur("HOK_COMMAND_TTL", 5*time.Minute),
-		Partitions: int32(partitions),
-		Logger:     logger,
+		Instance:           need("HOK_GATEWAY_INSTANCE"),
+		Auth:               auth,
+		Signer:             signer,
+		TrustedGatewayKeys: gatewayKeys,
+		BridgeKeys:         bridgeKeys,
+		Brokers:            brokers,
+		Timeout:            dur("HOK_REQUEST_TIMEOUT", 10*time.Second),
+		CommandTTL:         dur("HOK_COMMAND_TTL", 5*time.Minute),
+		Partitions:         int32(partitions),
+		Logger:             logger,
 	}
 	loadOpts := apispec.LoadOptions{DefaultMode: defaultMode}
 	for entry := range strings.SplitSeq(need("HOK_SERVICES"), ",") {

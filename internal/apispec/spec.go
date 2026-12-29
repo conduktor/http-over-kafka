@@ -137,9 +137,11 @@ func (s *Service) Operation(id string) (*Operation, bool) {
 
 // Operations returns all operations, ordered by path template then method.
 func (s *Service) Operations() []*Operation {
-	out := make([]*Operation, 0, len(s.byID))
-	for _, op := range s.byID {
-		out = append(out, op)
+	var out []*Operation
+	for _, r := range s.routes {
+		for _, op := range r.ops {
+			out = append(out, op)
+		}
 	}
 	slices.SortFunc(out, func(a, b *Operation) int {
 		return strings.Compare(a.PathTemplate+" "+a.Method, b.PathTemplate+" "+b.Method)
@@ -419,7 +421,7 @@ func parseEvent(v any, segs []segment, o *openapi3.Operation) (*EventMapping, er
 	}
 	var exprErr error
 	check := func(e Expr) {
-		if exprErr != nil {
+		if exprErr != nil || len(e.Steps) == 0 {
 			return
 		}
 		name := e.Steps[0].Field

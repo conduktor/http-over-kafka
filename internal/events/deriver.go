@@ -247,6 +247,11 @@ func (d *Deriver) Run(ctx context.Context) error {
 	}
 }
 
+type pendingMetrics struct {
+	events   []telemetry.Labels
+	failures []telemetry.Labels
+}
+
 func (d *Deriver) batch(parent context.Context, sess *kgo.GroupTransactSession, fs kgo.Fetches) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), endTimeout)
 	defer cancel()
@@ -263,9 +268,10 @@ func (d *Deriver) batch(parent context.Context, sess *kgo.GroupTransactSession, 
 	}
 	prod := kgo.AbortingFirstErrPromise(sess.Client())
 	pending := dedupSet{}
+	var metrics pendingMetrics
 	var events, failures int
 	fs.EachRecord(func(r *kgo.Record) {
-		for _, out := range d.process(ctx, r, pending) {
+		for _, out := range d.process(ctx, r, pending, &metrics) {
 			switch out.Topic {
 			case FailureTopic(d.cfg.Service.Name()):
 				failures++
@@ -299,6 +305,12 @@ func (d *Deriver) batch(parent context.Context, sess *kgo.GroupTransactSession, 
 		d.log.Info("batch aborted by rebalance, will be reprocessed", "results", fs.NumRecords())
 		return nil
 	}
+	for _, l := range metrics.events {
+		deriverEventsTotal.Inc(l)
+	}
+	for _, l := range metrics.failures {
+		deriverFailuresTotal.Inc(l)
+	}
 	maps.Copy(d.seen, pending)
 	if len(d.seen) > 2*d.prunedAt {
 		d.seen.prune(d.now().Add(-d.cfg.DedupWindow))
@@ -310,10 +322,10 @@ func (d *Deriver) batch(parent context.Context, sess *kgo.GroupTransactSession, 
 
 // process maps one Result record to its output records: nothing, one
 // failure, or one event and its dedup entry.
-func (d *Deriver) process(ctx context.Context, r *kgo.Record, pending dedupSet) []*kgo.Record {
+func (d *Deriver) process(ctx context.Context, r *kgo.Record, pending dedupSet, metrics *pendingMetrics) []*kgo.Record {
 	svc := d.cfg.Service.Name()
 	pos := Position{Topic: r.Topic, Partition: r.Partition, Offset: r.Offset}
-	fail := func(f Failure) []*kgo.Record { return []*kgo.Record{d.failure(f, pos)} }
+	fail := func(f Failure) []*kgo.Record { return []*kgo.Record{d.failure(f, pos, metrics)} }
 
 	var (
 		res      wire.Result
@@ -321,9 +333,9 @@ func (d *Deriver) process(ctx context.Context, r *kgo.Record, pending dedupSet) 
 		observed = recordType(r) == wire.TypeObservedResult
 	)
 	if observed {
-		res, err = wire.DecodeObservedResult(r, d.cfg.GatewayKeys)
+		res, err = wire.DecodeObservedResult(r, d.cfg.GatewayKeys.ForService(svc))
 	} else {
-		res, err = wire.DecodeResult(r, d.cfg.BridgeKeys)
+		res, err = wire.DecodeResult(r, d.cfg.BridgeKeys.ForService(svc))
 	}
 	switch {
 	case errors.Is(err, wire.ErrNotAuthentic):
@@ -388,7 +400,7 @@ func (d *Deriver) process(ctx context.Context, r *kgo.Record, pending dedupSet) 
 	}
 	e := dedupEntry{V: wire.Version, RequestID: id, CompletedAt: res.CompletedAt, Event: ev.Topic, Result: pos}
 	pending[id] = e
-	deriverEventsTotal.Inc(telemetry.Labels{"service": svc, "topic": ev.Topic, "type": ev.Type})
+	metrics.events = append(metrics.events, telemetry.Labels{"service": svc, "topic": ev.Topic, "type": ev.Type})
 	return []*kgo.Record{EventRecord(*ev), dedupRecord(svc, e)}
 }
 
@@ -435,9 +447,9 @@ func (d *Deriver) resultPartitions(ctx context.Context) (int32, error) {
 	return int32(len(t.Partitions)), nil
 }
 
-func (d *Deriver) failure(f Failure, pos Position) *kgo.Record {
+func (d *Deriver) failure(f Failure, pos Position, metrics *pendingMetrics) *kgo.Record {
 	f.V, f.Service, f.Result = wire.Version, d.cfg.Service.Name(), pos
-	deriverFailuresTotal.Inc(telemetry.Labels{"service": f.Service, "reason": f.Reason})
+	metrics.failures = append(metrics.failures, telemetry.Labels{"service": f.Service, "reason": f.Reason})
 	d.log.Warn("event not derived", "reason", f.Reason, "details", f.Details,
 		"requestId", f.RequestID, "operationId", f.OperationID, "result", pos)
 	value, err := marshalCompact(f)

@@ -80,9 +80,9 @@ AI can **propose** this mapping. It never decides on its own that `POST /foo →
 
 By default, direct HTTP passthrough. Mutations (POST/PUT/PATCH/DELETE) → Kafka. Same hostname, same API for the client; only the internal transport changes.
 
-## 7. Later: materialized GET (out of POC scope)
+## 7. Materialized GET (`x-conduktor-read-model`)
 
-Projection of the mutation stream → materialized view → some GETs served from state (CQRS). Never automatic: requires an explicit `x-conduktor-read-model` declaration.
+Opt-in projection of a Kafka event or compacted stream into an in-gateway materialized view so selected `GET` endpoints can be served at sub-millisecond latency without hitting upstream (or with zero upstream in DMZ topologies). Never automatic: requires an explicit `x-conduktor-read-model` declaration in OpenAPI (`D20`).
 
 ## 8. POC scope
 
@@ -146,9 +146,9 @@ The decisions below fix the observable *behavior*. The *how* belongs to each com
 
 ## Trade-offs (after foundations)
 
-**D9 — The Result is born in the bridge**, atomically with the Response. Event derivation is a function of Results, never of Responses.
+**D9 — The Result is born in the bridge**, atomically with the Response. Event derivation is a function of Results, never of Responses. Exact `Idempotency-Key` replays emit only a `Response` (no second `Result`), preventing duplicate business events on caller retries.
 
-**D10 — Everything leaving the bridge is signed.** Responses and Results carry a bridge signature; gateway, deriver and audit reject anything not authentic. Origin: the verifier injected a forged Result that became an `OrderCreated`, and a forged Response that reached the caller. A backbone whose events can be fabricated by anyone who can write to a topic is worthless.
+**D10 — Everything leaving the bridge is signed.** Responses and Results carry a bridge signature; gateway, deriver and audit reject anything not authentic (`audit` still emits rejected records tagged `authentic: false` as forensic evidence). Origin: the verifier injected a forged Result that became an `OrderCreated`, and a forged Response that reached the caller. A backbone whose events can be fabricated by anyone who can write to a topic is worthless.
 
 **D11 — One reply topic per gateway instance** (`http.responses.<instance>`) instead of a shared `http.responses`. Satisfies D6 without losing in-flight responses on rebalance; requires stable instance IDs.
 
@@ -162,15 +162,24 @@ The decisions below fix the observable *behavior*. The *how* belongs to each com
 
 **D16 — Progressive delivery modes (`observe`, `sync`, `async`) preserve D10 authenticity.** Operations (or whole services via `x-conduktor-mode` / `HOK_DEFAULT_MODE`) can start in `observe` mode (direct HTTP proxy to B with zero Kafka availability coupling) or `async` mode (`202 Accepted` after `acks=all` command commit, status queryable at `GET /_hok/requests/{requestId}`). In `observe` mode, the gateway never signs `result.v1`; it signs `observed-result.v1` under `http-over-kafka/observed-result/v1`, which `deriver` accepts *only* when verified against `HOK_TRUSTED_GATEWAY_KEYS` *and* the operation declares `observe` mode.
 
-**D17 — Per-service bridge key isolation and enterprise auth.** `HOK_TRUSTED_BRIDGE_KEYS` supports `<service>@<kid>:<pub>` scoping so a bridge key for service X cannot sign `Result` or `Response` records for service Y. Caller authentication supports standard enterprise OIDC/JWKS (`RS256`/`ES256`/`EdDSA`), trusted service-mesh headers, and dev/PoC anonymous evaluation; Kafka clients support TLS/mTLS and SASL (`PLAIN`, `SCRAM`, `OAUTHBEARER`/OIDC).
+**D17 — Per-service key isolation and enterprise auth.** Both `HOK_TRUSTED_BRIDGE_KEYS` and `HOK_TRUSTED_GATEWAY_KEYS` support `<service>@<kid>:<pub>` scoping so a key scoped to service X cannot sign `Result`, `Response`, `Command`, or `ObservedResult` records for service Y. Caller authentication supports standard enterprise OIDC/JWKS (`RS256`/`ES256`/`EdDSA`), trusted service-mesh headers, and dev/PoC anonymous evaluation; Kafka clients support TLS/mTLS and SASL (`PLAIN`, `SCRAM`, `OAUTHBEARER`/OIDC).
 
-**D18 — Compressed dedup state and build-time contract generation.** State entries > 512 bytes in `http.bridge-state.<svc>` are zstd-compressed on wire (signed over exact compressed bytes) and kept compressed in memory until an idempotent replay occurs. `hok suggest` proposes `x-conduktor-event` mappings at build time (always gated by `apispec.Load`), and `hok asyncapi` / `hok schemas` derive typed JSON Schemas and AsyncAPI 3.0 contracts from OpenAPI 3.0/3.1 specs.
+**D18 — Compressed dedup state and build-time contract generation.** State entries > 512 bytes in `http.bridge-state.<svc>` are zstd-compressed on wire (signed over exact compressed bytes) and kept compressed until an idempotent replay occurs. `hok suggest` proposes `x-conduktor-event` mappings at build time (always gated by `apispec.Load`), and `hok asyncapi` / `hok schemas` derive typed JSON Schemas and AsyncAPI 3.0 contracts from OpenAPI 3.0/3.1 specs.
+
+**D19 — Pure-Go disk-backed dedup store and signed incremental checkpointing.** When `HOK_STATE_DIR` is configured on `bridge`, cold response payloads (`ResponseBytes`) are appended to a local pure-Go (`CGO_ENABLED=0`) segment file (`responses.dat`) and evicted from the Go heap (`ReadAt` on rare idempotent replays), keeping RAM `O(key metadata)`. On graceful partition close or periodic checkpoint, the index and Ed25519-signed `checkpoint.meta` (binding topic/layout UUIDs, partition, `lastStateOffset`, and SHA-256 checksums) are persisted atomically so rebalances and restarts replay only the Kafka changelog tail `(lastStateOffset + 1)..fence.Offset` instead of scanning the full compacted topic from offset 0. Any checksum, signature, or topic-identity mismatch fails safe to a clean Kafka rebuild.
+
+**D20 — Opt-in materialized `GET` read models (`x-conduktor-read-model`).** Selected `GET`/`HEAD` operations can project a Kafka topic in `read_committed` isolation (tracking control markers so end-offset catch-up never stalls on transactional topics) into an in-memory key-value view supporting single-entity lookups (`keyFrom`), filtered/sorted collections (`collection: true`), `merge: shallow` partial updates, null and `tombstoneOn` deletions, weak `ETag` / `304 Not Modified`, `X-Projection-*` headers, `maxLag`, and explicit `onUnavailable` (`passthrough` | `503`) and `onMiss` (`404` | `passthrough`) policies. Services whose operations are exclusively `async` and/or `x-conduktor-read-model` with non-passthrough fallbacks require no `-upstream` URL.
+
+**D21 — Replicated `async` status, strict execution expiry, and safe `observe → sync` cutover.** `async` mode (`202 Accepted`) replicates signed `pending` and `completed` outcomes (including replay completions that emit no `Result`) into a compacted `http.async-status` topic so `GET /_hok/requests/{requestId}` works across any gateway replica and survives gateway restarts (distinct from the command `expiresAt` execution cutoff, which `bridge` re-verifies immediately before every HTTP attempt). During `bridge` genesis bootstrap, `bridge` scans pre-existing authentic `observed-result.v1` records in `http.results.<svc>` to seed 24h `Idempotency-Key` outcomes, preventing double execution when an operation transitions from `observe` to `sync`/`async` (operators should let `deriver` drain `http.results.<svc>` under `observe` before switching `deriver`'s contract mode).
+
+**D22 — Vendor-neutral runtime with build-time GitOps ecosystem projection.** Runtime binaries (`gateway`, `bridge`, `deriver`, `audit`) remain 100% vendor-neutral Apache Kafka clients. Ecosystem governance manifests for Conduktor Console (`Application`, `ApplicationInstance`, `Topic`) and Conduktor Gateway Protect (`DataQualityPlugin` JSON Schema enforcement and per-vCluster `FieldLevelDataMaskingPlugin` PII masking) are generated deterministically at build time via `hok conduktor`.
 
 ## Known limits (current state)
 
-- In `sync` mode, the no-double-effect guarantee assumes an `Idempotency-Key` on caller retries and holds within the retention window (24 h). A retry without a key after a `504` is a new request (D4).
+- In `sync` and `async` modes, the no-double-effect guarantee across retries assumes an `Idempotency-Key` and holds within the retention window (24 h by default). A retry without a key after a `504` is a new request (D4).
+- OpenAPI enforcement at runtime validates routes, HTTP methods, declared `securitySchemes` secret stripping, and wire envelope constraints (`1 MiB` max transported body); full JSON Schema validation of arbitrary HTTP request bodies is delegated to upstream services (and downstream event JSON Schema guardrails via `hok schemas` / `hok conduktor`).
+- Secret removal covers caller headers and query parameters (standard credentials plus all OpenAPI `securitySchemes`); upstream `Set-Cookie` response headers and arbitrary JSON body fields are not automatically redacted in `http.results.<svc>`.
 - In `observe` mode, HTTP calls bypass the Kafka write-ahead log by design: if Kafka is down or the async queue overflows, HTTP calls still succeed and `hok_gateway_observed_dropped_total` increments.
 - Blind mode: after a history purge followed by a state reset in `sync`/`async` mode, keyed commands with an unseen key get `outcome_unknown` until the 24 h window passes.
 - Anyone who can write to internal topics can trigger fail-closed refusal on state tampering; Ed25519 signatures detect tampering, Kafka ACLs prevent it.
-- State index reload (`bridge`, `deriver`) remains `O(keys)` on partition reassignment (payloads are zstd-compressed; local disk checkpointing is tracked in issue #20).
 - Not supported on `sync`/`async` transported bodies: WebSocket, SSE, streaming bodies > 1 MiB, multipart.

@@ -25,13 +25,21 @@ const (
 
 var defaultJWKSHTTPClient = &http.Client{Timeout: 10 * time.Second}
 
+type jwksCall struct {
+	done chan struct{}
+	err  error
+}
+
 // jwksCache caches public keys fetched from an OIDC JWKS endpoint, refreshing
 // when the TTL expires or (rate-limited to once per 10s) when a token arrives
-// with an unknown kid during key rotation.
+// with an unknown kid during key rotation. Concurrent refreshes share a single
+// in-flight HTTP request while each caller awaits its own context.
 type jwksCache struct {
 	keys               map[string]crypto.PublicKey
 	fetchedAt          time.Time
 	lastRefreshAttempt time.Time
+	lastErr            error
+	inflight           *jwksCall
 }
 
 type jwksDocument struct {
@@ -54,8 +62,6 @@ type jwkEntry struct {
 
 func (a *Authenticator) lookupJWKSKey(ctx context.Context, kid string) (crypto.PublicKey, error) {
 	a.jwksMu.Lock()
-	defer a.jwksMu.Unlock()
-
 	if a.jwks == nil {
 		a.jwks = &jwksCache{}
 	}
@@ -65,31 +71,75 @@ func (a *Authenticator) lookupJWKSKey(ctx context.Context, kid string) (crypto.P
 	fresh := !c.fetchedAt.IsZero() && now.Sub(c.fetchedAt) < defaultJWKSTTL
 	if fresh {
 		if pub, ok := c.keys[kid]; ok {
+			a.jwksMu.Unlock()
 			return pub, nil
 		}
-		// Unknown kid on a fresh cache: rate-limit refreshes so random kids
-		// cannot amplify traffic against the identity provider.
-		if now.Sub(c.lastRefreshAttempt) < defaultJWKSRefreshInterval {
+	}
+
+	call := c.inflight
+	if call == nil {
+		withinBackoff := !c.lastRefreshAttempt.IsZero() && now.Sub(c.lastRefreshAttempt) < defaultJWKSRefreshInterval
+		if withinBackoff {
+			pub, ok := c.keys[kid]
+			lastErr := c.lastErr
+			a.jwksMu.Unlock()
+			if ok {
+				return pub, nil
+			}
+			if !fresh && lastErr != nil {
+				return nil, fmt.Errorf("jwks fetch: %w", lastErr)
+			}
 			return nil, fmt.Errorf("unknown key id %q", kid)
 		}
+
+		call = &jwksCall{done: make(chan struct{})}
+		c.inflight = call
+		c.lastRefreshAttempt = now
+		client := a.jwksHTTPClient()
+		jwksURL := a.JWKSURL
+		go func() {
+			timeout := 10 * time.Second
+			if client.Timeout > 0 {
+				timeout = client.Timeout
+			}
+			fetchCtx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+			keys, err := fetchJWKS(fetchCtx, client, jwksURL)
+
+			a.jwksMu.Lock()
+			finishNow := a.currentTime()
+			c.lastRefreshAttempt = finishNow
+			if err == nil {
+				c.keys = keys
+				c.fetchedAt = finishNow
+				c.lastErr = nil
+			} else {
+				c.lastErr = err
+			}
+			c.inflight = nil
+			call.err = err
+			a.jwksMu.Unlock()
+			close(call.done)
+		}()
+	}
+	a.jwksMu.Unlock()
+
+	select {
+	case <-call.done:
+	case <-ctx.Done():
+		return nil, fmt.Errorf("jwks fetch: %w", ctx.Err())
 	}
 
-	c.lastRefreshAttempt = now
-	fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer cancel()
-
-	keys, err := fetchJWKS(fetchCtx, a.jwksHTTPClient(), a.JWKSURL)
-	if err != nil {
-		return nil, fmt.Errorf("jwks fetch: %w", err)
-	}
-	c.keys = keys
-	c.fetchedAt = now
-
+	a.jwksMu.Lock()
 	pub, ok := c.keys[kid]
-	if !ok {
-		return nil, fmt.Errorf("unknown key id %q", kid)
+	a.jwksMu.Unlock()
+	if ok {
+		return pub, nil
 	}
-	return pub, nil
+	if call.err != nil {
+		return nil, fmt.Errorf("jwks fetch: %w", call.err)
+	}
+	return nil, fmt.Errorf("unknown key id %q", kid)
 }
 
 func (a *Authenticator) jwksHTTPClient() *http.Client {

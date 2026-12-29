@@ -221,6 +221,12 @@ type OAuthConfig struct {
 	Now          func() time.Time // nil: time.Now
 }
 
+type oauthRefresh struct {
+	done  chan struct{}
+	token string
+	err   error
+}
+
 // OAuthTokenSource fetches and caches OAuth 2.0 client_credentials tokens,
 // refreshing automatically ahead of expiry. Safe for concurrent use across
 // broker connections.
@@ -231,6 +237,7 @@ type OAuthTokenSource struct {
 	mu        sync.Mutex
 	token     string
 	refreshAt time.Time
+	inflight  *oauthRefresh
 }
 
 var defaultOAuthHTTPClient = &http.Client{Timeout: 10 * time.Second}
@@ -255,23 +262,67 @@ func NewOAuthTokenSource(cfg OAuthConfig) (*OAuthTokenSource, error) {
 }
 
 // Token returns a valid bearer token, reusing the cached token until shortly
-// before its expiry and fetching a fresh one otherwise.
+// before its expiry and fetching a fresh one otherwise. Concurrent callers
+// share a single in-flight HTTP refresh while honoring each caller's ctx.
 func (s *OAuthTokenSource) Token(ctx context.Context) (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	now := s.now()
-	if s.token != "" && now.Before(s.refreshAt) {
-		return s.token, nil
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 
+	s.mu.Lock()
+	now := s.now()
+	if s.token != "" && now.Before(s.refreshAt) {
+		tok := s.token
+		s.mu.Unlock()
+		return tok, nil
+	}
+	call := s.inflight
+	if call == nil {
+		call = &oauthRefresh{done: make(chan struct{})}
+		s.inflight = call
+		go s.refresh(call)
+	}
+	s.mu.Unlock()
+
+	select {
+	case <-call.done:
+		return call.token, call.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+func (s *OAuthTokenSource) refresh(call *oauthRefresh) {
+	timeout := s.client.Timeout
+	if timeout <= 0 {
+		timeout = defaultOAuthHTTPClient.Timeout
+	}
+	reqCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	tok, ttl, err := s.fetchToken(reqCtx)
+	now := s.now()
+
+	s.mu.Lock()
+	if err == nil {
+		margin := min(30*time.Second, ttl/5)
+		s.token = tok
+		s.refreshAt = now.Add(ttl - margin)
+	}
+	call.token, call.err = tok, err
+	s.inflight = nil
+	close(call.done)
+	s.mu.Unlock()
+}
+
+func (s *OAuthTokenSource) fetchToken(ctx context.Context) (string, time.Duration, error) {
 	form := url.Values{"grant_type": {"client_credentials"}}
 	if len(s.cfg.Scopes) > 0 {
 		form.Set("scope", strings.Join(s.cfg.Scopes, " "))
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.TokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
-		return "", fmt.Errorf("oauth token request: %w", err)
+		return "", 0, fmt.Errorf("oauth token request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
@@ -279,16 +330,16 @@ func (s *OAuthTokenSource) Token(ctx context.Context) (string, error) {
 
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("oauth token fetch: %w", err)
+		return "", 0, fmt.Errorf("oauth token fetch: %w", err)
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if err != nil {
-		return "", fmt.Errorf("oauth token read: %w", err)
+		return "", 0, fmt.Errorf("oauth token read: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("oauth token endpoint returned HTTP %d", resp.StatusCode)
+		return "", 0, fmt.Errorf("oauth token endpoint returned HTTP %d", resp.StatusCode)
 	}
 
 	var parsed struct {
@@ -296,18 +347,15 @@ func (s *OAuthTokenSource) Token(ctx context.Context) (string, error) {
 		ExpiresIn   int64  `json:"expires_in"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return "", fmt.Errorf("oauth token decode: %w", err)
+		return "", 0, fmt.Errorf("oauth token decode: %w", err)
 	}
 	if parsed.AccessToken == "" {
-		return "", errors.New("oauth token response missing access_token")
+		return "", 0, errors.New("oauth token response missing access_token")
 	}
 
 	ttl := 60 * time.Second
 	if parsed.ExpiresIn > 0 {
 		ttl = time.Duration(parsed.ExpiresIn) * time.Second
 	}
-	margin := min(30*time.Second, ttl/5)
-	s.token = parsed.AccessToken
-	s.refreshAt = now.Add(ttl - margin)
-	return s.token, nil
+	return parsed.AccessToken, ttl, nil
 }

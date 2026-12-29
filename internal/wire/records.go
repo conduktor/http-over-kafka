@@ -138,7 +138,7 @@ func (v CommandVerifier) Verify(rec *kgo.Record) (Command, error) {
 	if h := header(rec, HeaderType); h != TypeCommand {
 		return fail("record type %q", h)
 	}
-	if err := VerifySignature(rec, v.Keys); err != nil {
+	if err := VerifySignature(rec, v.Keys.ForService(v.Service)); err != nil {
 		return Command{}, err
 	}
 	// Strict decode: an unknown field may carry semantics this bridge would
@@ -293,11 +293,14 @@ func DecodeObservedResult(rec *kgo.Record, gatewayKeys identity.TrustedKeys) (Re
 	if h := header(rec, HeaderType); h != TypeObservedResult {
 		return Result{}, fmt.Errorf("%w: record type %q, want %q", ErrNotAuthentic, h, TypeObservedResult)
 	}
-	if err := VerifySignature(rec, gatewayKeys); err != nil {
+	if err := VerifySignature(rec, gatewayKeys.AnyService()); err != nil {
 		return Result{}, err
 	}
 	r, err := DecodeObservedResultUnverified(rec)
 	if err != nil {
+		return Result{}, err
+	}
+	if err := VerifySignature(rec, gatewayKeys.ForService(r.Command.Service)); err != nil {
 		return Result{}, err
 	}
 	if rec.Topic != ResultTopic(r.Command.Service) {

@@ -51,6 +51,7 @@ type JSONSchema struct {
 	Properties           map[string]*JSONSchema `json:"properties,omitempty" yaml:"properties,omitempty"`
 	Items                *JSONSchema            `json:"items,omitempty" yaml:"items,omitempty"`
 	AdditionalProperties any                    `json:"additionalProperties,omitempty" yaml:"additionalProperties,omitempty"`
+	AllOf                []*JSONSchema          `json:"allOf,omitempty" yaml:"allOf,omitempty"`
 	OneOf                []*JSONSchema          `json:"oneOf,omitempty" yaml:"oneOf,omitempty"`
 	AnyOf                []*JSONSchema          `json:"anyOf,omitempty" yaml:"anyOf,omitempty"`
 }
@@ -409,87 +410,137 @@ func pickJSONContentSchema(content openapi3.Content) *openapi3.SchemaRef {
 }
 
 func walkAndConvert(root *openapi3.SchemaRef, steps []apispec.Step) *JSONSchema {
-	cur := root
-	for _, step := range steps {
-		if cur == nil || cur.Value == nil {
-			return &JSONSchema{}
-		}
-		if step.IsIndex {
-			cur = lookupArrayItems(cur)
-		} else {
-			cur = lookupObjectProperty(cur, step.Field)
-		}
+	if res := walkAtStep(root, steps, map[*openapi3.Schema]bool{}); res != nil {
+		return res
 	}
-	if cur == nil || cur.Value == nil {
-		return &JSONSchema{}
-	}
-	return convertOpenAPISchema(cur, map[*openapi3.Schema]bool{})
+	return &JSONSchema{}
 }
 
-func lookupArrayItems(ref *openapi3.SchemaRef) *openapi3.SchemaRef {
-	visited := map[*openapi3.Schema]bool{}
-	var find func(sr *openapi3.SchemaRef) *openapi3.SchemaRef
-	find = func(sr *openapi3.SchemaRef) *openapi3.SchemaRef {
-		if sr == nil || sr.Value == nil || visited[sr.Value] {
-			return nil
-		}
-		visited[sr.Value] = true
-		if sr.Value.Items != nil {
-			return sr.Value.Items
-		}
-		for _, sub := range sr.Value.AllOf {
-			if got := find(sub); got != nil {
-				return got
-			}
-		}
-		for _, sub := range sr.Value.OneOf {
-			if got := find(sub); got != nil {
-				return got
-			}
-		}
-		for _, sub := range sr.Value.AnyOf {
-			if got := find(sub); got != nil {
-				return got
-			}
-		}
+func walkAtStep(ref *openapi3.SchemaRef, steps []apispec.Step, visited map[*openapi3.Schema]bool) *JSONSchema {
+	if ref == nil || ref.Value == nil {
 		return nil
 	}
-	return find(ref)
-}
+	if len(steps) == 0 {
+		return convertOpenAPISchema(ref, map[*openapi3.Schema]bool{})
+	}
+	s := ref.Value
+	if visited[s] {
+		return nil
+	}
+	visited[s] = true
+	defer delete(visited, s)
 
-func lookupObjectProperty(ref *openapi3.SchemaRef, field string) *openapi3.SchemaRef {
-	visited := map[*openapi3.Schema]bool{}
-	var find func(sr *openapi3.SchemaRef) *openapi3.SchemaRef
-	find = func(sr *openapi3.SchemaRef) *openapi3.SchemaRef {
-		if sr == nil || sr.Value == nil || visited[sr.Value] {
-			return nil
-		}
-		visited[sr.Value] = true
-		s := sr.Value
-		if p, ok := s.Properties[field]; ok && p != nil {
-			return p
+	step, rest := steps[0], steps[1:]
+	var allOfParts []*JSONSchema
+	var unionParts []*JSONSchema
+
+	if step.IsIndex {
+		if s.Items != nil {
+			if got := walkAtStep(s.Items, rest, map[*openapi3.Schema]bool{}); got != nil {
+				allOfParts = append(allOfParts, got)
+			}
 		}
 		for _, sub := range s.AllOf {
-			if got := find(sub); got != nil {
-				return got
+			if got := walkAtStep(sub, steps, visited); got != nil {
+				allOfParts = append(allOfParts, got)
 			}
 		}
 		for _, sub := range s.OneOf {
-			if got := find(sub); got != nil {
-				return got
+			if got := walkAtStep(sub, steps, visited); got != nil {
+				unionParts = append(unionParts, got)
 			}
 		}
 		for _, sub := range s.AnyOf {
-			if got := find(sub); got != nil {
-				return got
+			if got := walkAtStep(sub, steps, visited); got != nil {
+				unionParts = append(unionParts, got)
 			}
 		}
-		if s.AdditionalProperties.Schema != nil {
-			return s.AdditionalProperties.Schema
+	} else {
+		if p, ok := s.Properties[step.Field]; ok && p != nil {
+			if got := walkAtStep(p, rest, map[*openapi3.Schema]bool{}); got != nil {
+				allOfParts = append(allOfParts, got)
+			}
 		}
+		for _, sub := range s.AllOf {
+			if got := walkAtStep(sub, steps, visited); got != nil {
+				allOfParts = append(allOfParts, got)
+			}
+		}
+		for _, sub := range s.OneOf {
+			if got := walkAtStep(sub, steps, visited); got != nil {
+				unionParts = append(unionParts, got)
+			}
+		}
+		for _, sub := range s.AnyOf {
+			if got := walkAtStep(sub, steps, visited); got != nil {
+				unionParts = append(unionParts, got)
+			}
+		}
+		if len(allOfParts) == 0 && len(unionParts) == 0 && s.AdditionalProperties.Schema != nil {
+			return walkAtStep(s.AdditionalProperties.Schema, rest, map[*openapi3.Schema]bool{})
+		}
+	}
+
+	unionSchema := unionJSONSchemas(unionParts)
+	if len(allOfParts) > 0 {
+		if unionSchema != nil {
+			allOfParts = append(allOfParts, unionSchema)
+		}
+		return intersectJSONSchemas(allOfParts)
+	}
+	return unionSchema
+}
+
+func unionJSONSchemas(parts []*JSONSchema) *JSONSchema {
+	if len(parts) == 0 {
 		return nil
 	}
-	return find(ref)
+	var flat []*JSONSchema
+	for _, p := range parts {
+		if p == nil {
+			continue
+		}
+		if isPureAnyOf(p) {
+			flat = append(flat, p.AnyOf...)
+		} else {
+			flat = append(flat, p)
+		}
+	}
+	unique := dedupJSONSchemas(flat)
+	switch len(unique) {
+	case 0:
+		return nil
+	case 1:
+		return unique[0]
+	default:
+		return &JSONSchema{AnyOf: unique}
+	}
+}
+
+func isPureAnyOf(js *JSONSchema) bool {
+	return js != nil && len(js.AnyOf) > 0 && js.Type == nil && len(js.OneOf) == 0 && len(js.AllOf) == 0 &&
+		len(js.Properties) == 0 && js.Items == nil && js.Ref == "" && len(js.Enum) == 0 && js.Const == nil
+}
+
+func dedupJSONSchemas(in []*JSONSchema) []*JSONSchema {
+	seen := make(map[string]bool, len(in))
+	out := make([]*JSONSchema, 0, len(in))
+	for _, js := range in {
+		if js == nil {
+			continue
+		}
+		key, err := json.Marshal(js)
+		if err != nil {
+			out = append(out, js)
+			continue
+		}
+		s := string(key)
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, js)
+		}
+	}
+	return out
 }
 
 func convertOpenAPISchema(ref *openapi3.SchemaRef, stack map[*openapi3.Schema]bool) *JSONSchema {
@@ -633,7 +684,135 @@ func convertOpenAPISchema(ref *openapi3.SchemaRef, stack map[*openapi3.Schema]bo
 		out.AnyOf = append(out.AnyOf, convertOpenAPISchema(sub, stack))
 	}
 
+	// Collapse pure type-only anyOf unions (produced by OpenAPI 3.1 multi-type
+	// arrays such as type: [string, integer, "null"]) into JSON Schema type arrays,
+	// and preserve s.Nullable across combinators or null-only schemas.
+	if out.Type == nil && len(out.OneOf) == 0 && len(out.AnyOf) > 0 {
+		if unionTypes, ok := pureTypeList(out.AnyOf); ok {
+			if s.Nullable && !slices.Contains(unionTypes, "null") {
+				unionTypes = append(unionTypes, "null")
+			}
+			out.AnyOf = nil
+			if len(unionTypes) == 1 {
+				out.Type = unionTypes[0]
+			} else {
+				out.Type = unionTypes
+			}
+		}
+	}
+	if s.Nullable && out.Type == nil {
+		switch {
+		case len(out.AnyOf) > 0:
+			if !schemasIncludeNull(out.AnyOf) {
+				out.AnyOf = append(out.AnyOf, &JSONSchema{Type: "null"})
+			}
+		case len(out.OneOf) > 0:
+			if !schemasIncludeNull(out.OneOf) {
+				out.OneOf = append(out.OneOf, &JSONSchema{Type: "null"})
+			}
+		default:
+			out.Type = "null"
+		}
+	}
+
 	return out
+}
+
+func pureTypeList(branches []*JSONSchema) ([]string, bool) {
+	var types []string
+	for _, b := range branches {
+		t, ok := isPureTypeSchema(b)
+		if !ok {
+			return nil, false
+		}
+		if !slices.Contains(types, t) {
+			types = append(types, t)
+		}
+	}
+	return types, len(types) > 0
+}
+
+func isPureTypeSchema(js *JSONSchema) (string, bool) {
+	if js == nil {
+		return "", false
+	}
+	t, ok := js.Type.(string)
+	if !ok || t == "" {
+		return "", false
+	}
+	if js.Items != nil {
+		if t != "array" || !isEmptyJSONSchema(js.Items) {
+			return "", false
+		}
+	}
+	cp := *js
+	cp.Type = nil
+	cp.Items = nil
+	return t, isEmptyJSONSchema(&cp)
+}
+
+func isEmptyJSONSchema(js *JSONSchema) bool {
+	if js == nil {
+		return true
+	}
+	return js.Schema == "" && js.ID == "" && js.Ref == "" && js.Title == "" &&
+		js.Description == "" && js.Type == nil && js.Format == "" && js.Pattern == "" &&
+		js.Const == nil && len(js.Enum) == 0 &&
+		js.Minimum == nil && js.Maximum == nil && js.ExclusiveMinimum == nil && js.ExclusiveMaximum == nil &&
+		js.MultipleOf == nil && js.MinLength == nil && js.MaxLength == nil &&
+		js.MinItems == nil && js.MaxItems == nil && !js.UniqueItems &&
+		len(js.Required) == 0 && len(js.Properties) == 0 && js.Items == nil &&
+		js.AdditionalProperties == nil && len(js.AllOf) == 0 && len(js.OneOf) == 0 && len(js.AnyOf) == 0
+}
+
+func schemasIncludeNull(branches []*JSONSchema) bool {
+	for _, b := range branches {
+		if schemaIncludesNull(b) {
+			return true
+		}
+	}
+	return false
+}
+
+func schemaIncludesNull(js *JSONSchema) bool {
+	if js == nil {
+		return false
+	}
+	switch t := js.Type.(type) {
+	case string:
+		if t == "null" {
+			return true
+		}
+	case []string:
+		if slices.Contains(t, "null") {
+			return true
+		}
+	}
+	return schemasIncludeNull(js.AnyOf) || schemasIncludeNull(js.OneOf)
+}
+
+func addNullToSchema(js *JSONSchema) *JSONSchema {
+	if js == nil || schemaIncludesNull(js) {
+		return js
+	}
+	cp := *js
+	switch t := cp.Type.(type) {
+	case string:
+		cp.Type = []string{t, "null"}
+		return &cp
+	case []string:
+		cp.Type = append(slices.Clone(t), "null")
+		return &cp
+	}
+	if len(cp.AnyOf) > 0 {
+		cp.AnyOf = append(slices.Clone(cp.AnyOf), &JSONSchema{Type: "null"})
+		return &cp
+	}
+	if len(cp.OneOf) > 0 {
+		cp.OneOf = append(slices.Clone(cp.OneOf), &JSONSchema{Type: "null"})
+		return &cp
+	}
+	return &JSONSchema{AnyOf: []*JSONSchema{js, {Type: "null"}}}
 }
 
 func convertAllOfSchema(s *openapi3.Schema, stack map[*openapi3.Schema]bool) *JSONSchema {
@@ -643,6 +822,10 @@ func convertAllOfSchema(s *openapi3.Schema, stack map[*openapi3.Schema]bool) *JS
 	props := map[string]*JSONSchema{}
 	reqSet := map[string]bool{}
 	var nonObjectBranches []*JSONSchema
+	hasExplicitObject := len(s.Properties) > 0 || s.AdditionalProperties.Schema != nil || s.AdditionalProperties.Has != nil
+	if s.Type != nil && s.Type.Includes("object") {
+		hasExplicitObject = true
+	}
 
 	absorb := func(branch *JSONSchema) {
 		if branch == nil {
@@ -655,14 +838,21 @@ func convertAllOfSchema(s *openapi3.Schema, stack map[*openapi3.Schema]bool) *JS
 			reqSet[r] = true
 		}
 		if len(branch.Properties) > 0 {
+			hasExplicitObject = true
 			for k, v := range branch.Properties {
-				props[k] = v
+				if existing, exists := props[k]; exists {
+					props[k] = intersectJSONSchemas([]*JSONSchema{existing, v})
+				} else {
+					props[k] = v
+				}
 			}
 			return
 		}
-		if branch.Type != nil && branch.Type != "object" {
-			nonObjectBranches = append(nonObjectBranches, branch)
+		if branch.Type == "object" {
+			hasExplicitObject = true
+			return
 		}
+		nonObjectBranches = append(nonObjectBranches, branch)
 	}
 
 	for _, r := range s.Required {
@@ -675,8 +865,17 @@ func convertAllOfSchema(s *openapi3.Schema, stack map[*openapi3.Schema]bool) *JS
 		absorb(convertOpenAPISchema(sub, stack))
 	}
 
-	if len(props) == 0 && len(nonObjectBranches) == 1 {
-		return nonObjectBranches[0]
+	if !hasExplicitObject && len(nonObjectBranches) > 0 {
+		res := intersectJSONSchemas(nonObjectBranches)
+		if res.Description == "" && merged.Description != "" {
+			cp := *res
+			cp.Description = merged.Description
+			res = &cp
+		}
+		if s.Nullable {
+			res = addNullToSchema(res)
+		}
+		return res
 	}
 
 	if s.Nullable {
@@ -701,6 +900,238 @@ func convertAllOfSchema(s *openapi3.Schema, stack map[*openapi3.Schema]bool) *JS
 		merged.AdditionalProperties = convertOpenAPISchema(s.AdditionalProperties.Schema, stack)
 	}
 	return merged
+}
+
+func intersectJSONSchemas(branches []*JSONSchema) *JSONSchema {
+	unique := dedupJSONSchemas(branches)
+	if len(unique) == 0 {
+		return &JSONSchema{}
+	}
+	if len(unique) == 1 {
+		return unique[0]
+	}
+
+	var intersectedTypes []string
+	haveTypes := false
+	hasComplexCombinator := false
+
+	for _, b := range unique {
+		if len(b.OneOf) > 0 || len(b.AnyOf) > 0 || len(b.AllOf) > 0 || b.Ref != "" {
+			hasComplexCombinator = true
+			break
+		}
+		bt := schemaTypesSlice(b.Type)
+		if len(bt) == 0 {
+			continue
+		}
+		if !haveTypes {
+			intersectedTypes = bt
+			haveTypes = true
+			continue
+		}
+		intersectedTypes = intersectTypeSlices(intersectedTypes, bt)
+		if len(intersectedTypes) == 0 {
+			return &JSONSchema{AllOf: unique}
+		}
+	}
+	if hasComplexCombinator {
+		return &JSONSchema{AllOf: unique}
+	}
+
+	// If any branch is an object with properties, merge object properties.
+	hasObj := slices.Contains(intersectedTypes, "object")
+	for _, b := range unique {
+		if len(b.Properties) > 0 {
+			hasObj = true
+		}
+	}
+	if hasObj {
+		props := map[string]*JSONSchema{}
+		reqSet := map[string]bool{}
+		var desc string
+		for _, b := range unique {
+			if desc == "" && b.Description != "" {
+				desc = b.Description
+			}
+			for _, r := range b.Required {
+				reqSet[r] = true
+			}
+			for k, v := range b.Properties {
+				if prev, ok := props[k]; ok {
+					props[k] = intersectJSONSchemas([]*JSONSchema{prev, v})
+				} else {
+					props[k] = v
+				}
+			}
+		}
+		out := &JSONSchema{Description: desc, Properties: props}
+		setJSONSchemaTypes(out, intersectedTypes, "object")
+		if len(reqSet) > 0 {
+			req := make([]string, 0, len(reqSet))
+			for r := range reqSet {
+				req = append(req, r)
+			}
+			sort.Strings(req)
+			out.Required = req
+		}
+		return out
+	}
+
+	// Scalar / array intersection: merge tighter scalar bounds.
+	out := &JSONSchema{}
+	for _, b := range unique {
+		if out.Description == "" && b.Description != "" {
+			out.Description = b.Description
+		}
+		if out.Format == "" && b.Format != "" {
+			out.Format = b.Format
+		}
+		if b.Pattern != "" {
+			if out.Pattern != "" && out.Pattern != b.Pattern {
+				return &JSONSchema{AllOf: unique}
+			}
+			out.Pattern = b.Pattern
+		}
+		if b.MultipleOf != nil {
+			if out.MultipleOf != nil && *out.MultipleOf != *b.MultipleOf {
+				return &JSONSchema{AllOf: unique}
+			}
+			v := *b.MultipleOf
+			out.MultipleOf = &v
+		}
+		if b.Const != nil {
+			if out.Const != nil && out.Const != b.Const {
+				return &JSONSchema{AllOf: unique}
+			}
+			out.Const = b.Const
+		}
+		if len(b.Enum) > 0 {
+			if len(out.Enum) == 0 {
+				out.Enum = slices.Clone(b.Enum)
+			} else {
+				var inter []any
+				for _, x := range out.Enum {
+					if slices.Contains(b.Enum, x) {
+						inter = append(inter, x)
+					}
+				}
+				out.Enum = inter
+			}
+		}
+		if b.Minimum != nil {
+			v := *b.Minimum
+			if out.Minimum == nil || v > *out.Minimum {
+				out.Minimum = &v
+			}
+		}
+		if b.Maximum != nil {
+			v := *b.Maximum
+			if out.Maximum == nil || v < *out.Maximum {
+				out.Maximum = &v
+			}
+		}
+		if b.ExclusiveMinimum != nil {
+			v := *b.ExclusiveMinimum
+			if out.ExclusiveMinimum == nil || v > *out.ExclusiveMinimum {
+				out.ExclusiveMinimum = &v
+			}
+		}
+		if b.ExclusiveMaximum != nil {
+			v := *b.ExclusiveMaximum
+			if out.ExclusiveMaximum == nil || v < *out.ExclusiveMaximum {
+				out.ExclusiveMaximum = &v
+			}
+		}
+		if b.MinLength != nil {
+			v := *b.MinLength
+			if out.MinLength == nil || v > *out.MinLength {
+				out.MinLength = &v
+			}
+		}
+		if b.MaxLength != nil {
+			v := *b.MaxLength
+			if out.MaxLength == nil || v < *out.MaxLength {
+				out.MaxLength = &v
+			}
+		}
+		if b.MinItems != nil {
+			v := *b.MinItems
+			if out.MinItems == nil || v > *out.MinItems {
+				out.MinItems = &v
+			}
+		}
+		if b.MaxItems != nil {
+			v := *b.MaxItems
+			if out.MaxItems == nil || v < *out.MaxItems {
+				out.MaxItems = &v
+			}
+		}
+		if b.UniqueItems {
+			out.UniqueItems = true
+		}
+		if b.Items != nil {
+			if out.Items == nil {
+				out.Items = b.Items
+			} else {
+				out.Items = intersectJSONSchemas([]*JSONSchema{out.Items, b.Items})
+			}
+		}
+	}
+	setJSONSchemaTypes(out, intersectedTypes, "")
+	return out
+}
+
+func schemaTypesSlice(t any) []string {
+	switch x := t.(type) {
+	case string:
+		if x != "" {
+			return []string{x}
+		}
+	case []string:
+		return slices.Clone(x)
+	}
+	return nil
+}
+
+func typeMatchesAllowed(candidate string, allowed []string) bool {
+	return slices.Contains(allowed, candidate) || (candidate == "integer" && slices.Contains(allowed, "number"))
+}
+
+func intersectTypeSlices(a, b []string) []string {
+	var candidates []string
+	for _, x := range a {
+		if !slices.Contains(candidates, x) {
+			candidates = append(candidates, x)
+		}
+	}
+	for _, x := range b {
+		if !slices.Contains(candidates, x) {
+			candidates = append(candidates, x)
+		}
+	}
+	var matched []string
+	for _, c := range candidates {
+		if typeMatchesAllowed(c, a) && typeMatchesAllowed(c, b) {
+			matched = append(matched, c)
+		}
+	}
+	if slices.Contains(matched, "number") {
+		matched = slices.DeleteFunc(matched, func(x string) bool { return x == "integer" })
+	}
+	return matched
+}
+
+func setJSONSchemaTypes(dst *JSONSchema, types []string, fallback string) {
+	switch len(types) {
+	case 0:
+		if fallback != "" {
+			dst.Type = fallback
+		}
+	case 1:
+		dst.Type = types[0]
+	default:
+		dst.Type = types
+	}
 }
 
 // cloneWithoutRootMeta returns a copy of js without $schema or $id for embedding

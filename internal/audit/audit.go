@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/conduktor/http-over-kafka/internal/identity"
@@ -79,9 +80,12 @@ func (a Auditor) Entry(r *kgo.Record) Entry {
 			// staleness is irrelevant here, authenticity is all that matters.
 			cmd, err := wire.DecodeCommandUnverified(r)
 			if err != nil {
+				if svc, ok := strings.CutPrefix(r.Topic, "http.requests."); ok && svc != "" {
+					return wire.VerifySignature(r, a.GatewayKeys.ForService(svc))
+				}
 				return wire.VerifySignature(r, a.GatewayKeys)
 			}
-			if _, err := (wire.CommandVerifier{Keys: a.GatewayKeys, Service: cmd.Service}).Verify(r); err != nil && !errors.Is(err, wire.ErrStale) {
+			if _, err := (wire.CommandVerifier{Keys: a.GatewayKeys.ForService(cmd.Service), Service: cmd.Service}).Verify(r); err != nil && !errors.Is(err, wire.ErrStale) {
 				return err
 			}
 			return nil
@@ -96,6 +100,9 @@ func (a Auditor) Entry(r *kgo.Record) Entry {
 		e.Authenticity, e.AuthError = a.check(a.BridgeKeys, func() error {
 			_, err := wire.DecodeResult(r, a.BridgeKeys)
 			if err != nil && !errors.Is(err, wire.ErrNotAuthentic) {
+				if svc, ok := strings.CutPrefix(r.Topic, "http.results."); ok && svc != "" {
+					return wire.VerifySignature(r, a.BridgeKeys.ForService(svc))
+				}
 				return wire.VerifySignature(r, a.BridgeKeys) // authentic but malformed
 			}
 			return err
@@ -112,11 +119,19 @@ func (a Auditor) Entry(r *kgo.Record) Entry {
 		}
 	case wire.TypeObservedResult:
 		e.Authenticity, e.AuthError = a.check(a.GatewayKeys, func() error {
-			_, err := wire.DecodeObservedResult(r, a.GatewayKeys)
-			if err != nil && !errors.Is(err, wire.ErrNotAuthentic) {
+			res, err := wire.DecodeObservedResultUnverified(r)
+			if err == nil {
+				_, derr := wire.DecodeObservedResult(r, a.GatewayKeys.ForService(res.Command.Service))
+				return derr
+			}
+			_, derr := wire.DecodeObservedResult(r, a.GatewayKeys)
+			if derr != nil && !errors.Is(derr, wire.ErrNotAuthentic) {
+				if svc, ok := strings.CutPrefix(r.Topic, "http.results."); ok && svc != "" {
+					return wire.VerifySignature(r, a.GatewayKeys.ForService(svc))
+				}
 				return wire.VerifySignature(r, a.GatewayKeys) // authentic but malformed
 			}
-			return err
+			return derr
 		})
 		res, err := wire.DecodeObservedResultUnverified(r)
 		if err != nil {

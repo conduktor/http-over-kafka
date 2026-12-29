@@ -352,10 +352,13 @@ func normalizeSchema(v any) any {
 		default:
 			delete(s, "type")
 			branches := make([]any, 0, len(nonNull))
-			for _, typ := range nonNull {
+			for i, typ := range nonNull {
 				b := map[string]any{"type": typ}
 				if typ == "array" {
 					b["items"] = map[string]any{}
+				}
+				if hasNull && i == 0 {
+					b["nullable"] = true
 				}
 				branches = append(branches, b)
 			}

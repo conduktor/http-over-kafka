@@ -14,6 +14,8 @@ import (
 	"github.com/conduktor/http-over-kafka/internal/kafkaenv"
 	"github.com/conduktor/http-over-kafka/internal/telemetry"
 	"github.com/conduktor/http-over-kafka/internal/wire"
+	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
@@ -84,9 +86,10 @@ func newPartition(b *Bridge, cons *kgo.Client, id int32) *partition {
 
 // lane holds the pending records of one dedup key.
 type lane struct {
-	key  string
-	recs []*kgo.Record
-	cur  *attempt
+	key       string
+	recs      []*kgo.Record
+	cur       *attempt
+	replaying bool
 }
 
 // attempt is what this process knows about the record a lane is working on.
@@ -336,7 +339,20 @@ func (w *partition) commitLoop(ctx context.Context) {
 		for _, r := range valid {
 			r.err <- nil
 		}
+		for len(w.reqs) == 0 && ctx.Err() == nil && !w.stopped() && w.purgeDue() {
+			if err := w.commitBatch(nil); err != nil {
+				w.b.log.Error("purge commit failed; reopening partition", "partition", w.id, "err", err)
+				if !w.reopen(ctx) {
+					return
+				}
+				break
+			}
+		}
 	}
+}
+
+func (w *partition) purgeDue() bool {
+	return w.b.now().Sub(w.lastPurge) >= w.b.cfg.PurgeInterval
 }
 
 func (w *partition) reopen(ctx context.Context) bool {
@@ -531,6 +547,10 @@ func (w *partition) open() (_ store, retErr error) {
 // the memory began thus gets "unknown" instead of executing B.
 func (w *partition) genesisClaims(ctx context.Context, st *store) (int64, error) {
 	l := w.b.layout
+	claims := map[string]*entry{}
+	if err := w.scanObservedResults(ctx, st, claims); err != nil {
+		return -1, err
+	}
 	offsets := map[int32]kgo.Offset{}
 	pending := map[int32]int64{} // partition -> last offset to read
 	for p := range int32(len(l.MemoryStart)) {
@@ -539,11 +559,11 @@ func (w *partition) genesisClaims(ctx context.Context, st *store) (int64, error)
 			pending[p] = l.MemoryStart[p] - 1
 		}
 	}
-	claims := map[string]*entry{}
 	if len(offsets) > 0 {
 		cl, err := kgo.NewClient(kafkaenv.ClientOpts(w.b.cfg.Brokers,
 			kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{w.b.cmdTopic: offsets}),
 			kgo.FetchIsolationLevel(kgo.ReadCommitted()),
+			kgo.KeepControlRecords(),
 		)...)
 		if err != nil {
 			return -1, err
@@ -557,13 +577,21 @@ func (w *partition) genesisClaims(ctx context.Context, st *store) (int64, error)
 			if err := fs.Err(); err != nil {
 				return -1, err
 			}
+			fs.EachPartition(func(p kgo.FetchTopicPartition) {
+				if last, ok := pending[p.Partition]; ok && p.Err == nil && p.LogStartOffset > last {
+					delete(pending, p.Partition)
+				}
+			})
 			for _, r := range fs.Records() {
 				last, ok := pending[r.Partition]
-				if !ok || r.Offset > last {
+				if !ok {
 					continue
 				}
-				if r.Offset == last {
+				if r.Offset >= last {
 					delete(pending, r.Partition)
+				}
+				if r.Offset > last || r.Attrs.IsControl() {
+					continue
 				}
 				// Claims are taken even from commands that no longer verify
 				// (signed by a retired gateway key, or forged): a claim only
@@ -648,6 +676,126 @@ func (w *partition) genesisClaims(ctx context.Context, st *store) (int64, error)
 	return lastCommitted, nil
 }
 
+// scanObservedResults imports pre-genesis observed-result.v1 records from the
+// service's result topic into claims so an observe -> sync cutover replays
+// already-applied mutations instead of calling B again.
+func (w *partition) scanObservedResults(ctx context.Context, st *store, claims map[string]*entry) error {
+	if w.b.admin == nil {
+		return nil
+	}
+	resTopic := wire.ResultTopic(w.b.cfg.Service)
+	ends, err := w.b.admin.ListEndOffsets(ctx, resTopic)
+	if err != nil {
+		return err
+	}
+	starts, err := w.b.admin.ListStartOffsets(ctx, resTopic)
+	if err != nil {
+		return err
+	}
+	now := w.b.now()
+	windowStart := now.Add(-w.b.idemWindow())
+	after, err := w.b.admin.ListOffsetsAfterMilli(ctx, windowStart.UnixMilli(), resTopic)
+	if err != nil {
+		return err
+	}
+	offsets := map[int32]kgo.Offset{}
+	pending := map[int32]int64{}
+	var offErr error
+	ends.Each(func(end kadm.ListedOffset) {
+		if offErr != nil || errors.Is(end.Err, kerr.UnknownTopicOrPartition) {
+			return
+		}
+		start, ok1 := starts.Lookup(resTopic, end.Partition)
+		from, ok2 := after.Lookup(resTopic, end.Partition)
+		if end.Err != nil || !ok1 || start.Err != nil || !ok2 || from.Err != nil {
+			offErr = fmt.Errorf("result offsets for partition %d unavailable", end.Partition)
+			return
+		}
+		scanFrom := from.Offset
+		if scanFrom < 0 || scanFrom > end.Offset {
+			scanFrom = end.Offset
+		}
+		scanFrom = max(scanFrom, start.Offset)
+		if scanFrom < end.Offset {
+			offsets[end.Partition] = kgo.NewOffset().At(scanFrom)
+			pending[end.Partition] = end.Offset - 1
+		}
+	})
+	if offErr != nil {
+		return offErr
+	}
+	if len(offsets) == 0 {
+		return nil
+	}
+	cl, err := kgo.NewClient(kafkaenv.ClientOpts(w.b.cfg.Brokers,
+		kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{resTopic: offsets}),
+		kgo.FetchIsolationLevel(kgo.ReadCommitted()),
+		kgo.KeepControlRecords(),
+	)...)
+	if err != nil {
+		return err
+	}
+	defer cl.Close()
+	trust := w.b.cfg.Keys.ForService(w.b.cfg.Service)
+	for len(pending) > 0 {
+		fs := cl.PollFetches(ctx)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := fs.Err(); err != nil {
+			return err
+		}
+		fs.EachPartition(func(p kgo.FetchTopicPartition) {
+			if last, ok := pending[p.Partition]; ok && p.Err == nil && p.LogStartOffset > last {
+				delete(pending, p.Partition)
+			}
+		})
+		for _, r := range fs.Records() {
+			last, ok := pending[r.Partition]
+			if !ok {
+				continue
+			}
+			if r.Offset >= last {
+				delete(pending, r.Partition)
+			}
+			if r.Offset > last || r.Attrs.IsControl() {
+				continue
+			}
+			res, err := wire.DecodeObservedResult(r, trust)
+			if err != nil || res.Command.Service != w.b.cfg.Service || res.Command.IdempotencyKey == "" {
+				continue
+			}
+			key := res.Command.DedupKey()
+			if w.b.expectedPartition([]byte(key)) != w.id || st.entries[key] != nil {
+				continue
+			}
+			if prev := claims[key]; prev != nil && prev.claims(false) {
+				continue
+			}
+			purge := res.Command.ExpiresAt.Add(2 * w.b.cfg.ClockSkew)
+			if ret := res.CompletedAt.Add(w.b.cfg.IdempotencyRetention); ret.After(purge) {
+				purge = ret
+			}
+			if !now.Before(purge) {
+				continue
+			}
+			ce := &entry{
+				RequestID:   res.Command.RequestID,
+				Fingerprint: res.Command.Fingerprint(),
+				Phase:       done,
+				Outcome:     res.Outcome,
+				Unanswered:  false,
+				PurgeAfter:  purge.UTC(),
+			}
+			if err := ce.setResponse(res.Response); err != nil {
+				return err
+			}
+			claims[key] = ce
+		}
+	}
+	return nil
+}
+
 // abort is best effort: a failed abort leaves an open transaction that the
 // next open (same transactional id) aborts, or the transaction timeout does.
 func (w *partition) abort() {
@@ -705,6 +853,9 @@ func (w *partition) commitBatch(reqs []*commitReq) error {
 		sr, _ := stateRecord(w.b.cfg.Signer, w.b.stateTopic, w.id, k, nil)
 		recs = append(recs, sr)
 		stateRecs = append(stateRecs, sr)
+	}
+	if len(recs) == 0 {
+		return nil
 	}
 
 	if err := w.prod.BeginTransaction(); err != nil {
@@ -786,12 +937,11 @@ func (w *partition) expired(writing map[string]*entry) []string {
 	if now.Sub(w.lastPurge) < w.b.cfg.PurgeInterval {
 		return nil
 	}
-	w.lastPurge = now
 	var keys []string
 	for k, e := range w.st.entries {
 		_, rewritten := writing[k]
-		_, busy := w.lanes[k]
-		if rewritten || busy || e.Phase != done || !now.After(e.PurgeAfter) || strings.HasPrefix(k, "#") {
+		l := w.lanes[k]
+		if rewritten || (l != nil && l.replaying) || e.Phase != done || !now.After(e.PurgeAfter) || strings.HasPrefix(k, "#") {
 			continue
 		}
 		keys = append(keys, k)
@@ -799,7 +949,22 @@ func (w *partition) expired(writing map[string]*entry) []string {
 			break
 		}
 	}
+	if len(keys) < 512 {
+		w.lastPurge = now
+	}
 	return keys
+}
+
+func (w *partition) isEntryExpired(e *entry) bool {
+	return e != nil && e.Phase == done && !w.b.now().Before(e.PurgeAfter)
+}
+
+func (w *partition) isExpired(cmd wire.Command) error {
+	now := w.b.now()
+	if now.After(cmd.ExpiresAt.Add(w.b.cfg.ClockSkew)) {
+		return fmt.Errorf("%w: expired %s ago", wire.ErrStale, now.Sub(cmd.ExpiresAt))
+	}
+	return nil
 }
 
 // --- decisions (lane goroutines) ---
@@ -839,11 +1004,14 @@ func (w *partition) process(l *lane, rec *kgo.Record, g uint64) error {
 		w.b.metrics.dropped.Inc()
 		return nil
 	}
-	if w.entry(answeredKey(cmd.RequestID)) != nil {
+	if e := w.entry(answeredKey(cmd.RequestID)); e != nil && !w.isEntryExpired(e) {
 		return nil
 	}
 	key := cmd.DedupKey()
 	e := w.entry(key)
+	if e != nil && e.RequestID != cmd.RequestID && w.isEntryExpired(e) {
+		e = nil
+	}
 	cur := w.attemptFor(l, rec, cmd)
 
 	// Older than the dedup memory: a bridge whose state is gone may have
@@ -905,7 +1073,7 @@ func (w *partition) process(l *lane, rec *kgo.Record, g uint64) error {
 		}
 		if e.claims(op.Replayable()) {
 			if e.Phase == done && e.hasResponse() {
-				return w.replay(rec, cmd, e, g)
+				return w.replay(l, rec, cmd, e, g)
 			}
 			// Unreachable: the lane is sequential, the original's record
 			// precedes this one and is settled first.
@@ -942,7 +1110,20 @@ func (w *partition) execute(rec *kgo.Record, cmd wire.Command, op *apispec.Opera
 	t := Timing{RequestID: cmd.RequestID, OperationID: op.ID}
 	t0 := time.Now()
 	key := cmd.DedupKey()
-	if e := w.entry(key); !op.Replayable() && (e == nil || e.Attempt != cur.id) {
+	prev := w.entry(key)
+	priorAttempt := prev != nil && prev.RequestID == cmd.RequestID && prev.Phase == started && prev.Attempt != cur.id
+	if !op.Replayable() && (prev == nil || prev.Attempt != cur.id) {
+		if err := w.isExpired(cmd); err != nil && !cur.called && !priorAttempt {
+			stale := wire.FaultResponse(cmd.RequestID, wire.FaultCommandStale, err.Error())
+			cur.resp = &stale
+			if err := w.complete(rec, cmd, stale, true, g); err != nil {
+				execSpan.SetError(err.Error())
+				return err
+			}
+			execSpan.SetInt("http.response.status_code", int64(stale.Status))
+			execSpan.SetError(string(stale.Fault))
+			return nil
+		}
 		e := &entry{RequestID: cmd.RequestID, Fingerprint: cmd.Fingerprint(), Phase: started, Attempt: cur.id, PurgeAfter: w.purgeAfter(cmd)}
 		if err := w.submit(&commitReq{gen: g, requestID: cmd.RequestID, writes: map[string]*entry{key: e}, offset: -1}); err != nil {
 			execSpan.SetError(err.Error())
@@ -955,6 +1136,24 @@ func (w *partition) execute(rec *kgo.Record, cmd wire.Command, op *apispec.Opera
 	t1 := time.Now()
 	var resp wire.Response
 	for try := 1; ; try++ {
+		if err := w.isExpired(cmd); err != nil {
+			if !cur.called && !priorAttempt {
+				stale := wire.FaultResponse(cmd.RequestID, wire.FaultCommandStale, err.Error())
+				cur.resp = &stale
+				if err := w.complete(rec, cmd, stale, true, g); err != nil {
+					execSpan.SetError(err.Error())
+					return err
+				}
+				execSpan.SetInt("http.response.status_code", int64(stale.Status))
+				execSpan.SetError(string(stale.Fault))
+				return nil
+			}
+			if resp.Status == 0 {
+				resp = wire.FaultResponse(cmd.RequestID, wire.FaultOutcomeUnknown,
+					"the command expired after an earlier attempt whose outcome is unknown")
+			}
+			break
+		}
 		cur.called = true
 		upSpan := w.b.tracer.StartChild(execSpan, cmd.TraceParent, "bridge.upstream", telemetry.SpanKindClient)
 		upSpan.SetString("hok.service", w.b.cfg.Service)
@@ -1060,8 +1259,14 @@ func (w *partition) readResponse(key string, e *entry) (wire.Response, error) {
 
 // replay answers an idempotent retry with the stored outcome. B is not called
 // and no Result is produced: the original already has one.
-func (w *partition) replay(rec *kgo.Record, cmd wire.Command, e *entry, g uint64) error {
+func (w *partition) replay(l *lane, rec *kgo.Record, cmd wire.Command, e *entry, g uint64) error {
+	w.mu.Lock()
+	l.replaying = true
+	w.mu.Unlock()
 	resp, err := w.readResponse(cmd.DedupKey(), e)
+	w.mu.Lock()
+	l.replaying = false
+	w.mu.Unlock()
 	if err != nil {
 		return fmt.Errorf("replay %s: %w", cmd.RequestID, err)
 	}

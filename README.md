@@ -33,7 +33,7 @@ You do not need to put Kafka in your synchronous critical path on Day 1. Pick th
 2. **`sync` (Critical Mutations):** Writes a signed command to Kafka *before* the upstream service is touched. A transactional `bridge` executes the service **at most once**, replays `Idempotency-Key` retries for 24h (`Idempotent-Replayed: true`), and returns an explicit `502 outcome_unknown` on mid-call crash — never a silent double charge.
 3. **`async` (`202 Accepted` & Zero-Inbound-Port DMZ Bridge):** Validates and commits the signed command to Kafka (`acks=all`), returning `202 Accepted` immediately with `Location: /_hok/requests/{requestId}` to poll completion. Absorbs traffic spikes and bridges DMZ-to-private networks with outbound-only Kafka connections.
 
-`GET`, `HEAD`, and `OPTIONS` always go straight to the service and never touch Kafka. For brownfield specs that do not cover every legacy endpoint yet, `HOK_PASSTHROUGH_UNDECLARED=true` forwards undeclared routes directly.
+`GET`, `HEAD`, and `OPTIONS` go straight to the service by default and never write to Kafka — or can optionally serve materialized CQRS projections directly from Kafka when an operation declares `x-conduktor-read-model`. For brownfield specs that do not cover every legacy endpoint yet, `HOK_PASSTHROUGH_UNDECLARED=true` forwards undeclared routes directly after caller authentication and credential stripping.
 
 ---
 
@@ -43,14 +43,18 @@ You do not need to put Kafka in your synchronous critical path on Day 1. Pick th
 - **Commands ≠ Results ≠ Business Events:** A `POST /orders` that fails with `400` produces a `CreateOrderFailed` result (visible to fraud/ops/audit), and **zero** `OrderCreated` event.
 - **AI-Ready on three concrete fronts:**
   1. *Real-time context for AI Agents:* Event-driven agents subscribe to live CloudEvents (`orders.events`) and failure signals without polling 50 internal REST APIs.
-  2. *Safe HTTP tool execution for AI/MCP Agents:* Put OpenAPI validation, 24h idempotency, and signed audit in front of legacy HTTP mutations invoked by AI agents.
+  2. *Safe HTTP tool execution for AI/MCP Agents:* Put OpenAPI route/method enforcement, 24h idempotency, and signed audit in front of legacy HTTP mutations invoked by AI agents.
   3. *Build-time `hok suggest`:* Deterministically (or with `--ai` LLM refinement, always gated by `apispec.Load`) propose `x-conduktor-event` mappings across large OpenAPI 3.0/3.1 files.
-- **Cryptographic audit & zero secrets in Kafka:** Every record is signed with Ed25519 (per-role and per-service `<service>@<kid>:<pub>` keys). `Authorization`, cookies, API keys, and every credential in OpenAPI `securitySchemes` are stripped before Kafka.
+- **Cryptographic audit & zero caller secrets in Kafka:** Every record is signed with Ed25519 (per-role and per-service `<service>@<kid>:<pub>` keys for both bridges and gateways). Caller `Authorization`, `Cookie`, API keys, and every credential declared in OpenAPI `securitySchemes` are stripped from request headers and query strings before Kafka.
+- **Disk-backed dedup store & materialized `GET` read models:** Enable `HOK_STATE_DIR` on `bridge` for pure-Go (`CGO_ENABLED=0`) cold payload offload from RAM plus Ed25519-signed incremental changelog checkpoints (`O(delta)` rebalance/restart recovery). Declare `x-conduktor-read-model` on selected `GET` endpoints to serve `read_committed` single-entity or collection projections with `ETag`/`304`, `maxLag`, `tombstoneOn`, and fallback policies.
+- **Durable multi-replica `async` polling & safe `observe → sync` cutover:** `202 Accepted` status (`GET /_hok/requests/{requestId}`) is replicated via a signed compacted `http.async-status` topic across gateway replicas and restarts. On `observe → sync` cutover, `bridge` genesis seeds 24h idempotency outcomes from prior `observed-result.v1` records so in-flight retries never double-execute.
 - **Enterprise connectivity & observability:** Kafka TLS/mTLS and SASL (`PLAIN`, `SCRAM-SHA-256/512`, `OAUTHBEARER` / OIDC client credentials); caller OIDC/JWKS (`RS256`, `ES256`, `EdDSA`), service-mesh `trusted-header`, or `anonymous` PoC mode; Prometheus `/metrics`, W3C `traceparent` + OTLP tracing, zstd-compressed dedup state, and a Kubernetes Helm chart (`charts/http-over-kafka`).
 
 ### From Point-to-Point HTTP to Governed Multipoint Kafka
 
-An HTTP call between two services was only ever seen by those two services. Once `http-over-kafka` turns mutations into a Kafka backbone consumed by analytics, AI agents, and external partners, it becomes **multipoint data**. Pairing `http-over-kafka` with **[Conduktor Gateway (Protect)](https://www.conduktor.io)** and **[Conduktor Console](https://www.conduktor.io)** adds zero-code field-level encryption, dynamic per-consumer PII masking (e.g., masked for AI agents, cleartext for finance), data quality guardrails, Partner Zones, and an application-owned Data Catalog.
+An HTTP call between two services was only ever seen by those two services. Once `http-over-kafka` turns mutations into a Kafka backbone consumed by analytics, AI agents, and external partners, it becomes **multipoint data**. Pairing `http-over-kafka` with **[Conduktor Gateway (Protect)](https://www.conduktor.io)** and **[Conduktor Console](https://www.conduktor.io)** adds zero-code field-level encryption, dynamic per-consumer PII masking (e.g., masked for AI agents, cleartext for fulfillment/finance), data quality guardrails, Partner Zones, and an application-owned Data Catalog.
+
+Generate declarative Conduktor GitOps manifests (`Application`, `Topic`, and Gateway `DataQualityPlugin` / `FieldLevelDataMaskingPlugin` `Interceptor`s) directly from your OpenAPI spec with `hok conduktor`, and run the turn-key live demo in [`examples/conduktor-gateway/`](examples/conduktor-gateway/README.md).
 
 ---
 
@@ -84,11 +88,11 @@ docker compose -p http-over-kafka-quickstart down -v
 
 | Binary | Role |
 |---|---|
-| **`gateway`** | HTTP entry point. Authenticates callers (OIDC/JWKS, static JWT keys, service-mesh trusted header, or anonymous dev mode), resolves OpenAPI 3.0/3.1 routes, strips caller secrets, serves `GET`/`HEAD` directly, and executes mutations in `observe`, `sync`, or `async` mode. |
-| **`bridge`** | Transactional Kafka consumer per service (for `sync` and `async` modes). Calls upstream over plain HTTP at most once per request, maintains zstd-compressed 24h idempotency state, and commits `Response` + `Result` + state atomically. |
+| **`gateway`** | HTTP entry point. Authenticates callers (OIDC/JWKS, static JWT keys, service-mesh trusted header, or anonymous dev mode), resolves OpenAPI 3.0/3.1 routes, strips caller secrets, proxies `GET`/`HEAD` directly (or serves `x-conduktor-read-model` Kafka projections), and executes mutations in `observe`, `sync`, or `async` mode. |
+| **`bridge`** | Transactional Kafka consumer per service (for `sync` and `async` modes). Calls upstream over plain HTTP at most once per request, maintains zstd-compressed 24h idempotency state (in-memory or disk-backed via `HOK_STATE_DIR` with signed incremental checkpoints), and commits `Response` + `Result` + state atomically. |
 | **`deriver`** | Consumes `http.results.<svc>` in `read_committed` transactions, optionally registers event JSON Schemas in Schema Registry, and emits binary-mode CloudEvents where `x-conduktor-event` matches. |
-| **`audit`** | Independent consumer of `http.requests.*` and `http.results.*`: verifies Ed25519 signatures and outputs who called what, with which outcome, without logging bodies or PII. |
-| **`hok`** | Unified developer CLI: `validate`, `suggest` (`--ai`), `asyncapi`, `schemas` (`--register`), `keygen`, and `devtoken`. |
+| **`audit`** | Independent consumer of `http.requests.*` and `http.results.*`: verifies Ed25519 signatures and outputs who called what, with which outcome and authenticity verdict, without logging bodies or PII. |
+| **`hok`** | Unified developer CLI: `validate`, `suggest` (`--ai`), `asyncapi`, `schemas` (`--register`), `conduktor` (GitOps manifests), `keygen`, and `devtoken`. |
 
 ![Sequence](docs/sequence.svg)
 
@@ -110,7 +114,7 @@ paths:
   /orders:
     post:
       operationId: createOrder
-      x-conduktor-mode: observe     # start zero-risk on Day 1; switch to sync or async anytime
+      x-conduktor-mode: observe     # Day 1 zero-risk; drain deriver then switch to sync or async
       x-conduktor-event:
         on: 201
         topic: orders.events
@@ -122,11 +126,12 @@ paths:
           items: $.request.body.items
 ```
 
-2. **Generate downstream AsyncAPI 3.0 contracts & register JSON Schemas:**
+2. **Generate downstream AsyncAPI 3.0 contracts, register JSON Schemas & emit Conduktor GitOps manifests:**
 
 ```sh
 go run ./cmd/hok asyncapi api/orders.openapi.yaml > orders.asyncapi.yaml
 go run ./cmd/hok schemas --register http://localhost:8081 api/orders.openapi.yaml
+go run ./cmd/hok conduktor --mask-fields customerId,email --mask-vcluster ai-agents api/orders.openapi.yaml > orders.conduktor.yaml
 ```
 
 3. **Generate production signing keys (including per-service bridge keys):**
@@ -154,7 +159,7 @@ go run ./cmd/hok keygen -role bridge -service orders -kid ord-br-1
 | Kafka refuses the command | `503 transport_unavailable` (guaranteed not applied) | no |
 | Forged response or cross-service bridge key | dropped; waiter keeps waiting for genuine response | once |
 
-Full design decisions (`D1`–`D18`) are documented in [docs/SPEC.md](docs/SPEC.md).
+Full design decisions (`D1`–`D22`) are documented in [docs/SPEC.md](docs/SPEC.md).
 
 ---
 

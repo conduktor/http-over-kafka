@@ -772,7 +772,7 @@ hok asyncapi orders.openapi.yaml &gt; orders.asyncapi.yaml</code></pre>
               </li>
               <li>
                 <strong>2. Safe Agent Tool Calls</strong>
-                <span>Put OpenAPI schema validation, 24h <code>Idempotency-Key</code> dedup, and signed audit in front of HTTP mutations invoked by AI &amp; MCP agents.</span>
+                <span>Put OpenAPI route &amp; contract enforcement, 24h <code>Idempotency-Key</code> dedup, and signed audit in front of HTTP mutations invoked by AI &amp; MCP agents.</span>
               </li>
               <li>
                 <strong>3. Build-Time <code>hok suggest</code></strong>
@@ -819,10 +819,10 @@ hok asyncapi orders.openapi.yaml &gt; orders.asyncapi.yaml</code></pre>
             <ul class="ent-chips">
               <li><strong>Kafka TLS / mTLS</strong> &amp; SASL / OIDC</li>
               <li><strong>Caller OIDC / JWKS</strong> verification</li>
-              <li><strong>Prometheus</strong> <code>/metrics</code></li>
-              <li><strong>W3C OpenTelemetry</strong> tracing</li>
-              <li><strong>Kubernetes Helm</strong> chart &amp; GHCR images</li>
-              <li><strong>Direct <code>GET</code> / <code>HEAD</code></strong> bypass (0 Kafka hops)</li>
+              <li><strong>Disk-backed dedup</strong> (<code>HOK_STATE_DIR</code>)</li>
+              <li><strong>Materialized <code>GET</code></strong> (<code>x-conduktor-read-model</code>)</li>
+              <li><strong>Prometheus</strong> <code>/metrics</code> &amp; <strong>OTLP</strong> tracing</li>
+              <li><strong>Kubernetes Helm</strong> chart &amp; <code>hok conduktor</code> GitOps</li>
             </ul>
           </div>
         </article>
@@ -941,7 +941,7 @@ hok asyncapi orders.openapi.yaml &gt; orders.asyncapi.yaml</code></pre>
       </div>
 
       <p class="mp-foot reveal">
-        <strong>100% open core, zero lock-in:</strong> <code>http-over-kafka</code> is Apache&nbsp;2.0 open source and runs on any standard Apache Kafka cluster. Add <a href="https://www.conduktor.io" target="_blank" rel="noopener">Conduktor Gateway &amp; Console</a> when ten teams, AI agents, and partners subscribe to the stream.
+        <strong>100% open core, zero lock-in:</strong> <code>http-over-kafka</code> is Apache&nbsp;2.0 open source and runs on any standard Apache Kafka cluster. Run <code>hok conduktor</code> on your OpenAPI spec to generate declarative <a href="https://www.conduktor.io" target="_blank" rel="noopener">Conduktor Gateway &amp; Console</a> manifests when ten teams, AI agents, and partners subscribe to the stream.
       </p>
     </div>
   </section>

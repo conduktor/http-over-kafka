@@ -175,6 +175,7 @@ func Suggest(ctx context.Context, opts Options) (*Result, error) {
 		generatedOpIDs = map[string]string{} // "METHOD /path" -> generated operationId
 		candidates     []opCandidate
 		skipped        []Skipped
+		detWarnings    []string
 	)
 
 	if doc.Paths != nil {
@@ -223,7 +224,15 @@ func Suggest(ctx context.Context, opts Options) (*Result, error) {
 					continue
 				}
 
-				fields := buildValueFields(keyField, keyExpr, pathParams, respProps, reqProps)
+				fields, skippedOptional := buildValueFields(keyField, keyExpr, pathParams, respProps, reqProps)
+				if isOptionalKeyExpr(keyExpr, keyField, respProps, reqProps) {
+					detWarnings = append(detWarnings, fmt.Sprintf("%s %s (%s): key %s is not marked required in OpenAPI; event derivation fails when omitted",
+						method, pathTmpl, opID, keyExpr))
+				}
+				if len(skippedOptional) > 0 {
+					detWarnings = append(detWarnings, fmt.Sprintf("%s %s (%s): skipped optional properties [%s]; add to required or map manually if always present",
+						method, pathTmpl, opID, strings.Join(skippedOptional, ", ")))
+				}
 				valMap := make(map[string]any, len(fields))
 				for _, f := range fields {
 					valMap[f.Name] = f.Expr
@@ -283,6 +292,7 @@ func Suggest(ctx context.Context, opts Options) (*Result, error) {
 	}
 
 	if !opts.AI || len(candidates) == 0 {
+		res.Warnings = detWarnings
 		return res, nil
 	}
 
@@ -290,15 +300,18 @@ func Suggest(ctx context.Context, opts Options) (*Result, error) {
 	aiSuggestions, err := refineWithAI(ctx, opts, service, candidates)
 	if err != nil {
 		res.Warnings = append(res.Warnings, fmt.Sprintf("AI refinement unavailable, falling back to deterministic analyzer: %v", err))
+		res.Warnings = append(res.Warnings, detWarnings...)
 		return res, nil
 	}
 	aiYAML, err := applyToYAML(opts.Spec, generatedOpIDs, aiSuggestions)
 	if err != nil {
 		res.Warnings = append(res.Warnings, fmt.Sprintf("AI output YAML serialization failed, falling back to deterministic analyzer: %v", err))
+		res.Warnings = append(res.Warnings, detWarnings...)
 		return res, nil
 	}
 	if _, err := apispec.Load(service, aiYAML); err != nil {
 		res.Warnings = append(res.Warnings, fmt.Sprintf("AI suggestion failed apispec.Load safety rail (%v), falling back to deterministic analyzer", err))
+		res.Warnings = append(res.Warnings, detWarnings...)
 		return res, nil
 	}
 	res.YAML = aiYAML
@@ -597,7 +610,25 @@ func pickKeyExpr(pathTmpl string, pathParams []string, respProps, reqProps []pro
 	return "", ""
 }
 
-func buildValueFields(keyField, keyExpr string, pathParams []string, respProps, reqProps []propInfo) []ValueField {
+func isOptionalKeyExpr(keyExpr, keyField string, respProps, reqProps []propInfo) bool {
+	var props []propInfo
+	switch {
+	case strings.HasPrefix(keyExpr, "$.response.body."):
+		props = respProps
+	case strings.HasPrefix(keyExpr, "$.request.body."):
+		props = reqProps
+	default:
+		return false
+	}
+	for _, p := range props {
+		if p.Name == keyField {
+			return !p.Required
+		}
+	}
+	return false
+}
+
+func buildValueFields(keyField, keyExpr string, pathParams []string, respProps, reqProps []propInfo) ([]ValueField, []string) {
 	var fields []ValueField
 	seen := map[string]bool{}
 	add := func(name, expr string) {
@@ -619,30 +650,28 @@ func buildValueFields(keyField, keyExpr string, pathParams []string, respProps, 
 		add(param, "$.request.pathParams."+param)
 	}
 
-	// 3. Response body business properties (prefer required fields when the
-	// schema declares required; fall back to top-level properties when required
-	// is omitted on a legacy spec).
-	addSelectedProps(respProps, "$.response.body.", add)
-
-	// 4. Request body business properties not already covered by response body.
-	addSelectedProps(reqProps, "$.request.body.", add)
-
-	return fields
-}
-
-func addSelectedProps(props []propInfo, prefix string, add func(name, expr string)) {
-	hasRequired := false
-	for _, p := range props {
-		if p.Required {
-			hasRequired = true
-			break
+	// 3. Response and request body properties: auto-map only explicitly
+	// required properties so valid payloads omitting optional fields do not
+	// fail strict runtime event derivation.
+	var skipped []string
+	skippedSeen := map[string]bool{}
+	addRequiredProps := func(props []propInfo, prefix string) {
+		for _, p := range props {
+			if seen[p.Name] || IsSensitiveField(p.Name, nil) {
+				continue
+			}
+			if p.Required {
+				add(p.Name, prefix+p.Name)
+			} else if !skippedSeen[p.Name] {
+				skippedSeen[p.Name] = true
+				skipped = append(skipped, p.Name)
+			}
 		}
 	}
-	for _, p := range props {
-		if p.Required || !hasRequired {
-			add(p.Name, prefix+p.Name)
-		}
-	}
+	addRequiredProps(respProps, "$.response.body.")
+	addRequiredProps(reqProps, "$.request.body.")
+
+	return fields, skipped
 }
 
 // applyToYAML inserts generated operationIds and x-conduktor-event blocks into

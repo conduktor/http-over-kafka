@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strings"
 
 	"github.com/conduktor/http-over-kafka/internal/apispec"
 	"github.com/conduktor/http-over-kafka/internal/wire"
@@ -17,16 +18,43 @@ type passthroughInfo struct {
 	requestID string
 	caller    wire.Caller
 	op        *apispec.Operation
+	path      string
+	rawPath   string
 }
 
 var errPassthroughTimeout = errors.New("passthrough timeout")
 
+// joinUpstreamPath joins an upstream base URL path with an incoming request URL
+// path using the exact algorithm of bridge/upstream.go: trim only a literal
+// trailing "/" on the escaped base path, concatenate the incoming escaped path,
+// and derive Path by unescaping so Path and RawPath always agree.
+func joinUpstreamPath(upstream, in *url.URL) (path, rawPath string, err error) {
+	rawPath = strings.TrimSuffix(upstream.EscapedPath(), "/") + in.EscapedPath()
+	path, err = url.PathUnescape(rawPath)
+	if err != nil {
+		return "", "", err
+	}
+	return path, rawPath, nil
+}
+
 // passthrough proxies a read straight to B (D8): nothing touches Kafka. The
 // timeout bounds the whole exchange, body included.
 func (g *Gateway) passthrough(w http.ResponseWriter, r *http.Request, requestID string, svc *service, op *apispec.Operation, caller wire.Caller) {
+	path, rawPath, err := joinUpstreamPath(svc.Upstream, r.URL)
+	if err != nil {
+		writeProblem(w, requestID, http.StatusBadRequest, ProblemInvalidRequest, "Invalid request", "invalid URL path escaping")
+		return
+	}
 	ctx, cancel := context.WithTimeoutCause(r.Context(), g.cfg.Timeout, errPassthroughTimeout)
 	defer cancel()
-	svc.proxy.ServeHTTP(w, r.WithContext(context.WithValue(ctx, passthroughKey{}, passthroughInfo{requestID, caller, op})))
+	info := passthroughInfo{
+		requestID: requestID,
+		caller:    caller,
+		op:        op,
+		path:      path,
+		rawPath:   rawPath,
+	}
+	svc.proxy.ServeHTTP(w, r.WithContext(context.WithValue(ctx, passthroughKey{}, info)))
 }
 
 func infoOf(r *http.Request) passthroughInfo {
@@ -44,17 +72,17 @@ func (g *Gateway) newPassthrough(svc *service) http.Handler {
 		Transport: g.cfg.Transport,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			in := pr.In.URL
+			info := infoOf(pr.In)
 			// Path kept exactly as received, escaping included: no cleaning,
 			// no re-encoding, so "/orders/a%2Fb" stays one segment.
 			pr.Out.URL = &url.URL{
 				Scheme:   upstream.Scheme,
 				Host:     upstream.Host,
-				Path:     upstream.Path + in.Path,
-				RawPath:  upstream.EscapedPath() + in.EscapedPath(),
+				Path:     info.path,
+				RawPath:  info.rawPath,
 				RawQuery: svc.secrets.rawQuery(in.RawQuery),
 			}
 			pr.Out.Host = ""
-			info := infoOf(pr.In)
 			h := svc.secrets.requestHeaders(pr.In.Header).HTTP()
 			if info.op != nil {
 				alt, _ := svc.Credentials.Alternative(info.op) // satisfiable: checked in New

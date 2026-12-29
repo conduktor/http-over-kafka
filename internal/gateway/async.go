@@ -3,8 +3,10 @@ package gateway
 import (
 	"container/list"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -12,14 +14,37 @@ import (
 	"time"
 
 	"github.com/conduktor/http-over-kafka/internal/apispec"
+	"github.com/conduktor/http-over-kafka/internal/kafkaenv"
 	"github.com/conduktor/http-over-kafka/internal/wire"
+	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kgo"
 )
 
 const (
 	defaultAsyncCacheSize = 16384
 	defaultAsyncCacheTTL  = time.Hour
 	asyncRequestsPrefix   = "/_hok/requests/"
+
+	asyncStatusTopic      = "http.async-status"
+	typeAsyncStatus       = "async-status.v1"
+	signDomainAsyncStatus = "http-over-kafka/async-status/v1"
+	asyncCatchUpTimeout   = 30 * time.Second
 )
+
+func asyncStatusTopicDef() kafkaenv.Topic {
+	compact := "compact"
+	retention := "86400000"
+	maxBytes := strconv.Itoa(kafkaenv.MaxMessageBytes)
+	return kafkaenv.Topic{
+		Name:       asyncStatusTopic,
+		Partitions: 1,
+		Configs: map[string]*string{
+			"cleanup.policy":    &compact,
+			"retention.ms":      &retention,
+			"max.message.bytes": &maxBytes,
+		},
+	}
+}
 
 // AsyncStatus is the JSON body returned on 202 Accepted and by
 // GET /_hok/requests/{requestId}.
@@ -32,6 +57,14 @@ type AsyncStatus struct {
 	HTTPStatus  int          `json:"httpStatus,omitempty"`
 	Outcome     wire.Outcome `json:"outcome,omitempty"`
 	Fault       wire.Fault   `json:"fault,omitempty"`
+}
+
+type asyncStatusRecord struct {
+	V         int         `json:"v"`
+	CallerApp string      `json:"callerApp"`
+	Status    AsyncStatus `json:"status"`
+	UpdatedAt time.Time   `json:"updatedAt"`
+	Origin    string      `json:"origin,omitempty"`
 }
 
 type asyncEntry struct {
@@ -74,6 +107,9 @@ func (c *asyncCache) recordAccepted(callerApp string, st AsyncStatus, now time.T
 	c.pruneExpiredLocked(now)
 	if el, exists := c.byID[st.RequestID]; exists {
 		it := el.Value.(*asyncItem)
+		if it.entry.status.Status == "completed" {
+			return
+		}
 		it.entry = asyncEntry{callerApp: callerApp, status: st, evictAt: now.Add(c.ttl)}
 		c.lru.MoveToFront(el)
 		return
@@ -89,6 +125,48 @@ func (c *asyncCache) recordAccepted(callerApp string, st AsyncStatus, now time.T
 		entry: asyncEntry{callerApp: callerApp, status: st, evictAt: now.Add(c.ttl)},
 	})
 	c.byID[st.RequestID] = el
+}
+
+func (c *asyncCache) applyReplicated(ar asyncStatusRecord, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	updatedAt := ar.UpdatedAt
+	if updatedAt.IsZero() || updatedAt.After(now) {
+		updatedAt = now
+	}
+	evictAt := updatedAt.Add(c.ttl)
+	c.pruneExpiredLocked(now)
+
+	if el, exists := c.byID[ar.Status.RequestID]; exists {
+		it := el.Value.(*asyncItem)
+		// Never overwrite a "completed" status with an older "accepted" record.
+		if it.entry.status.Status == "completed" || ar.Status.Status == "accepted" {
+			return
+		}
+		if now.After(evictAt) {
+			c.removeElementLocked(el)
+			return
+		}
+		it.entry.callerApp = ar.CallerApp
+		it.entry.status = ar.Status
+		it.entry.evictAt = evictAt
+		c.lru.MoveToFront(el)
+		return
+	}
+
+	if now.After(evictAt) {
+		return
+	}
+	if c.lru.Len() >= c.maxSize {
+		if back := c.lru.Back(); back != nil {
+			c.removeElementLocked(back)
+		}
+	}
+	el := c.lru.PushFront(&asyncItem{
+		id:    ar.Status.RequestID,
+		entry: asyncEntry{callerApp: ar.CallerApp, status: ar.Status, evictAt: evictAt},
+	})
+	c.byID[ar.Status.RequestID] = el
 }
 
 func (c *asyncCache) delete(requestID string) {
@@ -109,17 +187,50 @@ func (c *asyncCache) serviceOf(requestID string) (string, bool) {
 	return el.Value.(*asyncItem).entry.status.Service, true
 }
 
-func (c *asyncCache) complete(resp wire.Response, now time.Time) bool {
+func (c *asyncCache) pendingServiceOf(requestID string, now time.Time) (string, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	el, ok := c.byID[resp.RequestID]
+	el, ok := c.byID[requestID]
 	if !ok {
-		return false
+		return "", false
 	}
 	it := el.Value.(*asyncItem)
 	if now.After(it.entry.evictAt) {
 		c.removeElementLocked(el)
-		return false
+		return "", false
+	}
+	if it.entry.status.Status != "accepted" {
+		return "", false
+	}
+	return it.entry.status.Service, true
+}
+
+func (c *asyncCache) hasAnyAccepted(now time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pruneExpiredLocked(now)
+	for el := c.lru.Front(); el != nil; el = el.Next() {
+		if el.Value.(*asyncItem).entry.status.Status == "accepted" {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *asyncCache) complete(resp wire.Response, now time.Time) (entry asyncEntry, transitioned bool, matched bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	el, ok := c.byID[resp.RequestID]
+	if !ok {
+		return asyncEntry{}, false, false
+	}
+	it := el.Value.(*asyncItem)
+	if now.After(it.entry.evictAt) {
+		c.removeElementLocked(el)
+		return asyncEntry{}, false, false
+	}
+	if it.entry.status.Status == "completed" {
+		return it.entry, false, true
 	}
 	it.entry.status.Status = "completed"
 	it.entry.status.HTTPStatus = resp.Status
@@ -127,7 +238,7 @@ func (c *asyncCache) complete(resp wire.Response, now time.Time) bool {
 	it.entry.status.Fault = resp.Fault
 	it.entry.evictAt = now.Add(c.ttl)
 	c.lru.MoveToFront(el)
-	return true
+	return it.entry, true, true
 }
 
 func (c *asyncCache) get(requestID string, now time.Time) (asyncEntry, bool) {
@@ -161,6 +272,334 @@ func (c *asyncCache) removeElementLocked(el *list.Element) {
 	delete(c.byID, it.id)
 }
 
+func (g *Gateway) encodeAsyncStatus(ar asyncStatusRecord) (*kgo.Record, error) {
+	value, err := json.Marshal(ar)
+	if err != nil {
+		return nil, err
+	}
+	sig := g.cfg.Signer.Sign(signDomainAsyncStatus, value)
+	return &kgo.Record{
+		Topic: asyncStatusTopic,
+		Key:   []byte(ar.Status.RequestID),
+		Value: value,
+		Headers: []kgo.RecordHeader{
+			{Key: wire.HeaderType, Value: []byte(typeAsyncStatus)},
+			{Key: wire.HeaderKeyID, Value: []byte(g.cfg.Signer.KeyID())},
+			{Key: wire.HeaderSig, Value: []byte(base64.StdEncoding.EncodeToString(sig))},
+		},
+	}, nil
+}
+
+func (g *Gateway) verifyAsyncStatusSignature(kid string, msg, sig []byte, service string) error {
+	selfErr := g.cfg.Signer.Self().Verify(kid, signDomainAsyncStatus, msg, sig)
+	if selfErr == nil {
+		return nil
+	}
+	if g.cfg.TrustedGatewayKeys.IsZero() {
+		return selfErr
+	}
+	if service == "" {
+		return g.cfg.TrustedGatewayKeys.AnyService().Verify(kid, signDomainAsyncStatus, msg, sig)
+	}
+	return g.cfg.TrustedGatewayKeys.ForService(service).Verify(kid, signDomainAsyncStatus, msg, sig)
+}
+
+func (g *Gateway) decodeAsyncStatus(rec *kgo.Record) (asyncStatusRecord, error) {
+	if rec.Topic != asyncStatusTopic {
+		return asyncStatusRecord{}, fmt.Errorf("unexpected topic %q", rec.Topic)
+	}
+	var kid, sigB64 string
+	for _, h := range rec.Headers {
+		switch h.Key {
+		case wire.HeaderKeyID:
+			kid = string(h.Value)
+		case wire.HeaderSig:
+			sigB64 = string(h.Value)
+		}
+	}
+	sig, err := base64.StdEncoding.DecodeString(sigB64)
+	if err != nil || len(sig) == 0 {
+		return asyncStatusRecord{}, errors.New("missing or malformed signature")
+	}
+	if err := g.verifyAsyncStatusSignature(kid, rec.Value, sig, ""); err != nil {
+		return asyncStatusRecord{}, err
+	}
+	var ar asyncStatusRecord
+	if err := json.Unmarshal(rec.Value, &ar); err != nil {
+		return asyncStatusRecord{}, err
+	}
+	if ar.V != 1 || ar.CallerApp == "" || ar.Status.RequestID == "" || ar.Status.Service == "" {
+		return asyncStatusRecord{}, errors.New("invalid async status payload")
+	}
+	if string(rec.Key) != ar.Status.RequestID {
+		return asyncStatusRecord{}, errors.New("record key does not match requestId")
+	}
+	if ar.Status.Status != "accepted" && ar.Status.Status != "completed" {
+		return asyncStatusRecord{}, fmt.Errorf("invalid async status %q", ar.Status.Status)
+	}
+	if err := g.verifyAsyncStatusSignature(kid, rec.Value, sig, ar.Status.Service); err != nil {
+		return asyncStatusRecord{}, err
+	}
+	return ar, nil
+}
+
+func (g *Gateway) applyAsyncStatusRecord(rec *kgo.Record, skipOrigin string, now time.Time) {
+	// Ignore status records belonging to other services sharing the Kafka
+	// cluster before verifying service-scoped keys; records claiming a service
+	// hosted by this gateway must pass full Ed25519 signature verification.
+	var peek struct {
+		Status struct {
+			Service string `json:"service"`
+		} `json:"status"`
+	}
+	if json.Unmarshal(rec.Value, &peek) == nil && peek.Status.Service != "" {
+		if _, serves := g.services[peek.Status.Service]; !serves {
+			return
+		}
+	}
+	ar, err := g.decodeAsyncStatus(rec)
+	if err != nil {
+		g.log.Error("async status record not authentic or invalid, dropped",
+			"key", string(rec.Key), "offset", rec.Offset, "err", err)
+		return
+	}
+	if skipOrigin != "" && ar.Origin == skipOrigin {
+		return
+	}
+	g.asyncStatuses.applyReplicated(ar, now)
+}
+
+func (g *Gateway) resetAsyncAppliedOffset() {
+	g.asyncProgressMu.Lock()
+	g.asyncAppliedOffset.Store(0)
+	g.asyncProgressMu.Unlock()
+}
+
+func (g *Gateway) setAsyncAppliedOffset(off int64) {
+	g.asyncProgressMu.Lock()
+	if off > g.asyncAppliedOffset.Load() {
+		g.asyncAppliedOffset.Store(off)
+		g.asyncProgressCond.Broadcast()
+	}
+	g.asyncProgressMu.Unlock()
+}
+
+func (g *Gateway) wakeAsyncWaiters() {
+	g.asyncProgressMu.Lock()
+	g.asyncProgressCond.Broadcast()
+	g.asyncProgressMu.Unlock()
+}
+
+func (g *Gateway) waitAsyncCatchUp(ctx context.Context) {
+	producer := g.producer.Load()
+	if producer == nil {
+		return
+	}
+	waitBound := min(g.cfg.Timeout, 2*time.Second)
+	wctx, cancel := context.WithTimeout(ctx, waitBound)
+	defer cancel()
+
+	ends, err := kadm.NewClient(producer).ListEndOffsets(wctx, asyncStatusTopic)
+	if err != nil {
+		return
+	}
+	o, ok := ends.Lookup(asyncStatusTopic, 0)
+	if !ok || o.Err != nil {
+		return
+	}
+	target := o.Offset
+	if g.asyncAppliedOffset.Load() >= target {
+		return
+	}
+
+	stopWake := context.AfterFunc(wctx, g.wakeAsyncWaiters)
+	defer stopWake()
+
+	g.asyncProgressMu.Lock()
+	for g.asyncAppliedOffset.Load() < target && wctx.Err() == nil && g.KafkaConnected() {
+		g.asyncProgressCond.Wait()
+	}
+	g.asyncProgressMu.Unlock()
+}
+
+func (g *Gateway) catchUpAsyncStatus(ctx context.Context, asyncConsumer *kgo.Client, startOffset, endOffset int64) error {
+	if startOffset >= endOffset {
+		g.setAsyncAppliedOffset(endOffset)
+		return nil
+	}
+	cctx, cancel := context.WithTimeout(ctx, asyncCatchUpTimeout)
+	defer cancel()
+
+	pos := startOffset
+	for pos < endOffset {
+		fs := asyncConsumer.PollFetches(cctx)
+		if err := cctx.Err(); err != nil {
+			return fmt.Errorf("async status catch-up at %d/%d: %w", pos, endOffset, err)
+		}
+		var fetchErr error
+		fs.EachError(func(_ string, _ int32, err error) {
+			if fetchErr == nil {
+				fetchErr = err
+			}
+		})
+		if fetchErr != nil {
+			return fmt.Errorf("async status catch-up fetch: %w", fetchErr)
+		}
+		now := time.Now()
+		fs.EachPartition(func(fp kgo.FetchTopicPartition) {
+			if fp.LogStartOffset > pos {
+				pos = fp.LogStartOffset
+			}
+			for _, rec := range fp.Records {
+				if !rec.Attrs.IsControl() {
+					g.applyAsyncStatusRecord(rec, "", now)
+				}
+				if rec.Offset+1 > pos {
+					pos = rec.Offset + 1
+				}
+			}
+		})
+	}
+	g.setAsyncAppliedOffset(max(pos, endOffset))
+	return nil
+}
+
+func (g *Gateway) scanReplyTopicForAsync(ctx context.Context, producer *kgo.Client, replyTopic string, startOffset, endOffset int64, runID string) error {
+	if startOffset >= endOffset || !g.asyncStatuses.hasAnyAccepted(time.Now()) {
+		return nil
+	}
+	sctx, cancel := context.WithTimeout(ctx, asyncCatchUpTimeout)
+	defer cancel()
+
+	scanner, err := kgo.NewClient(kafkaenv.ClientOpts(g.cfg.Brokers,
+		kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{
+			replyTopic: {0: kgo.NewOffset().At(startOffset)},
+		}),
+		kgo.FetchIsolationLevel(kgo.ReadCommitted()),
+		kgo.KeepControlRecords(),
+	)...)
+	if err != nil {
+		return err
+	}
+	defer scanner.Close()
+
+	var completedRecs []*kgo.Record
+	pos := startOffset
+	for pos < endOffset {
+		fs := scanner.PollFetches(sctx)
+		if err := sctx.Err(); err != nil {
+			return fmt.Errorf("reply history scan at %d/%d: %w", pos, endOffset, err)
+		}
+		var fetchErr error
+		fs.EachError(func(_ string, _ int32, err error) {
+			if fetchErr == nil {
+				fetchErr = err
+			}
+		})
+		if fetchErr != nil {
+			return fmt.Errorf("reply history scan fetch: %w", fetchErr)
+		}
+		now := time.Now()
+		fs.EachPartition(func(fp kgo.FetchTopicPartition) {
+			if fp.LogStartOffset > pos {
+				pos = fp.LogStartOffset
+			}
+			for _, rec := range fp.Records {
+				if rec.Offset+1 > pos {
+					pos = rec.Offset + 1
+				}
+				if rec.Offset >= endOffset || rec.Attrs.IsControl() {
+					continue
+				}
+				reqID := string(rec.Key)
+				svcName, pending := g.asyncStatuses.pendingServiceOf(reqID, now)
+				if !pending {
+					continue
+				}
+				resp, err := wire.DecodeResponseForService(rec, g.cfg.BridgeKeys, svcName)
+				if err != nil {
+					continue
+				}
+				entry, transitioned, _ := g.asyncStatuses.complete(resp, now)
+				if !transitioned {
+					continue
+				}
+				stRec, err := g.encodeAsyncStatus(asyncStatusRecord{
+					V:         1,
+					CallerApp: entry.callerApp,
+					Status:    entry.status,
+					UpdatedAt: now.UTC(),
+					Origin:    runID,
+				})
+				if err == nil {
+					completedRecs = append(completedRecs, stRec)
+				}
+			}
+		})
+	}
+
+	if len(completedRecs) > 0 {
+		if err := producer.ProduceSync(sctx, completedRecs...).FirstErr(); err != nil {
+			return fmt.Errorf("persist recovered async completions: %w", err)
+		}
+	}
+	return nil
+}
+
+func (g *Gateway) consumeAsyncStatus(ctx context.Context, asyncConsumer *kgo.Client, runID string) {
+	for {
+		fs := asyncConsumer.PollFetches(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		fs.EachError(func(t string, p int32, err error) {
+			g.log.Error("async status fetch", "topic", t, "partition", p, "err", err)
+		})
+		now := time.Now()
+		fs.EachPartition(func(fp kgo.FetchTopicPartition) {
+			if fp.Err != nil {
+				return
+			}
+			advanced := int64(-1)
+			if fp.LogStartOffset > g.asyncAppliedOffset.Load() {
+				advanced = fp.LogStartOffset
+			}
+			for _, rec := range fp.Records {
+				if !rec.Attrs.IsControl() {
+					g.applyAsyncStatusRecord(rec, runID, now)
+				}
+				if rec.Offset+1 > advanced {
+					advanced = rec.Offset + 1
+				}
+			}
+			if advanced > g.asyncAppliedOffset.Load() {
+				g.setAsyncAppliedOffset(advanced)
+			}
+		})
+	}
+}
+
+func (g *Gateway) publishAsyncStatus(producer *kgo.Client, entry asyncEntry, now time.Time, runID string) {
+	rec, err := g.encodeAsyncStatus(asyncStatusRecord{
+		V:         1,
+		CallerApp: entry.callerApp,
+		Status:    entry.status,
+		UpdatedAt: now.UTC(),
+		Origin:    runID,
+	})
+	if err != nil {
+		g.log.Error("async status encode failed", "requestId", entry.status.RequestID, "err", err)
+		return
+	}
+	pctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	producer.Produce(pctx, rec, func(_ *kgo.Record, err error) {
+		cancel()
+		if err != nil {
+			g.log.Warn("async status completion produce failed", "requestId", entry.status.RequestID, "err", err)
+		}
+	})
+}
+
 func (g *Gateway) mutateAsync(w http.ResponseWriter, r *http.Request, requestID string, svc *service, match apispec.Match, caller wire.Caller) {
 	start := time.Now()
 	log := g.log.With("requestId", requestID, "operation", match.Operation.ID)
@@ -172,7 +611,7 @@ func (g *Gateway) mutateAsync(w http.ResponseWriter, r *http.Request, requestID 
 		return
 	}
 
-	cmd, rec, ok := g.buildSignedCommand(w, r, requestID, svc, match, caller, start)
+	cmd, cmdRec, ok := g.buildSignedCommand(w, r, requestID, svc, match, caller, start)
 	if !ok {
 		return
 	}
@@ -184,18 +623,86 @@ func (g *Gateway) mutateAsync(w http.ResponseWriter, r *http.Request, requestID 
 		OperationID: match.Operation.ID,
 		ExpiresAt:   cmd.ExpiresAt.UTC().Format(time.RFC3339),
 	}
+	acceptedStatusRec, err := g.encodeAsyncStatus(asyncStatusRecord{
+		V:         1,
+		CallerApp: caller.Application,
+		Status:    st,
+		UpdatedAt: cmd.IssuedAt,
+		Origin:    g.currentRunID(),
+	})
+	if err != nil {
+		log.Error("async status encode failed", "err", err)
+		writeProblem(w, requestID, http.StatusServiceUnavailable, ProblemTransportUnavailable,
+			"Transport unavailable: the operation was not applied", "async status could not be encoded")
+		return
+	}
+
 	// Record before ProduceSync so a fast bridge reply on the reply topic
 	// cannot arrive before the status entry exists.
 	g.asyncStatuses.recordAccepted(caller.Application, st, start)
 
-	pctx, cancel := context.WithDeadline(r.Context(), cmd.Deadline)
-	err := producer.ProduceSync(pctx, rec).FirstErr()
-	cancel()
-	if err != nil {
-		g.asyncStatuses.delete(requestID)
-		log.Warn("async command produce failed", "err", err)
-		writeProblem(w, requestID, http.StatusServiceUnavailable, ProblemTransportUnavailable,
-			"Transport unavailable: the operation was not applied", "the command could not be published; it is safe to retry")
+	type asyncProduceOutcome struct {
+		cmdErr    error
+		statusErr error
+	}
+	deadline := cmd.Deadline
+	produced := make(chan asyncProduceOutcome, 1)
+	go func() {
+		pctx, cancel := context.WithDeadline(context.WithoutCancel(r.Context()), deadline)
+		defer cancel()
+		results := producer.ProduceSync(pctx, cmdRec, acceptedStatusRec)
+		var out asyncProduceOutcome
+		for _, pr := range results {
+			switch pr.Record {
+			case cmdRec:
+				out.cmdErr = pr.Err
+			case acceptedStatusRec:
+				out.statusErr = pr.Err
+			}
+		}
+		if out.cmdErr != nil {
+			g.asyncStatuses.delete(requestID)
+		} else if out.statusErr != nil {
+			// cmdRec committed (e.g. an already in-flight batch flushed when a
+			// paused broker resumed after deadline): persist the status record
+			// under a fresh context so sibling replicas and restarts see it.
+			sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
+			out.statusErr = producer.ProduceSync(sctx, acceptedStatusRec).FirstErr()
+			scancel()
+		}
+		produced <- out
+	}()
+
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	select {
+	case out := <-produced:
+		if out.cmdErr != nil {
+			log.Warn("async command produce failed", "err", out.cmdErr)
+			writeProblem(w, requestID, http.StatusServiceUnavailable, ProblemTransportUnavailable,
+				"Transport unavailable: the operation was not applied", "the command could not be published; it is safe to retry")
+			return
+		}
+		if out.statusErr != nil {
+			log.Warn("async status produce failed after command publish", "err", out.statusErr)
+			detail := fmt.Sprintf("async status could not be persisted; the operation may still be applied until %s", cmd.ExpiresAt.Format(time.RFC3339))
+			if cmd.IdempotencyKey != "" {
+				detail += "; retry with the same Idempotency-Key to get its outcome"
+			}
+			writeProblem(w, requestID, http.StatusGatewayTimeout, wire.ProblemTypeTimeout,
+				"Gateway timeout: the operation may still be applied", detail)
+			return
+		}
+	case <-timer.C:
+		detail := fmt.Sprintf("command submission did not complete within %s; the operation may still be applied until %s", g.cfg.Timeout, cmd.ExpiresAt.Format(time.RFC3339))
+		if cmd.IdempotencyKey != "" {
+			detail += "; retry with the same Idempotency-Key to get its outcome"
+		}
+		writeProblem(w, requestID, http.StatusGatewayTimeout, wire.ProblemTypeTimeout,
+			"Gateway timeout: the operation may still be applied", detail)
+		return
+	case <-r.Context().Done():
+		log.Info("caller left before async submission completed; the command may still be published")
 		return
 	}
 
@@ -232,7 +739,17 @@ func (g *Gateway) serveAsyncStatus(w http.ResponseWriter, r *http.Request, reque
 		writeProblem(w, requestID, http.StatusNotFound, ProblemNoOperation, "No such request", "async request not found")
 		return
 	}
+	if g.hasAsync && !g.Ready() {
+		w.Header().Set("Retry-After", "1")
+		writeProblem(w, requestID, http.StatusServiceUnavailable, ProblemTransportUnavailable,
+			"Transport unavailable", "async request status store is still restoring from Kafka")
+		return
+	}
 	entry, found := g.asyncStatuses.get(targetID, time.Now())
+	if !found && g.hasAsync {
+		g.waitAsyncCatchUp(r.Context())
+		entry, found = g.asyncStatuses.get(targetID, time.Now())
+	}
 	if !found || entry.callerApp != caller.Application {
 		writeProblem(w, requestID, http.StatusNotFound, ProblemNoOperation, "No such request", "async request not found")
 		return
