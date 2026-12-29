@@ -25,8 +25,32 @@ import (
 const (
 	ExtEvent     = "x-conduktor-event"
 	ExtRetrySafe = "x-conduktor-retry-safe"
+	ExtMode      = "x-conduktor-mode"
 	extPrefix    = "x-conduktor-"
 )
+
+// Mode controls how the gateway delivers a mutation operation.
+type Mode string
+
+const (
+	ModeSync    Mode = "sync"
+	ModeObserve Mode = "observe"
+	ModeAsync   Mode = "async"
+)
+
+// Valid reports whether m is one of the supported mutation delivery modes.
+func (m Mode) Valid() bool {
+	return m == ModeSync || m == ModeObserve || m == ModeAsync
+}
+
+// ParseMode parses a mutation delivery mode string ("sync", "observe", "async").
+func ParseMode(s string) (Mode, error) {
+	m := Mode(s)
+	if !m.Valid() {
+		return "", fmt.Errorf("mode %q: must be %q, %q, or %q", s, ModeSync, ModeObserve, ModeAsync)
+	}
+	return m, nil
+}
 
 var (
 	ErrNoOperation      = errors.New("no operation matches path")
@@ -39,6 +63,9 @@ type Operation struct {
 	ID           string
 	Method       string
 	PathTemplate string
+	// Mode is the mutation delivery mode (ModeSync by default; empty for
+	// non-mutations such as GET and HEAD).
+	Mode Mode
 	// RetrySafe is x-conduktor-retry-safe: the owner of B declares that
 	// executing this operation twice has the effect of executing it once.
 	RetrySafe bool
@@ -116,28 +143,69 @@ func (s *Service) Operations() []*Operation {
 	return out
 }
 
+// LoadOptions customizes OpenAPI loading when an operator overrides defaults
+// without editing the OpenAPI file.
+type LoadOptions struct {
+	// DefaultMode sets the default delivery mode for mutations that do not
+	// carry an explicit x-conduktor-mode in the document (at document root or
+	// operation level). Empty means ModeSync.
+	DefaultMode Mode
+}
+
 func LoadFile(service, path string) (*Service, error) {
+	return LoadFileWithOptions(service, path, LoadOptions{})
+}
+
+func LoadFileWithOptions(service, path string, opts LoadOptions) (*Service, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	return Load(service, data)
+	return LoadWithOptions(service, data, opts)
 }
 
-// Load parses and validates an OpenAPI 3.0 document. Anything ambiguous or
-// unsupported fails here, at startup, rather than per request.
+// Load parses and validates an OpenAPI 3.0 or 3.1 document. Anything ambiguous
+// or unsupported fails here, at startup, rather than per request.
 func Load(service string, data []byte) (*Service, error) {
+	return LoadWithOptions(service, data, LoadOptions{})
+}
+
+// LoadWithOptions parses and validates an OpenAPI 3.0 or 3.1 document with opts.
+func LoadWithOptions(service string, data []byte, opts LoadOptions) (*Service, error) {
 	if err := wire.ValidateName("service", service); err != nil {
 		return nil, err
 	}
+	defaultMode := ModeSync
+	if opts.DefaultMode != "" {
+		if !opts.DefaultMode.Valid() {
+			return nil, fmt.Errorf("%s: default mode %q: must be %q, %q, or %q", service, opts.DefaultMode, ModeSync, ModeObserve, ModeAsync)
+		}
+		defaultMode = opts.DefaultMode
+	}
+	normData, err := normalizeOpenAPI31(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s: normalize openapi 3.1: %w", service, err)
+	}
 	loader := openapi3.NewLoader()
 	loader.IsExternalRefsAllowed = false
-	doc, err := loader.LoadFromData(data)
+	doc, err := loader.LoadFromData(normData)
 	if err != nil {
 		return nil, fmt.Errorf("%s: load: %w", service, err)
 	}
 	if err := doc.Validate(context.Background()); err != nil {
 		return nil, fmt.Errorf("%s: validate: %w", service, err)
+	}
+	for name := range doc.Extensions {
+		if strings.HasPrefix(name, extPrefix) && name != ExtMode {
+			return nil, fmt.Errorf("%s: unknown extension %q", service, name)
+		}
+	}
+	if v, ok := doc.Extensions[ExtMode]; ok {
+		m, err := parseModeExt(v)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %s: %w", service, ExtMode, err)
+		}
+		defaultMode = m
 	}
 	s := &Service{name: service, byID: map[string]*Operation{}}
 	if s.schemes, s.secrets, err = loadSecurity(doc); err != nil {
@@ -162,7 +230,7 @@ func Load(service string, data []byte) (*Service, error) {
 		shapes[shape] = tmpl
 		r := route{template: tmpl, segs: segs, ops: map[string]*Operation{}}
 		for method, o := range item.Operations() {
-			op, err := buildOperation(service, method, tmpl, segs, o)
+			op, err := buildOperation(service, method, tmpl, segs, o, defaultMode)
 			if err != nil {
 				return nil, fmt.Errorf("%s: %s %s: %w", service, method, tmpl, err)
 			}
@@ -227,15 +295,28 @@ func shapeOf(segs []segment) string {
 	return b.String()
 }
 
-func buildOperation(service, method, tmpl string, segs []segment, o *openapi3.Operation) (*Operation, error) {
+func buildOperation(service, method, tmpl string, segs []segment, o *openapi3.Operation, defaultMode Mode) (*Operation, error) {
 	op := &Operation{Service: service, ID: o.OperationID, Method: method, PathTemplate: tmpl}
-	if op.Transported() && op.ID == "" {
-		return nil, errors.New("operationId is required on mutations: it names commands and results")
+	if op.Transported() {
+		op.Mode = defaultMode
+		if op.ID == "" {
+			return nil, errors.New("operationId is required on mutations: it names commands and results")
+		}
 	}
 	for name := range o.Extensions {
-		if strings.HasPrefix(name, extPrefix) && name != ExtEvent && name != ExtRetrySafe {
+		if strings.HasPrefix(name, extPrefix) && name != ExtEvent && name != ExtRetrySafe && name != ExtMode {
 			return nil, fmt.Errorf("unknown extension %q", name)
 		}
+	}
+	if v, ok := o.Extensions[ExtMode]; ok {
+		if !op.Transported() {
+			return nil, fmt.Errorf("%s on %s: only mutations have a delivery mode", ExtMode, method)
+		}
+		m, err := parseModeExt(v)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", ExtMode, err)
+		}
+		op.Mode = m
 	}
 	if v, ok := o.Extensions[ExtRetrySafe]; ok {
 		b, isBool := v.(bool)
@@ -255,6 +336,14 @@ func buildOperation(service, method, tmpl string, segs []segment, o *openapi3.Op
 		op.Event = ev
 	}
 	return op, nil
+}
+
+func parseModeExt(v any) (Mode, error) {
+	s, ok := v.(string)
+	if !ok {
+		return "", fmt.Errorf("must be a string (%q, %q, or %q)", ModeSync, ModeObserve, ModeAsync)
+	}
+	return ParseMode(s)
 }
 
 var (

@@ -566,3 +566,85 @@ func TestD10OnlyTheRightRoleCanSign(t *testing.T) {
 		t.Fatalf("audit marks genuine command: %v", err)
 	}
 }
+
+func TestObservedResultD10Separation(t *testing.T) {
+	gw, gwKeys := roleKeys(t, identity.RoleGateway, "gw-obs")
+	br, brKeys := roleKeys(t, identity.RoleBridge, "br-obs")
+	_, otherGwKeys := roleKeys(t, identity.RoleGateway, "gw-obs")
+
+	cmd := validCommand()
+	resp := wire.Response{V: wire.Version, RequestID: cmd.RequestID, Status: 201, Body: wire.NewBody([]byte(`{"id":"o1"}`))}
+	res, err := wire.NewResult(cmd, resp, t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	obsRec, err := wire.EncodeObservedResult(res, gw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if obsRec.Topic != "http.results.orders" || string(obsRec.Key) != cmd.DedupKey() {
+		t.Fatalf("topic/key: %s %s", obsRec.Topic, obsRec.Key)
+	}
+	got, err := wire.DecodeObservedResult(obsRec, gwKeys)
+	if err != nil || got.Command.RequestID != cmd.RequestID || got.Outcome != wire.OutcomeSucceeded {
+		t.Fatalf("DecodeObservedResult: %v %+v", err, got)
+	}
+
+	// Role & type separation (D10):
+	// 1. Bridge key cannot sign an ObservedResult; gateway key still cannot sign a Result.
+	if _, err := wire.EncodeObservedResult(res, br); err == nil {
+		t.Error("bridge signed an observed-result.v1")
+	}
+	if _, err := wire.EncodeResult(res, gw); err == nil {
+		t.Error("gateway signed a result.v1")
+	}
+
+	// 2. An ObservedResult never verifies as a bridge Result (under either keyring).
+	if _, err := wire.DecodeResult(obsRec, brKeys); !errors.Is(err, wire.ErrNotAuthentic) {
+		t.Errorf("observed result decoded as bridge result (brKeys): %v", err)
+	}
+	if _, err := wire.DecodeResult(obsRec, gwKeys); !errors.Is(err, wire.ErrNotAuthentic) {
+		t.Errorf("observed result decoded as bridge result (gwKeys): %v", err)
+	}
+
+	// 3. A bridge Result never verifies as an ObservedResult.
+	brRec, err := wire.EncodeResult(res, br)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wire.DecodeObservedResult(brRec, gwKeys); !errors.Is(err, wire.ErrNotAuthentic) {
+		t.Errorf("bridge result decoded as observed result: %v", err)
+	}
+	if _, err := wire.DecodeObservedResult(brRec, brKeys); !errors.Is(err, wire.ErrNotAuthentic) {
+		t.Errorf("bridge result decoded as observed result with bridge keys: %v", err)
+	}
+
+	// 4. Wrong signature domain under the same gateway key fails verification.
+	wrongDomain := clone(obsRec)
+	setHeader(wrongDomain, wire.HeaderSig, base64.StdEncoding.EncodeToString(gw.Sign(wire.SignDomainCommand, wrongDomain.Value)))
+	if _, err := wire.DecodeObservedResult(wrongDomain, gwKeys); !errors.Is(err, wire.ErrNotAuthentic) {
+		t.Errorf("command-domain signature accepted as observed result: %v", err)
+	}
+
+	// 5. Impostor key, zero keys, altered payload, and foreign service topic all fail.
+	if _, err := wire.DecodeObservedResult(obsRec, otherGwKeys); !errors.Is(err, wire.ErrNotAuthentic) {
+		t.Errorf("impostor gateway key accepted: %v", err)
+	}
+	if _, err := wire.DecodeObservedResult(obsRec, identity.TrustedKeys{}); !errors.Is(err, wire.ErrNotAuthentic) {
+		t.Errorf("zero keys accepted: %v", err)
+	}
+	altered := clone(obsRec)
+	altered.Value = bytes.Replace(altered.Value, []byte(`"c1"`), []byte(`"mallory"`), 1)
+	if _, err := wire.DecodeObservedResult(altered, gwKeys); !errors.Is(err, wire.ErrNotAuthentic) {
+		t.Errorf("altered observed result accepted: %v", err)
+	}
+	if _, err := wire.DecodeObservedResultUnverified(altered); err != nil {
+		t.Errorf("unverified reader should still decode altered record: %v", err)
+	}
+	moved := clone(obsRec)
+	moved.Topic = wire.ResultTopic("payments")
+	if _, err := wire.DecodeObservedResult(moved, gwKeys); !errors.Is(err, wire.ErrNotAuthentic) {
+		t.Errorf("observed result on foreign topic accepted: %v", err)
+	}
+}

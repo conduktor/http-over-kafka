@@ -4,6 +4,10 @@
 //	HOK_SERVICE              required, e.g. orders
 //	HOK_TRUSTED_BRIDGE_KEYS  required: only Results signed by the bridge are
 //	                        derived from (D10); no keys, no start
+//	HOK_TRUSTED_GATEWAY_KEYS optional: authenticates ObservedResults for
+//	                        operations declared x-conduktor-mode: observe
+//	HOK_DEFAULT_MODE         optional: sync|observe|async default mode when
+//	                        x-conduktor-mode is unset in the OpenAPI file
 //	HOK_DERIVER_INSTANCE     required, stable across restarts (it names the
 //	                        transactional id: see events.TransactionalID)
 //	HOK_SPEC_DIR             optional, reads <dir>/<service>.openapi.yaml;
@@ -23,6 +27,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -51,7 +56,19 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	svc, err := loadSpec(os.Getenv("HOK_SERVICE"), os.Getenv("HOK_SPEC_DIR"))
+	var gatewayKeys identity.TrustedKeys
+	if os.Getenv(identity.TrustedKeysEnv(identity.RoleGateway)) != "" {
+		if gatewayKeys, err = identity.TrustedKeysFromEnv(identity.RoleGateway); err != nil {
+			return err
+		}
+	}
+	var defaultMode apispec.Mode
+	if v := strings.TrimSpace(os.Getenv("HOK_DEFAULT_MODE")); v != "" {
+		if defaultMode, err = apispec.ParseMode(v); err != nil {
+			return fmt.Errorf("HOK_DEFAULT_MODE: %w", err)
+		}
+	}
+	svc, err := loadSpec(os.Getenv("HOK_SERVICE"), os.Getenv("HOK_SPEC_DIR"), apispec.LoadOptions{DefaultMode: defaultMode})
 	if err != nil {
 		return err
 	}
@@ -82,23 +99,23 @@ func run() error {
 		}
 	}
 	d, err := events.New(events.Config{Brokers: brokers, Service: svc, Instance: os.Getenv("HOK_DERIVER_INSTANCE"),
-		BridgeKeys: bridgeKeys, SessionTimeout: session, DedupWindow: window})
+		BridgeKeys: bridgeKeys, GatewayKeys: gatewayKeys, SessionTimeout: session, DedupWindow: window})
 	if err != nil {
 		return err
 	}
 	return d.Run(ctx)
 }
 
-func loadSpec(service, dir string) (*apispec.Service, error) {
+func loadSpec(service, dir string, opts apispec.LoadOptions) (*apispec.Service, error) {
 	if dir != "" {
-		return apispec.LoadFile(service, filepath.Join(dir, service+".openapi.yaml"))
+		return apispec.LoadFileWithOptions(service, filepath.Join(dir, service+".openapi.yaml"), opts)
 	}
 	embedded := map[string][]byte{"orders": api.Orders, "payments": api.Payments}
 	data, ok := embedded[service]
 	if !ok {
 		return nil, fmt.Errorf("HOK_SERVICE %q: no embedded spec, set HOK_SPEC_DIR", service)
 	}
-	return apispec.Load(service, data)
+	return apispec.LoadWithOptions(service, data, opts)
 }
 
 func provision(ctx context.Context, brokers []string, topics []kafkaenv.Topic) error {

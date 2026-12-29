@@ -56,11 +56,16 @@ func (g *Gateway) newPassthrough(svc *service) http.Handler {
 			pr.Out.Host = ""
 			info := infoOf(pr.In)
 			h := svc.secrets.requestHeaders(pr.In.Header).HTTP()
-			alt, _ := svc.Credentials.Alternative(info.op) // satisfiable: checked in New
-			pr.Out.URL.RawQuery = svc.Credentials.Inject(svc.Spec, alt, h, pr.Out.URL.RawQuery)
+			if info.op != nil {
+				alt, _ := svc.Credentials.Alternative(info.op) // satisfiable: checked in New
+				pr.Out.URL.RawQuery = svc.Credentials.Inject(svc.Spec, alt, h, pr.Out.URL.RawQuery)
+			}
 			h.Set(wire.CallerApplicationHeader, info.caller.Application)
 			h.Set(wire.CallerInstanceHeader, info.caller.Instance)
 			h.Set(wire.RequestIDHeader, info.requestID)
+			if tp := pr.In.Header.Get("traceparent"); tp != "" {
+				h.Set("Traceparent", tp)
+			}
 			pr.Out.Header = h
 		},
 		ModifyResponse: func(resp *http.Response) error {

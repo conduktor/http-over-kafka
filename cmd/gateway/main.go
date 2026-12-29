@@ -10,6 +10,8 @@
 //	HOK_UPSTREAM_CREDENTIALS  service.scheme=value,...  B's own credential for
 //	                     passthrough operations whose contract requires one (D12)
 //	HOK_SPEC_DIR          optional: <dir>/<name>.openapi.yaml; else the embedded demo specs
+//	HOK_DEFAULT_MODE      optional: sync|observe|async default mode when x-conduktor-mode is unset
+//	HOK_PASSTHROUGH_UNDECLARED  optional: true|false to proxy undeclared paths/methods directly to B
 //	HOK_JWT_ISSUER, HOK_JWT_AUDIENCE, HOK_JWT_KEYS (kid:base64 Ed25519 public key,...)
 //	HOK_REQUEST_TIMEOUT   caller wait before 504 (default 10s)
 //	HOK_COMMAND_TTL       how long a command may still run after issue (default 5m)
@@ -147,6 +149,22 @@ func config(logger *slog.Logger) (gateway.Config, error) {
 	}
 	partitions, err := strconv.ParseInt(envOr("HOK_PARTITIONS", "6"), 10, 32)
 	errs = append(errs, err)
+	var defaultMode apispec.Mode
+	if v := strings.TrimSpace(os.Getenv("HOK_DEFAULT_MODE")); v != "" {
+		defaultMode, err = apispec.ParseMode(v)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("HOK_DEFAULT_MODE: %w", err))
+		}
+	}
+	var passthroughUndeclared bool
+	switch v := strings.TrimSpace(os.Getenv("HOK_PASSTHROUGH_UNDECLARED")); v {
+	case "", "false":
+		passthroughUndeclared = false
+	case "true":
+		passthroughUndeclared = true
+	default:
+		errs = append(errs, fmt.Errorf("HOK_PASSTHROUGH_UNDECLARED %q: want true or false", v))
+	}
 	cfg := gateway.Config{
 		Instance: need("HOK_GATEWAY_INSTANCE"),
 		Auth: &gateway.Authenticator{
@@ -160,15 +178,17 @@ func config(logger *slog.Logger) (gateway.Config, error) {
 		Partitions: int32(partitions),
 		Logger:     logger,
 	}
+	loadOpts := apispec.LoadOptions{DefaultMode: defaultMode}
 	for entry := range strings.SplitSeq(need("HOK_SERVICES"), ",") {
 		if entry == "" {
 			continue
 		}
-		svc, err := service(strings.TrimSpace(entry))
+		svc, err := service(strings.TrimSpace(entry), loadOpts)
 		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
+		svc.PassthroughUndeclared = passthroughUndeclared
 		svc.Credentials, err = apispec.ParseCredentials(svc.Spec.Name(), os.Getenv("HOK_UPSTREAM_CREDENTIALS"))
 		errs = append(errs, err)
 		cfg.Services = append(cfg.Services, svc)
@@ -176,7 +196,7 @@ func config(logger *slog.Logger) (gateway.Config, error) {
 	return cfg, errors.Join(errs...)
 }
 
-func service(entry string) (gateway.Service, error) {
+func service(entry string, opts apispec.LoadOptions) (gateway.Service, error) {
 	name, upstream, ok := strings.Cut(entry, "=")
 	if !ok {
 		return gateway.Service{}, fmt.Errorf("HOK_SERVICES entry %q: want name=url", entry)
@@ -187,9 +207,9 @@ func service(entry string) (gateway.Service, error) {
 	}
 	var spec *apispec.Service
 	if dir := os.Getenv("HOK_SPEC_DIR"); dir != "" {
-		spec, err = apispec.LoadFile(name, filepath.Join(dir, name+".openapi.yaml"))
+		spec, err = apispec.LoadFileWithOptions(name, filepath.Join(dir, name+".openapi.yaml"), opts)
 	} else if data, ok := embeddedSpecs[name]; ok {
-		spec, err = apispec.Load(name, data)
+		spec, err = apispec.LoadWithOptions(name, data, opts)
 	} else {
 		err = fmt.Errorf("no embedded spec for %q; set HOK_SPEC_DIR", name)
 	}
