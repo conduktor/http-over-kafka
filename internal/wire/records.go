@@ -22,15 +22,17 @@ const (
 	HeaderKeyID = "hok-kid"
 	HeaderSig   = "hok-sig"
 
-	TypeCommand  = "command.v1"
-	TypeResponse = "response.v1"
-	TypeResult   = "result.v1"
+	TypeCommand        = "command.v1"
+	TypeResponse       = "response.v1"
+	TypeResult         = "result.v1"
+	TypeObservedResult = "observed-result.v1"
 
 	// Signature domains: a signature made for one record type never verifies
 	// as another, even under the same key.
-	SignDomainCommand  = "http-over-kafka/command/v1"
-	SignDomainResponse = "http-over-kafka/response/v1"
-	SignDomainResult   = "http-over-kafka/result/v1"
+	SignDomainCommand        = "http-over-kafka/command/v1"
+	SignDomainResponse       = "http-over-kafka/response/v1"
+	SignDomainResult         = "http-over-kafka/result/v1"
+	SignDomainObservedResult = "http-over-kafka/observed-result/v1"
 )
 
 // signing maps a record type to its signature domain and the only role
@@ -39,9 +41,10 @@ var signing = map[string]struct {
 	domain string
 	role   identity.Role
 }{
-	TypeCommand:  {SignDomainCommand, identity.RoleGateway},
-	TypeResponse: {SignDomainResponse, identity.RoleBridge},
-	TypeResult:   {SignDomainResult, identity.RoleBridge},
+	TypeCommand:        {SignDomainCommand, identity.RoleGateway},
+	TypeResponse:       {SignDomainResponse, identity.RoleBridge},
+	TypeResult:         {SignDomainResult, identity.RoleBridge},
+	TypeObservedResult: {SignDomainObservedResult, identity.RoleGateway},
 }
 
 func signedRecord(typ, topic string, key, value []byte, s *identity.Signer) (*kgo.Record, error) {
@@ -266,6 +269,55 @@ func DecodeResult(rec *kgo.Record, bridge identity.TrustedKeys) (Result, error) 
 		return Result{}, fmt.Errorf("%w: result for %q found on topic %q", ErrNotAuthentic, r.Command.Service, rec.Topic)
 	}
 	return r, nil
+}
+
+// EncodeObservedResult signs an observed result captured by the gateway in
+// observe mode; s must be a gateway signer. A gateway key can never sign
+// TypeResult (D10): observed outcomes carry their own type and signature
+// domain so consumers only accept them for operations declared observe.
+func EncodeObservedResult(res Result, s *identity.Signer) (*kgo.Record, error) {
+	if err := res.Validate(); err != nil {
+		return nil, err
+	}
+	value, err := marshal(res)
+	if err != nil {
+		return nil, err
+	}
+	return signedRecord(TypeObservedResult, ResultTopic(res.Command.Service), []byte(res.Command.DedupKey()), value, s)
+}
+
+// DecodeObservedResult authenticates rec against gateway keys, then decodes
+// it. It also rejects an observed result copied to another service's result
+// topic.
+func DecodeObservedResult(rec *kgo.Record, gatewayKeys identity.TrustedKeys) (Result, error) {
+	if h := header(rec, HeaderType); h != TypeObservedResult {
+		return Result{}, fmt.Errorf("%w: record type %q, want %q", ErrNotAuthentic, h, TypeObservedResult)
+	}
+	if err := VerifySignature(rec, gatewayKeys); err != nil {
+		return Result{}, err
+	}
+	r, err := DecodeObservedResultUnverified(rec)
+	if err != nil {
+		return Result{}, err
+	}
+	if rec.Topic != ResultTopic(r.Command.Service) {
+		return Result{}, fmt.Errorf("%w: result for %q found on topic %q", ErrNotAuthentic, r.Command.Service, rec.Topic)
+	}
+	return r, nil
+}
+
+// DecodeObservedResultUnverified is for readers that report authenticity
+// instead of enforcing it (audit, failure details). Never derive anything from
+// its output.
+func DecodeObservedResultUnverified(rec *kgo.Record) (Result, error) {
+	var r Result
+	if h := header(rec, HeaderType); h != TypeObservedResult {
+		return r, fmt.Errorf("record type %q, want %q", h, TypeObservedResult)
+	}
+	if err := json.Unmarshal(rec.Value, &r); err != nil {
+		return Result{}, err
+	}
+	return r, r.Validate()
 }
 
 // DecodeResultUnverified is for readers that report authenticity instead of

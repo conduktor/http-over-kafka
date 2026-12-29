@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cmd: [gateway, bridge, deriver, audit, orders, payments, playground]
+        cmd: [gateway, bridge, deriver, audit, orders, payments, playground, hok]
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4

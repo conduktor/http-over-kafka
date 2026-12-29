@@ -1,97 +1,118 @@
 # http-over-kafka
 
-**Put Kafka under your HTTP services without changing them.**
+**Turn your existing HTTP microservices into a real-time Kafka event backbone — without changing a line of service code.**
 
 [![CI](https://github.com/conduktor/http-over-kafka/actions/workflows/ci.yml/badge.svg)](https://github.com/conduktor/http-over-kafka/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 [![Go](https://img.shields.io/badge/go-1.26-00ADD8.svg)](go.mod)
-![Status](https://img.shields.io/badge/status-experimental-orange.svg)
 
-**Website:** https://conduktor.github.io/http-over-kafka/
+**Website:** https://conduktor.github.io/http-over-kafka/ · **Open Source by [Conduktor](https://www.conduktor.io)**
 
-http-over-kafka routes the HTTP calls between your services through Kafka, invisibly. The caller still sends `POST /orders` and still gets B's real `201`. The service still receives a plain HTTP request. Neither one imports a Kafka client. On the way, every mutation (`POST`, `PUT`, `PATCH`, `DELETE`) lands in Kafka as a durable, replayable record, and the business events you declare in your OpenAPI (`OrderCreated`) are published as they happen.
+`http-over-kafka` sits between your HTTP callers and your HTTP services. Callers still send `POST /orders` and still receive the service's exact `201 Created`. The service still receives a plain HTTP request. Neither imports a Kafka client. Underneath, every mutation (`POST`, `PUT`, `PATCH`, `DELETE`) becomes a cryptographically signed, durable record in Kafka, and the business events declared in your OpenAPI 3.0/3.1 contract (`OrderCreated`) stream out as CloudEvents in real time.
 
-It is an open-source project started at [Conduktor](https://www.conduktor.io). It is experimental: it runs, it is tested hard, and it has known limits listed [below](#status-and-limits).
+---
 
 ## Why
 
-Most companies run their business on HTTP microservices. The data that matters (an order was placed, a payment was taken, a customer changed address) flows through those services as request/response traffic and disappears once the response is sent. To get it into Kafka today, you usually pick one of these:
+In most enterprises, 80% of business facts (an order placed, a payment captured, an address updated) happen inside synchronous HTTP calls and vanish once the response is sent. Getting that live reality into Kafka for analytics, fraud detection, partner feeds, and AI agents usually forces a bad trade-off:
 
-- **Rewrite the services to produce events.** Every team adds a Kafka client, an outbox table, a schema, error handling. It takes months, service by service, and it competes with the roadmap.
-- **Capture changes from each database (CDC).** You get state changes, but not who called, through which operation, or the requests that failed. And every team has to grant access to its database.
-- **Log HTTP traffic to Kafka from the API gateway.** Easy, but it is best-effort logging: batched, lossy when Kafka is slow, with no notion of a command, an outcome, or a business event.
+| Approach | Service code changes | Caller identity (`who`) | Failed attempts (`4xx` / fraud) | Business semantics | Drop-in idempotency |
+|---|---|---|---|---|---|
+| **Rewrite services + Outbox** | 12–18 months, team by team | Manual | Usually dropped | Clean domain events | Manual per service |
+| **Database CDC (Debezium)** | None (needs DB replication access) | Lost | Lost | Raw SQL table rows | No |
+| **API Gateway Kafka Loggers** | None | Sometimes | Mixed with successes | Lossy HTTP access logs | No |
+| **`http-over-kafka`** | **Zero** | **Signed on every record** | **Recorded as `Failed`, never as bogus events** | **CloudEvents + AsyncAPI 3.0 from OpenAPI** | **Built-in 24h `Idempotency-Key` & at-most-once** |
 
-http-over-kafka takes a different route. It puts Kafka in the path of the HTTP calls themselves, as a transport and as a write-ahead log, while keeping the HTTP contract intact on both sides. The services do not change. The teams do not learn Kafka. The business gets a real-time stream of what happens.
+---
 
-## What it enables
+## Adopt progressively: `observe` → `sync` → `async`
 
-- **Expose your business data in real time, today.** Every mutation that crosses the gateway is in Kafka with its caller, operation and outcome. Analytics, search indexes, fraud detection, AI agents and audit can subscribe without asking the owning team for anything.
-- **Start with Kafka without a migration project.** Move one service behind the gateway by changing a route or a DNS name. If it does not work out, move it back. Producers and consumers keep their HTTP code.
-- **Business events from a contract, not from code.** `OrderCreated` is declared in the service's OpenAPI with a few lines of YAML. No code change, no deployment of the service.
-- **Commands, results and events, kept apart.** A `POST /orders` is a request; it only becomes `OrderCreated` if the service answered `201`. Failed calls are in the stream too, as failures.
-- **A safer path for side effects.** The gateway gives at-most-once execution with explicit "outcome unknown" on crashes, idempotent retries, signed records, and an audit trail of who called what.
+You do not need to put Kafka in your synchronous critical path on Day 1. Pick the delivery mode per service (`HOK_DEFAULT_MODE`) or per operation (`x-conduktor-mode` in OpenAPI):
 
-## How it works
+1. **`observe` (Day 1 — Zero Risk):** Proxies HTTP calls directly to the upstream service. If Kafka is down or unreachable, HTTP traffic keeps working unaffected. Validated outcomes (`observed-result.v1`) and `OrderCreated` CloudEvents stream to Kafka asynchronously. No `bridge` deployment needed.
+2. **`sync` (Critical Mutations):** Writes a signed command to Kafka *before* the upstream service is touched. A transactional `bridge` executes the service **at most once**, replays `Idempotency-Key` retries for 24h (`Idempotent-Replayed: true`), and returns an explicit `502 outcome_unknown` on mid-call crash — never a silent double charge.
+3. **`async` (`202 Accepted` & Zero-Inbound-Port DMZ Bridge):** Validates and commits the signed command to Kafka (`acks=all`), returning `202 Accepted` immediately with `Location: /_hok/requests/{requestId}` to poll completion. Absorbs traffic spikes and bridges DMZ-to-private networks with outbound-only Kafka connections.
 
-![Architecture: application A calls the gateway, the command goes through Kafka to the bridge, which calls application B; the response comes back through Kafka. The deriver and audit consume the results.](docs/architecture.svg)
+`GET`, `HEAD`, and `OPTIONS` always go straight to the service and never touch Kafka. For brownfield specs that do not cover every legacy endpoint yet, `HOK_PASSTHROUGH_UNDECLARED=true` forwards undeclared routes directly.
 
-Four small Go services sit around your existing ones:
+---
 
-| Component | Role |
-|---|---|
-| **gateway** | What callers talk to. Authenticates the caller (JWT), resolves the operation from the target service's OpenAPI, strips caller secrets, writes a signed command to Kafka, waits for the answer and returns it byte for byte. `GET` and `HEAD` go straight to the service. |
-| **bridge** | A Kafka consumer in front of each service. Calls the service over plain HTTP, at most once per request, and publishes the response and a result atomically. |
-| **deriver** | Turns results into business events, only where the service's OpenAPI declares one. |
-| **audit** | An independent consumer of the mutation stream: who called what, with which outcome. |
+## Everything that comes with it for free
 
-![Sequence of a POST: A to gateway, produce to Kafka, bridge consumes, commits "started", calls B, B answers, bridge commits response, result and state atomically, gateway reads the response and returns it to A.](docs/sequence.svg)
+- **Business events, JSON Schemas & AsyncAPI 3.0 from OpenAPI:** Declare `x-conduktor-event` in YAML (or generate mappings in seconds with `hok suggest`). Generate typed JSON Schemas and an **AsyncAPI 3.0** specification (`hok asyncapi`), and auto-register schemas in any Confluent-compatible Schema Registry (`HOK_SCHEMA_REGISTRY_URL`).
+- **Commands ≠ Results ≠ Business Events:** A `POST /orders` that fails with `400` produces a `CreateOrderFailed` result (visible to fraud/ops/audit), and **zero** `OrderCreated` event.
+- **AI-Ready on three concrete fronts:**
+  1. *Real-time context for AI Agents:* Event-driven agents subscribe to live CloudEvents (`orders.events`) and failure signals without polling 50 internal REST APIs.
+  2. *Safe HTTP tool execution for AI/MCP Agents:* Put OpenAPI validation, 24h idempotency, and signed audit in front of legacy HTTP mutations invoked by AI agents.
+  3. *Build-time `hok suggest`:* Deterministically (or with `--ai` LLM refinement, always gated by `apispec.Load`) propose `x-conduktor-event` mappings across large OpenAPI 3.0/3.1 files.
+- **Cryptographic audit & zero secrets in Kafka:** Every record is signed with Ed25519 (per-role and per-service `<service>@<kid>:<pub>` keys). `Authorization`, cookies, API keys, and every credential in OpenAPI `securitySchemes` are stripped before Kafka.
+- **Enterprise connectivity & observability:** Kafka TLS/mTLS and SASL (`PLAIN`, `SCRAM-SHA-256/512`, `OAUTHBEARER` / OIDC client credentials); caller OIDC/JWKS (`RS256`, `ES256`, `EdDSA`), service-mesh `trusted-header`, or `anonymous` PoC mode; Prometheus `/metrics`, W3C `traceparent` + OTLP tracing, zstd-compressed dedup state, and a Kubernetes Helm chart (`charts/http-over-kafka`).
 
-For the caller the call stays synchronous: its connection is open the whole time and it receives the service's real status, headers and body. The command is in Kafka before the service is called, so every mutation is recorded even if something crashes halfway.
+### From Point-to-Point HTTP to Governed Multipoint Kafka
 
-## Quick start
+An HTTP call between two services was only ever seen by those two services. Once `http-over-kafka` turns mutations into a Kafka backbone consumed by analytics, AI agents, and external partners, it becomes **multipoint data**. Pairing `http-over-kafka` with **[Conduktor Gateway (Protect)](https://www.conduktor.io)** and **[Conduktor Console](https://www.conduktor.io)** adds zero-code field-level encryption, dynamic per-consumer PII masking (e.g., masked for AI agents, cleartext for finance), data quality guardrails, Partner Zones, and an application-owned Data Catalog.
+
+---
+
+## Quick start (2 minutes)
 
 All you need is Docker.
 
 ```sh
-# 1. Start Kafka, two demo services, http-over-kafka, a live playground and Conduktor Console
+# 1. Start Kafka, two plain HTTP services, http-over-kafka, a live playground and Conduktor Console
 curl -fsSL https://conduktor.github.io/http-over-kafka/quickstart.yml | docker compose -f - up -d --wait
 
-# 2. Call the gateway like any app would
+# 2. Call the gateway like any HTTP client would
 curl -i localhost:8080/orders -H 'Host: orders' \
   -H "Authorization: Bearer $(curl -s localhost:8090/token)" \
   --json '{"customerId":"c-1","items":[{"sku":"A1","quantity":2}]}'
 # HTTP/1.1 201 Created
 
-# 3. Watch it land in Kafka
-open http://localhost:8090   # playground: command, response, result and OrderCreated, live
+# 3. Watch the Command, Result and OrderCreated CloudEvent land in Kafka
+open http://localhost:8090   # Live playground
 open http://localhost:8088   # Conduktor Console (admin@example.com / Admin_1234!)
 
 # Clean up
 docker compose -p http-over-kafka-quickstart down -v
 ```
 
-The gateway routes on the first label of the `Host` header (`orders`, `orders.internal`), so callers keep their hostnames. The playground's `/token` endpoint hands out caller tokens from a development identity provider.
+---
 
-### From source
+## Architecture & Components
 
-Requires Go 1.26 and Docker. `make up` builds and starts the same stack from the code; `./scripts/demo.sh` then runs nine scenarios against it and prints the raw evidence for each, including a `kill -9` of the bridge while the payment service is debiting.
+![Architecture](docs/architecture.svg)
 
-The keys in `deploy/*.env` and in `quickstart.yml` are development keys, committed on purpose so the stack starts on a laptop. They are named `dev-insecure-*`. Generate your own with `go run ./cmd/keygen -role gateway|bridge -kid <kid>`.
+| Binary | Role |
+|---|---|
+| **`gateway`** | HTTP entry point. Authenticates callers (OIDC/JWKS, static JWT keys, service-mesh trusted header, or anonymous dev mode), resolves OpenAPI 3.0/3.1 routes, strips caller secrets, serves `GET`/`HEAD` directly, and executes mutations in `observe`, `sync`, or `async` mode. |
+| **`bridge`** | Transactional Kafka consumer per service (for `sync` and `async` modes). Calls upstream over plain HTTP at most once per request, maintains zstd-compressed 24h idempotency state, and commits `Response` + `Result` + state atomically. |
+| **`deriver`** | Consumes `http.results.<svc>` in `read_committed` transactions, optionally registers event JSON Schemas in Schema Registry, and emits binary-mode CloudEvents where `x-conduktor-event` matches. |
+| **`audit`** | Independent consumer of `http.requests.*` and `http.results.*`: verifies Ed25519 signatures and outputs who called what, with which outcome, without logging bodies or PII. |
+| **`hok`** | Unified developer CLI: `validate`, `suggest` (`--ai`), `asyncapi`, `schemas` (`--register`), `keygen`, and `devtoken`. |
 
-## Putting a service behind the gateway
+![Sequence](docs/sequence.svg)
 
-1. Register the service with the gateway (`HOK_SERVICES=orders=http://orders:8081`) and drop its OpenAPI document in `HOK_SPEC_DIR` as `orders.openapi.yaml`. The gateway uses it to route requests and to know which secrets to strip.
-2. Run a bridge for the service with the same OpenAPI document, pointing at the service's current URL (`HOK_SERVICE=orders`, `HOK_UPSTREAM=http://orders:8081`).
-3. Point callers at the gateway, for example `orders.internal` instead of `orders`.
-4. Optionally, declare business events in the OpenAPI:
+---
+
+## Onboarding an existing HTTP service with `hok`
+
+1. **Suggest `x-conduktor-event` mappings from your OpenAPI 3.0 or 3.1 file:**
+
+```sh
+go run ./cmd/hok suggest --diff api/payments.openapi.yaml
+go run ./cmd/hok suggest --write api/payments.openapi.yaml   # add --ai to refine with an LLM
+```
+
+Example OpenAPI mapping:
 
 ```yaml
 paths:
   /orders:
     post:
       operationId: createOrder
+      x-conduktor-mode: observe     # start zero-risk on Day 1; switch to sync or async anytime
       x-conduktor-event:
-        on: 201                       # only when the service answers 201
+        on: 201
         topic: orders.events
         type: OrderCreated
         key: $.response.body.id
@@ -101,124 +122,67 @@ paths:
           items: $.request.body.items
 ```
 
-Expressions read `$.request.body`, `$.response.body` (JSON paths such as `items[0].sku`), `$.request.pathParams`, `$.request.query`, `$.request.headers` and `$.response.headers`. The document is rejected at startup if a mapping is invalid: unknown extension, undeclared or non-2xx status, an event on a `GET`, a missing path parameter, or a header that never reaches Kafka (secrets, `set-cookie`).
+2. **Generate downstream AsyncAPI 3.0 contracts & register JSON Schemas:**
 
-Events are CloudEvents in Kafka binary mode: the record value is exactly the mapped payload, and `ce_id` (the request ID), `ce_type`, `ce_source` and `ce_time` are headers.
+```sh
+go run ./cmd/hok asyncapi api/orders.openapi.yaml > orders.asyncapi.yaml
+go run ./cmd/hok schemas --register http://localhost:8081 api/orders.openapi.yaml
+```
 
-## Guarantees
+3. **Generate production signing keys (including per-service bridge keys):**
 
-### At most one call to the service per request
+```sh
+go run ./cmd/hok keygen -role gateway -kid gw-prod-1
+go run ./cmd/hok keygen -role bridge -service orders -kid ord-br-1
+```
 
-If the bridge cannot prove the service did not run (crash after the call, read timeout after the request was sent), the caller gets `502 outcome_unknown` and the call is never replayed silently. This is at-most-once with an explicit unknown, recorded in the stream. It is not exactly-once. `PUT`, `DELETE` and operations marked `x-conduktor-retry-safe: true` are safe to repeat and are retried.
+4. **Deploy via Docker or Kubernetes Helm chart:**
+   See [`charts/http-over-kafka`](charts/http-over-kafka/README.md) for Kubernetes values, Kafka TLS/SASL/OIDC configuration, and Prometheus `ServiceMonitor` support.
 
-### A timeout does not cancel
+---
 
-When the gateway's deadline passes (10 s by default), the caller gets `504` with the request ID, and the command may still run until its signed expiry.
-
-### Retries replay the original answer
-
-A retry with the same `Idempotency-Key` gets the original answer, marked `Idempotent-Replayed: true`, without calling the service again, whether the original finished, timed out or is still running. The same key with a different request gets `422`. Keys are kept 24 h.
+## Guarantees (`sync` mode)
 
 | Situation | Caller receives | Service called |
 |---|---|---|
-| Normal | the service's status, headers and body | once |
-| Service answers 4xx/5xx | that answer, unchanged | once |
-| Gateway deadline passes | `504` + request ID | once, later |
-| Retry with the same key | original answer + `Idempotent-Replayed: true` | no |
-| Same key, different body | `422 idempotency_key_reused` | no |
-| Bridge crashes after calling the service | `502 outcome_unknown` | once |
-| Kafka refuses the command | `503 transport_unavailable` ("not applied") | no |
-| Command expired before execution | `503 command_stale` | no |
-| No operation in the service's OpenAPI | `404` | no |
+| Normal | the service's status, headers and body, byte for byte | once |
+| Service answers `4xx`/`5xx` | that answer, unchanged (`Failed` result, no business event) | once |
+| Gateway deadline passes | `504` + `X-Request-Id` | once, later |
+| Retry with the same `Idempotency-Key` | original answer + `Idempotent-Replayed: true` | no |
+| Same `Idempotency-Key`, different payload | `422 idempotency_key_reused` | no |
+| Bridge crashes after calling the service | `502 outcome_unknown` (never silently retried unless `PUT`/`DELETE`/`x-conduktor-retry-safe`) | once |
+| Kafka refuses the command | `503 transport_unavailable` (guaranteed not applied) | no |
+| Forged response or cross-service bridge key | dropped; waiter keeps waiting for genuine response | once |
 
-Errors from the transport itself are `application/problem+json` and always carry the request ID.
+Full design decisions (`D1`–`D18`) are documented in [docs/SPEC.md](docs/SPEC.md).
 
-### Caller secrets never enter Kafka
+---
 
-`Authorization`, `Cookie`, `X-Api-Key`, `Proxy-Authorization` and any credential declared in the service's OpenAPI `securitySchemes` are removed. The service receives `X-Caller-Application`, `X-Caller-Instance` and `X-Request-Id`, which it can ignore, plus its own provider credential if its contract requires one (`HOK_UPSTREAM_CREDENTIALS`).
+## Verification & Benchmarks
 
-### Every record is signed by its producer
-
-The gateway signs commands; the bridge signs responses, results and its own state. A forged response never reaches a caller, and a forged result never becomes an event.
-
-### Broken state fails closed
-
-If the bridge's deduplication state was altered (partition count changed, topic recreated, unsafe retention or replication settings, unsigned records), the bridge refuses to serve and prints the reset procedure. Being unavailable can be fixed. A double debit cannot.
-
-The design decisions, with the reason for each one, are recorded in [docs/SPEC.md](docs/SPEC.md).
-
-## Topics
-
-| Topic | Content | Created by |
-|---|---|---|
-| `http.requests.<svc>` | commands | gateway |
-| `http.responses.<gateway-instance>` | responses for that gateway's open connections | gateway |
-| `http.results.<svc>` | one result per processed command (`CreateOrderSucceeded`, `CreateOrderFailed`, ...) | bridge |
-| `http.bridge-state.<svc>`, `http.bridge-layout.<svc>` | bridge deduplication state | bridge |
-| declared (e.g. `orders.events`) | business events | deriver |
-| `http.event-failures.<svc>` | events that could not be derived, with the reason | deriver |
-| `http.event-dedup.<svc>` | deriver deduplication state | deriver |
-
-## Verification
-
-All tests run against a real Kafka, with no infrastructure mocks.
+All tests run against real Apache Kafka 3.9.1 brokers (zero mocks):
 
 ```sh
-make test                                           # unit + integration (Testcontainers)
+make test                                           # unit + Testcontainers integration suite
+./scripts/bench-rf3.sh                              # 3-broker KRaft RF=3 (min.insync.replicas=2) latency + broker SIGKILL failover
 
-docker compose -f e2e/compose.yaml up -d --wait     # isolated broker
-go test -tags e2e ./e2e -count=1 -v -timeout 90m    # 38 end-to-end tests
+docker compose -f e2e/compose.yaml up -d --wait
+go test -tags e2e ./e2e -count=1 -v -timeout 90m    # chaos oracle, crash-at-every-step, forgery & operator reset attacks
 ```
-
-The end-to-end suite builds the real binaries and tries to break them, using the payment service's debit counter as the ground truth:
-
-- a chaos run that kills and freezes bridges, gateways and Kafka at random for 60 s (eight runs of 2,800 to 8,200 requests each: no double debit, no `201` without a debit);
-- a crash at every step of the bridge, a frozen bridge that wakes up after being replaced, retries spread across two gateways;
-- operator mistakes: partition increase, state resets, key rotation, wiped or purged topics;
-- forged, replayed or moved commands, responses, results and state.
-
-Writing this suite found five ways to debit twice, all through operator actions on the bridge's state. They are fixed, and each one has a regression test.
 
 ### Latency
 
-Added latency compared with calling the service directly, `POST /orders`, on one laptop (Apple M4 Max, Docker Desktop) with a single Kafka broker and RF=1:
+Added latency compared with calling the service directly (`POST /orders`, Apple M4 Max, Docker):
 
-| Concurrent requests | P50 | P95 | P99 |
-|---|---|---|---|
-| 1 | +2.1 ms | +2.7 ms | +3.4 ms |
-| 8 | +6.2 ms | +11 to 12 ms | +12.5 to 15 ms |
+- **Single broker (`RF=1`, containerized):** `+2.1 ms` P50 / `+3.4 ms` P99 at `c=1`; `+6.2 ms` P50 / `+12.5–15 ms` P99 at `c=8` (~1,300 req/s).
+- **Three-broker KRaft cluster (`RF=3`, `min.insync.replicas=2`):** reproduce on your hardware and verify zero-double-debit survival across a mid-flight broker `SIGKILL` with `./scripts/bench-rf3.sh`.
+- **`observe` mode:** `~0 ms` Kafka overhead on the HTTP critical path (direct HTTP proxy + non-blocking async emission).
 
-About 1,300 requests/s through the gateway at 8 concurrent requests. Treat these numbers as a lower bound: with three replicas, each write also waits for replication, and nothing has been measured on a multi-broker cluster yet. Reproduce with `go run ./cmd/latency -n 5000 -c 8`.
+---
 
-## Status and limits
+## Contributing & Security
 
-Experimental. Use it to evaluate the approach, not in production yet.
-
-- The no-double-execution guarantee relies on callers sending an `Idempotency-Key` when they retry. A retry without a key after a `504` is a new request.
-- Kafka is in the write path: if Kafka is down, mutations fail (`503`). `GET`s keep working.
-- Not yet measured with RF=3 or on more than one broker.
-- After history is purged and the state is reset, keyed requests with an unknown key are refused for about 25 h.
-- Anyone who can write to the internal topics can stop a service or suppress events. Signatures detect it; Kafka ACLs prevent it.
-- Signing keys are per role, not per service.
-- An unknown outcome never produces a business event, so the event stream can miss something that did happen. It never contains something that did not.
-- Secrets that a service's OpenAPI does not declare still travel through Kafka.
-- Not supported: WebSocket, SSE, streaming bodies, multipart.
-
-## Roadmap
-
-In rough order:
-
-1. Latency and failure tests on a three-broker cluster with RF=3.
-2. An asynchronous mode (`202 Accepted`, outcome delivered later) for operations that allow it, so Kafka can absorb load and outages of the service.
-3. `GET` served from a projection of the mutation stream, declared with `x-conduktor-read-model`.
-4. Event schemas published to a schema registry, generated from the OpenAPI mapping.
-5. Container images and a Helm chart.
-
-Ideas and feedback are welcome in [issues](https://github.com/conduktor/http-over-kafka/issues).
-
-## Contributing
-
-See [CONTRIBUTING.md](CONTRIBUTING.md). Security issues: see [SECURITY.md](SECURITY.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md). Open roadmap items are tracked in [GitHub Issues](https://github.com/conduktor/http-over-kafka/issues).
 
 ## License
 

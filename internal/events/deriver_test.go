@@ -389,3 +389,206 @@ func TestDeriverRebalance(t *testing.T) {
 		t.Errorf("%d failure records, want 0", n)
 	}
 }
+
+func gatewaySigner(t *testing.T, kid string) *identity.Signer {
+	t.Helper()
+	signing, _, err := identity.Generate(kid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(identity.SigningKeyEnv(identity.RoleGateway), signing)
+	s, err := identity.SignerFromEnv(identity.RoleGateway)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// D10 + ModeObserve: authentic ObservedResults derive events ONLY when the
+// target operation is declared x-conduktor-mode: observe in the deriver's
+// OpenAPI spec. A gateway key cannot mint events for sync or async operations.
+func TestDeriverObservedResultsEnforceOperationMode(t *testing.T) {
+	name := kafkatest.Service(t, "mixed-orders")
+	evTopic := name + ".events"
+	spec := []byte(`
+openapi: 3.0.3
+info: { title: MixedOrders, version: 1.0.0 }
+paths:
+  /orders:
+    post:
+      operationId: createOrder
+      x-conduktor-mode: observe
+      x-conduktor-event:
+        on: 201
+        topic: ` + evTopic + `
+        type: OrderCreated
+        key: $.response.body.id
+        value:
+          id: $.response.body.id
+          customerId: $.request.body.customerId
+      responses:
+        '201': { description: created }
+  /orders/{orderId}/confirm:
+    parameters:
+      - { name: orderId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: confirmOrder
+      x-conduktor-mode: sync
+      x-conduktor-event:
+        on: 200
+        topic: ` + evTopic + `
+        type: OrderConfirmed
+        key: $.request.pathParams.orderId
+        value:
+          id: $.request.pathParams.orderId
+      responses:
+        '200': { description: confirmed }
+`)
+	svc := load(t, name, spec)
+	kafkatest.CreateTopics(t, kafkaenv.ServiceTopics(name, partitions)...)
+	kafkatest.CreateTopics(t, events.Topics(svc, partitions, testWindow)...)
+
+	bridge, _ := bridgeSigner(t, "br-mixed")
+	gw := gatewaySigner(t, "gw-mixed")
+	rogueGw := gatewaySigner(t, "gw-rogue")
+	prod := kafkatest.Client(t)
+
+	// 1. Genuine ObservedResult on observe operation (createOrder) -> derives OrderCreated.
+	obsCmd := createOrder(t, name, orderReq)
+	obsRec, err := wire.EncodeObservedResult(result(t, obsCmd, answered(obsCmd, 201, orderResp("ord_obs_1"))), gw)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. D10 attack: gateway signs a valid TypeObservedResult for confirmOrder (which is ModeSync!).
+	// Must be rejected with ReasonNotAuthentic ("observed result for non-observe operation").
+	forgedSyncCmd := command(t, name, "confirmOrder", "POST", "/orders/ord_evil/confirm", "/orders/{orderId}/confirm", `{}`)
+	forgedSyncCmd.PathParams = map[string]string{"orderId": "ord_evil"}
+	forgedSyncRec, err := wire.EncodeObservedResult(result(t, forgedSyncCmd, answered(forgedSyncCmd, 200, `{}`)), gw)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. ObservedResult signed by an untrusted gateway key -> ReasonNotAuthentic.
+	rogueCmd := createOrder(t, name, orderReq)
+	rogueRec, err := wire.EncodeObservedResult(result(t, rogueCmd, answered(rogueCmd, 201, orderResp("ord_rogue"))), rogueGw)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Genuine bridge TypeResult on confirmOrder (ModeSync) -> derives OrderConfirmed.
+	realSyncCmd := command(t, name, "confirmOrder", "POST", "/orders/ord_sync_1/confirm", "/orders/{orderId}/confirm", `{}`)
+	realSyncCmd.PathParams = map[string]string{"orderId": "ord_sync_1"}
+	realSyncRec, err := wire.EncodeResult(result(t, realSyncCmd, answered(realSyncCmd, 200, `{}`)), bridge)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := prod.ProduceSync(ctx, obsRec, forgedSyncRec, rogueRec, realSyncRec).FirstErr(); err != nil {
+		t.Fatal(err)
+	}
+
+	d, err := events.New(events.Config{
+		Brokers:        kafkatest.Brokers(t),
+		Service:        svc,
+		Instance:       "d1",
+		BridgeKeys:     bridge.Self(),
+		GatewayKeys:    gw.Self(),
+		SessionTimeout: shortSession,
+		DedupWindow:    testWindow,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &fixture{t: t, svc: svc, name: name, evTopic: evTopic}
+	r := start(d)
+	f.caughtUp(time.Minute)
+	r.stop(t)
+
+	evRecs := drain(t, evTopic, kgo.ReadCommitted())
+	if len(evRecs) != 2 {
+		t.Fatalf("got %d events, want 2 (ord_obs_1 and ord_sync_1)", len(evRecs))
+	}
+	gotKeys := map[string]string{}
+	for _, rec := range evRecs {
+		gotKeys[string(rec.Key)] = header(rec, "ce_type")
+	}
+	if gotKeys["ord_obs_1"] != "OrderCreated" || gotKeys["ord_sync_1"] != "OrderConfirmed" || gotKeys["ord_evil"] != "" {
+		t.Fatalf("derived events: %v", gotKeys)
+	}
+
+	fails := drain(t, events.FailureTopic(name), kgo.ReadCommitted())
+	if len(fails) != 2 {
+		t.Fatalf("got %d failures, want 2", len(fails))
+	}
+	var sawNonObserve bool
+	for _, fr := range fails {
+		var fl events.Failure
+		if err := json.Unmarshal(fr.Value, &fl); err != nil {
+			t.Fatal(err)
+		}
+		if fl.Reason != events.ReasonNotAuthentic {
+			t.Errorf("failure reason %q, want %q: %+v", fl.Reason, events.ReasonNotAuthentic, fl)
+		}
+		if strings.Contains(strings.Join(fl.Details, " | "), "observed result for non-observe operation") {
+			sawNonObserve = true
+		}
+	}
+	if !sawNonObserve {
+		t.Fatal("expected failure detail mentioning observed result for non-observe operation")
+	}
+}
+
+func TestDeriverRejectsObservedResultsWithoutGatewayKeys(t *testing.T) {
+	name := kafkatest.Service(t, "no-gw-keys")
+	evTopic := name + ".events"
+	spec := []byte(strings.Replace(string(ordersSpec(name)), "operationId: createOrder", "operationId: createOrder\n      x-conduktor-mode: observe", 1))
+	svc := load(t, name, spec)
+	kafkatest.CreateTopics(t, kafkaenv.ServiceTopics(name, partitions)...)
+	kafkatest.CreateTopics(t, events.Topics(svc, partitions, testWindow)...)
+
+	bridge, _ := bridgeSigner(t, "br-1")
+	gw := gatewaySigner(t, "gw-1")
+	cmd := createOrder(t, name, orderReq)
+	obsRec, err := wire.EncodeObservedResult(result(t, cmd, answered(cmd, 201, orderResp("ord_1"))), gw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := kafkatest.Client(t).ProduceSync(ctx, obsRec).FirstErr(); err != nil {
+		t.Fatal(err)
+	}
+
+	// GatewayKeys omitted (zero): observed-result.v1 must fail with not_authentic.
+	d, err := events.New(events.Config{
+		Brokers:        kafkatest.Brokers(t),
+		Service:        svc,
+		Instance:       "d1",
+		BridgeKeys:     bridge.Self(),
+		SessionTimeout: shortSession,
+		DedupWindow:    testWindow,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &fixture{t: t, svc: svc, name: name, evTopic: evTopic}
+	r := start(d)
+	f.caughtUp(time.Minute)
+	r.stop(t)
+
+	if evs := drain(t, evTopic, kgo.ReadCommitted()); len(evs) != 0 {
+		t.Fatalf("emitted %d events without GatewayKeys", len(evs))
+	}
+	fails := drain(t, events.FailureTopic(name), kgo.ReadCommitted())
+	if len(fails) != 1 {
+		t.Fatalf("want 1 not_authentic failure, got %d", len(fails))
+	}
+	var fl events.Failure
+	_ = json.Unmarshal(fails[0].Value, &fl)
+	if fl.Reason != events.ReasonNotAuthentic {
+		t.Fatalf("reason=%q, want %q", fl.Reason, events.ReasonNotAuthentic)
+	}
+}

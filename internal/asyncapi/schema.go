@@ -98,9 +98,13 @@ func DeriveEventSchemas(svc *apispec.Service, rawOpenAPI []byte) ([]DerivedEvent
 }
 
 func loadOpenAPI(raw []byte) (*openapi3.T, error) {
+	norm, err := apispec.NormalizeOpenAPI(raw)
+	if err != nil {
+		return nil, err
+	}
 	loader := openapi3.NewLoader()
 	loader.IsExternalRefsAllowed = false
-	doc, err := loader.LoadFromData(raw)
+	doc, err := loader.LoadFromData(norm)
 	if err != nil {
 		return nil, err
 	}

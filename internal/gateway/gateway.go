@@ -20,26 +20,56 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/conduktor/http-over-kafka/internal/apispec"
 	"github.com/conduktor/http-over-kafka/internal/identity"
 	"github.com/conduktor/http-over-kafka/internal/kafkaenv"
+	"github.com/conduktor/http-over-kafka/internal/telemetry"
 	"github.com/conduktor/http-over-kafka/internal/wire"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
-// Service is one upstream B: its routing table and, for GET passthrough, its
-// base URL.
+var (
+	gwRequestsTotal = telemetry.RegisterCounter(
+		"hok_gateway_requests_total",
+		"HTTP requests handled by the gateway, partitioned by service, mode and status.",
+	)
+	gwRequestDuration = telemetry.RegisterHistogram(
+		"hok_gateway_request_duration_seconds",
+		"End-to-end HTTP request handling duration in the gateway.",
+		nil,
+	)
+	gwDroppedRepliesTotal = telemetry.RegisterCounter(
+		"hok_gateway_dropped_replies_total",
+		"Reply records dropped by the gateway (unauthentic, undecodable, or no waiting caller).",
+	)
+	gwObservedDroppedTotal = telemetry.RegisterCounter(
+		"hok_gateway_observed_dropped_total",
+		"Observed mutation results dropped without impacting HTTP callers.",
+	)
+	gwUndeclaredPassthroughsTotal = telemetry.RegisterCounter(
+		"hok_gateway_undeclared_passthroughs_total",
+		"Requests proxied directly because PassthroughUndeclared was enabled.",
+	)
+)
+
+// Service is one upstream B: its routing table and, for GET/observe/undeclared
+// passthrough, its base URL.
 type Service struct {
 	Spec     *apispec.Service
 	Upstream *url.URL
 	// Credentials are the service's own credentials, by securityScheme name,
-	// injected on passthrough calls whose operation requires them (D12).
-	// Never the caller's.
+	// injected on passthrough and observe calls whose operation requires them
+	// (D12). Never the caller's.
 	Credentials apispec.Credentials
+	// PassthroughUndeclared proxies paths or methods not declared in Spec
+	// straight to Upstream instead of answering 404/405, for brownfield
+	// onboarding where the OpenAPI file covers only part of B's surface.
+	PassthroughUndeclared bool
 }
 
 type Config struct {
@@ -47,7 +77,7 @@ type Config struct {
 	Instance string
 	Services []Service
 	Auth     *Authenticator
-	// Signer signs commands (gateway role).
+	// Signer signs commands and observed results (gateway role).
 	Signer *identity.Signer
 	// BridgeKeys authenticate Responses (D10): anything else on the reply
 	// topic is dropped and never reaches a caller.
@@ -62,12 +92,21 @@ type Config struct {
 	// Partitions of a service command topic when this gateway creates it.
 	// Existing topics are never altered.
 	Partitions int32
-	// Transport is used for GET passthrough; nil means a pooled default.
+	// Transport is used for GET/observe passthrough; nil means a pooled default.
 	Transport http.RoundTripper
 	Logger    *slog.Logger
 	// OnTiming, when set, receives the gateway-side timing of every mutation
 	// that got a response. For latency analysis.
 	OnTiming func(Timing)
+	// ObserveQueueSize bounds the non-blocking async queue for ModeObserve
+	// result records (0 means 4096).
+	ObserveQueueSize int
+	// AsyncCacheSize bounds the LRU status cache for ModeAsync requests
+	// (0 means 16384).
+	AsyncCacheSize int
+	// AsyncCacheTTL is how long ModeAsync status entries remain queryable
+	// (0 means 1h).
+	AsyncCacheTTL time.Duration
 }
 
 // Timing splits a mutation's time in the gateway.
@@ -81,12 +120,18 @@ type Timing struct {
 }
 
 type Gateway struct {
-	cfg      Config
-	log      *slog.Logger
-	services map[string]*service
-	replies  *replies
-	producer atomic.Pointer[kgo.Client]
-	dropped  atomic.Int64
+	cfg                    Config
+	log                    *slog.Logger
+	services               map[string]*service
+	replies                *replies
+	asyncStatuses          *asyncCache
+	observeClient          *http.Client
+	observedCh             chan *kgo.Record
+	tracer                 *telemetry.Tracer
+	producer               atomic.Pointer[kgo.Client]
+	dropped                atomic.Int64
+	observedDropped        atomic.Int64
+	undeclaredPassthroughs atomic.Int64
 }
 
 type service struct {
@@ -129,7 +174,23 @@ func New(cfg Config) (*Gateway, error) {
 		t.DisableCompression = true
 		cfg.Transport = t
 	}
-	g := &Gateway{cfg: cfg, log: cfg.Logger, services: map[string]*service{}, replies: newReplies()}
+	qSize := cfg.ObserveQueueSize
+	if qSize <= 0 {
+		qSize = defaultObserveQueueSize
+	}
+	g := &Gateway{
+		cfg:           cfg,
+		log:           cfg.Logger,
+		services:      map[string]*service{},
+		replies:       newReplies(),
+		asyncStatuses: newAsyncCache(cfg.AsyncCacheSize, cfg.AsyncCacheTTL),
+		observeClient: &http.Client{
+			Transport:     cfg.Transport,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+		observedCh: make(chan *kgo.Record, qSize),
+		tracer:     telemetry.TracerFromEnv("hok-gateway"),
+	}
 	for _, s := range cfg.Services {
 		name := s.Spec.Name()
 		if _, dup := g.services[name]; dup {
@@ -138,9 +199,10 @@ func New(cfg Config) (*Gateway, error) {
 		if s.Upstream == nil || s.Upstream.Scheme == "" || s.Upstream.Host == "" {
 			return nil, fmt.Errorf("gateway config: service %q needs an absolute upstream URL", name)
 		}
-		// The gateway calls B only for passthrough; the bridge checks mutations.
-		passthrough := func(op *apispec.Operation) bool { return !op.Transported() }
-		if err := s.Credentials.Check(s.Spec, passthrough); err != nil {
+		// The gateway calls B directly for read passthrough and observe-mode
+		// mutations; the bridge checks sync/async mutations.
+		direct := func(op *apispec.Operation) bool { return !op.Transported() || op.Mode == apispec.ModeObserve }
+		if err := s.Credentials.Check(s.Spec, direct); err != nil {
 			return nil, fmt.Errorf("gateway config: %w", err)
 		}
 		svc := &service{Service: s, secrets: newSecretFilter(s.Spec.Secrets())}
@@ -161,6 +223,15 @@ func (g *Gateway) Pending() int { return g.replies.len() }
 // caller: no waiting connection (caller timed out or left, or a previous
 // process sent the command), or not an authentic, decodable Response.
 func (g *Gateway) DroppedReplies() int64 { return g.dropped.Load() }
+
+// ObservedDropped counts ModeObserve results that could not be queued or
+// produced to Kafka. Callers are never affected.
+func (g *Gateway) ObservedDropped() int64 { return g.observedDropped.Load() }
+
+// UndeclaredPassthroughs counts requests proxied directly to B because
+// Service.PassthroughUndeclared was enabled and the path or method was not in
+// the OpenAPI document.
+func (g *Gateway) UndeclaredPassthroughs() int64 { return g.undeclaredPassthroughs.Load() }
 
 // Run connects to Kafka, retrying until it succeeds or ctx ends, then consumes
 // this instance's reply topic until ctx ends. Until connected, mutations get
@@ -212,6 +283,13 @@ func (g *Gateway) Run(ctx context.Context) error {
 	defer consumer.Close()
 	g.producer.Store(producer)
 	defer g.producer.Store(nil)
+	var obsWG sync.WaitGroup
+	obsWG.Add(1)
+	go func() {
+		defer obsWG.Done()
+		g.drainObserved(ctx, producer)
+	}()
+	defer obsWG.Wait()
 	g.log.Info("gateway ready", "instance", g.cfg.Instance, "replyTopic", replyTopic, "startOffset", start)
 
 	for {
@@ -223,22 +301,38 @@ func (g *Gateway) Run(ctx context.Context) error {
 			g.log.Error("reply fetch", "topic", t, "partition", p, "err", err)
 		})
 		fs.EachRecord(func(rec *kgo.Record) {
-			resp, err := wire.DecodeResponse(rec, g.cfg.BridgeKeys)
+			reqID := string(rec.Key)
+			var (
+				resp wire.Response
+				err  error
+			)
+			if svcName, ok := g.replies.serviceOf(reqID); ok {
+				resp, err = wire.DecodeResponseForService(rec, g.cfg.BridgeKeys, svcName)
+			} else if svcName, ok := g.asyncStatuses.serviceOf(reqID); ok {
+				resp, err = wire.DecodeResponseForService(rec, g.cfg.BridgeKeys, svcName)
+			} else {
+				resp, err = wire.DecodeResponse(rec, g.cfg.BridgeKeys)
+			}
 			if err != nil {
 				// Forged, altered or undecodable: never delivered, and the
 				// waiter keeps waiting for the genuine Response (504 if none
 				// comes, which is exactly what the caller should be told).
 				g.dropped.Add(1)
+				gwDroppedRepliesTotal.Inc(telemetry.Labels{"instance": g.cfg.Instance, "reason": "invalid"})
 				msg := "reply undecodable, dropped"
 				if errors.Is(err, wire.ErrNotAuthentic) {
 					msg = "response not authentic, dropped"
 				}
 				// The record key is the requestId it claims to answer.
-				g.log.Error(msg, "requestId", string(rec.Key), "offset", rec.Offset, "err", err)
+				g.log.Error(msg, "requestId", reqID, "offset", rec.Offset, "err", err)
 				return
 			}
 			if !g.replies.deliver(resp) {
+				if g.asyncStatuses.complete(resp, time.Now()) {
+					return
+				}
 				g.dropped.Add(1)
+				gwDroppedRepliesTotal.Inc(telemetry.Labels{"instance": g.cfg.Instance, "reason": "unawaited"})
 				g.log.Info("reply for no waiting connection dropped (caller timed out, left, or previous process)",
 					"requestId", resp.RequestID, "status", resp.Status, "fault", resp.Fault)
 			}
@@ -260,11 +354,15 @@ func (g *Gateway) prepare(ctx context.Context, adm *kadm.Client, replyTopic stri
 	ctx, cancel := context.WithTimeout(ctx, prepareTimeout)
 	defer cancel()
 	// Each topic has one creator, its producer: the gateway creates the
-	// command topics and its reply topic, never http.results.* or the
-	// bridge's state topics, whose partitioning the bridge derives.
+	// command topics and its reply topic, plus http.results.<svc> only when a
+	// service declares at least one ModeObserve operation (where the gateway
+	// itself produces TypeObservedResult without needing a bridge).
 	topics := []kafkaenv.Topic{kafkaenv.ReplyTopic(g.cfg.Instance)}
-	for name := range g.services {
+	for name, svc := range g.services {
 		topics = append(topics, kafkaenv.CommandTopic(name, g.cfg.Partitions))
+		if serviceHasMode(svc.Spec, apispec.ModeObserve) {
+			topics = append(topics, kafkaenv.ResultTopic(name, g.cfg.Partitions))
+		}
 	}
 	if err := kafkaenv.EnsureTopics(ctx, adm, topics...); err != nil {
 		return 0, err
@@ -280,10 +378,25 @@ func (g *Gateway) prepare(ctx context.Context, adm *kadm.Client, replyTopic stri
 	return o.Offset, o.Err
 }
 
+func serviceHasMode(spec *apispec.Service, m apispec.Mode) bool {
+	for _, op := range spec.Operations() {
+		if op.Mode == m {
+			return true
+		}
+	}
+	return false
+}
+
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Never derived from the request: a caller choosing ids could collide with
 	// another caller's request and receive its response.
 	requestID := wire.NewRequestID()
+	start := time.Now()
+
+	if strings.HasPrefix(r.URL.EscapedPath(), asyncRequestsPrefix) {
+		g.serveAsyncStatus(w, r, requestID)
+		return
+	}
 
 	svc, ok := g.services[serviceName(r.Host)]
 	if !ok {
@@ -291,6 +404,30 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fmt.Sprintf("no service is routed for host %q", r.Host))
 		return
 	}
+	sw := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+	w = sw
+	modeLabel := "rejected"
+	span := g.tracer.Start(r.Header.Get("traceparent"), "gateway.http", telemetry.SpanKindServer)
+	span.SetString("hok.service", svc.Spec.Name())
+	span.SetString("hok.request_id", requestID)
+	span.SetString("http.request.method", r.Method)
+	defer func() {
+		elapsed := time.Since(start)
+		labels := telemetry.Labels{
+			"service": svc.Spec.Name(),
+			"mode":    modeLabel,
+			"status":  strconv.Itoa(sw.status),
+		}
+		gwRequestsTotal.Inc(labels)
+		gwRequestDuration.ObserveDuration(telemetry.Labels{"service": svc.Spec.Name(), "mode": modeLabel}, elapsed)
+		span.SetString("hok.mode", modeLabel)
+		span.SetInt("http.response.status_code", int64(sw.status))
+		if sw.status >= 500 {
+			span.SetError("HTTP " + strconv.Itoa(sw.status))
+		}
+		span.End()
+	}()
+
 	caller, err := g.cfg.Auth.Authenticate(r)
 	if err != nil {
 		var ae *authError
@@ -305,6 +442,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	match, err := svc.Spec.Resolve(method, r.URL.EscapedPath())
 	if err != nil {
+		if svc.PassthroughUndeclared && (errors.Is(err, apispec.ErrNoOperation) || errors.Is(err, apispec.ErrMethodNotAllowed)) {
+			modeLabel = "undeclared"
+			g.undeclaredPassthroughs.Add(1)
+			gwUndeclaredPassthroughsTotal.Inc(telemetry.Labels{"instance": g.cfg.Instance, "service": svc.Spec.Name()})
+			g.passthrough(w, r, requestID, svc, nil, caller)
+			return
+		}
 		var mna *apispec.MethodNotAllowedError
 		if errors.As(err, &mna) {
 			allow := mna.Allow
@@ -321,12 +465,47 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fmt.Sprintf("%s declares no operation for this path", svc.Spec.Name()))
 		return
 	}
+	span.SetString("hok.operation", match.Operation.ID)
 	if !match.Operation.Transported() {
+		modeLabel = "passthrough"
 		g.passthrough(w, r, requestID, svc, match.Operation, caller)
 		return
 	}
-	g.mutate(w, r, requestID, svc, match, caller)
+	switch match.Operation.Mode {
+	case apispec.ModeObserve:
+		modeLabel = "observe"
+		g.observe(w, r, requestID, svc, match, caller)
+	case apispec.ModeAsync:
+		modeLabel = "async"
+		g.mutateAsync(w, r, requestID, svc, match, caller)
+	default:
+		modeLabel = "sync"
+		g.mutate(w, r, requestID, svc, match, caller)
+	}
 }
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+	wrote  bool
+}
+
+func (sr *statusRecorder) WriteHeader(code int) {
+	if !sr.wrote {
+		sr.status = code
+		sr.wrote = true
+	}
+	sr.ResponseWriter.WriteHeader(code)
+}
+
+func (sr *statusRecorder) Write(b []byte) (int, error) {
+	if !sr.wrote {
+		sr.wrote = true
+	}
+	return sr.ResponseWriter.Write(b)
+}
+
+func (sr *statusRecorder) Unwrap() http.ResponseWriter { return sr.ResponseWriter }
 
 // serviceName maps "orders", "orders:8080" or "orders.internal" to "orders":
 // A keeps calling its usual hostname, resolved to the gateway.
@@ -338,20 +517,12 @@ func serviceName(host string) string {
 	return name
 }
 
-func (g *Gateway) mutate(w http.ResponseWriter, r *http.Request, requestID string, svc *service, match apispec.Match, caller wire.Caller) {
-	start := time.Now()
+func (g *Gateway) buildSignedCommand(w http.ResponseWriter, r *http.Request, requestID string, svc *service, match apispec.Match, caller wire.Caller, start time.Time) (wire.Command, *kgo.Record, bool) {
 	log := g.log.With("requestId", requestID, "operation", match.Operation.ID)
-	producer := g.producer.Load()
-	if producer == nil {
-		w.Header().Set("Retry-After", "1")
-		writeProblem(w, requestID, http.StatusServiceUnavailable, ProblemTransportUnavailable,
-			"Transport unavailable: the operation was not applied", "gateway is not connected to Kafka yet")
-		return
-	}
 	keys := r.Header.Values(wire.IdempotencyKeyHeader)
 	if len(keys) > 1 {
 		writeProblem(w, requestID, http.StatusBadRequest, ProblemInvalidRequest, "Invalid request", "multiple Idempotency-Key headers")
-		return
+		return wire.Command{}, nil, false
 	}
 	var idemKey string
 	if len(keys) == 1 {
@@ -359,7 +530,7 @@ func (g *Gateway) mutate(w http.ResponseWriter, r *http.Request, requestID strin
 		if err := wire.ValidateIdempotencyKey(idemKey); err != nil || idemKey == "" {
 			writeProblem(w, requestID, http.StatusBadRequest, ProblemInvalidRequest, "Invalid request",
 				"Idempotency-Key must be 1 to 255 printable ASCII characters")
-			return
+			return wire.Command{}, nil, false
 		}
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, wire.MaxBodyBytes))
@@ -368,11 +539,11 @@ func (g *Gateway) mutate(w http.ResponseWriter, r *http.Request, requestID strin
 		if errors.As(err, &tooBig) {
 			writeProblem(w, requestID, http.StatusRequestEntityTooLarge, ProblemPayloadTooLarge, "Payload too large",
 				fmt.Sprintf("request bodies are limited to %d bytes", wire.MaxBodyBytes))
-			return
+			return wire.Command{}, nil, false
 		}
 		log.Info("request body read failed", "err", err)
 		writeProblem(w, requestID, http.StatusBadRequest, ProblemInvalidRequest, "Invalid request", "request body could not be read")
-		return
+		return wire.Command{}, nil, false
 	}
 
 	now := start.UTC()
@@ -403,11 +574,30 @@ func (g *Gateway) mutate(w http.ResponseWriter, r *http.Request, requestID strin
 		// contract refuses (e.g. a header name that is not a token).
 		log.Info("request refused by wire contract", "err", err)
 		writeProblem(w, requestID, http.StatusBadRequest, ProblemInvalidRequest, "Invalid request", err.Error())
+		return wire.Command{}, nil, false
+	}
+	return cmd, rec, true
+}
+
+func (g *Gateway) mutate(w http.ResponseWriter, r *http.Request, requestID string, svc *service, match apispec.Match, caller wire.Caller) {
+	start := time.Now()
+	log := g.log.With("requestId", requestID, "operation", match.Operation.ID)
+	producer := g.producer.Load()
+	if producer == nil {
+		w.Header().Set("Retry-After", "1")
+		writeProblem(w, requestID, http.StatusServiceUnavailable, ProblemTransportUnavailable,
+			"Transport unavailable: the operation was not applied", "gateway is not connected to Kafka yet")
 		return
 	}
+	cmd, rec, ok := g.buildSignedCommand(w, r, requestID, svc, match, caller, start)
+	if !ok {
+		return
+	}
+	deadline := cmd.Deadline
+	idemKey := cmd.IdempotencyKey
 
 	// Registered before producing: the Response cannot overtake its waiter.
-	reply := g.replies.register(requestID)
+	reply := g.replies.register(requestID, svc.Spec.Name())
 	defer g.replies.forget(requestID)
 
 	// The command outlives the connection (D4): a caller hanging up must not

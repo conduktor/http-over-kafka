@@ -13,9 +13,21 @@ import (
 	"github.com/conduktor/http-over-kafka/internal/apispec"
 	"github.com/conduktor/http-over-kafka/internal/identity"
 	"github.com/conduktor/http-over-kafka/internal/kafkaenv"
+	"github.com/conduktor/http-over-kafka/internal/telemetry"
 	"github.com/conduktor/http-over-kafka/internal/wire"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
+)
+
+var (
+	deriverEventsTotal = telemetry.RegisterCounter(
+		"hok_deriver_events_total",
+		"Business events derived and committed by the deriver.",
+	)
+	deriverFailuresTotal = telemetry.RegisterCounter(
+		"hok_deriver_failures_total",
+		"Event derivation failures published to http.event-failures.<service>.",
+	)
 )
 
 // Record headers. Events use the CloudEvents Kafka binding, binary mode: the
@@ -93,7 +105,11 @@ type Config struct {
 	// BridgeKeys authenticate Results (D10). Required: without them any
 	// writer of the result topic could mint domain events.
 	BridgeKeys identity.TrustedKeys
-	Logger     *slog.Logger
+	// GatewayKeys authenticate ObservedResults emitted by the gateway for
+	// operations declared x-conduktor-mode: observe. Optional: when zero, any
+	// ObservedResult is rejected as not_authentic.
+	GatewayKeys identity.TrustedKeys
+	Logger      *slog.Logger
 	// SessionTimeout (default 10s) bounds how long a dead instance's
 	// partitions stay frozen before another instance takes them, and is
 	// also the transaction timeout, which bounds how long its open
@@ -146,6 +162,9 @@ func New(cfg Config) (*Deriver, error) {
 	}
 	if cfg.BridgeKeys.Role() != identity.RoleBridge {
 		return nil, fmt.Errorf("events: bridge keys are required to authenticate results (have %q keys)", cfg.BridgeKeys.Role())
+	}
+	if !cfg.GatewayKeys.IsZero() && cfg.GatewayKeys.Role() != identity.RoleGateway {
+		return nil, fmt.Errorf("events: gateway keys must have %q role (have %q keys)", identity.RoleGateway, cfg.GatewayKeys.Role())
 	}
 	if err := wire.ValidateName("deriver instance", cfg.Instance); err != nil {
 		return nil, err
@@ -295,19 +314,45 @@ func (d *Deriver) process(ctx context.Context, r *kgo.Record, pending dedupSet) 
 	svc := d.cfg.Service.Name()
 	pos := Position{Topic: r.Topic, Partition: r.Partition, Offset: r.Offset}
 	fail := func(f Failure) []*kgo.Record { return []*kgo.Record{d.failure(f, pos)} }
-	res, err := wire.DecodeResult(r, d.cfg.BridgeKeys)
+
+	var (
+		res      wire.Result
+		err      error
+		observed = recordType(r) == wire.TypeObservedResult
+	)
+	if observed {
+		res, err = wire.DecodeObservedResult(r, d.cfg.GatewayKeys)
+	} else {
+		res, err = wire.DecodeResult(r, d.cfg.BridgeKeys)
+	}
 	switch {
 	case errors.Is(err, wire.ErrNotAuthentic):
-		// Not from the bridge: whatever it claims never happened as far as
-		// we can prove. Recorded, never derived, never retried.
+		// Not from the authoritative role: whatever it claims never happened as
+		// far as we can prove. Recorded, never derived, never retried.
 		details := []string{err.Error()}
-		if claim, cerr := wire.DecodeResultUnverified(r); cerr == nil {
+		unverified := wire.DecodeResultUnverified
+		if observed {
+			unverified = wire.DecodeObservedResultUnverified
+		}
+		if claim, cerr := unverified(r); cerr == nil {
 			details = append(details, fmt.Sprintf("claims requestId %s, operation %s, status %d",
 				claim.Command.RequestID, claim.Command.OperationID, claim.Response.Status))
 		}
 		return fail(Failure{Reason: ReasonNotAuthentic, Details: details})
 	case err != nil:
 		return fail(Failure{Reason: ReasonUndecodableResult, Details: []string{err.Error()}})
+	}
+	if observed {
+		if op, ok := d.cfg.Service.Operation(res.Command.OperationID); !ok || op.Mode != apispec.ModeObserve {
+			return fail(Failure{
+				Reason: ReasonNotAuthentic,
+				Details: []string{
+					fmt.Sprintf("observed result for non-observe operation %q", res.Command.OperationID),
+					fmt.Sprintf("claims requestId %s, operation %s, status %d",
+						res.Command.RequestID, res.Command.OperationID, res.Response.Status),
+				},
+			})
+		}
 	}
 	f := Failure{Service: svc, OperationID: res.Command.OperationID, RequestID: res.Command.RequestID}
 	if err := d.routed(ctx, r, res.Command); err != nil {
@@ -343,6 +388,7 @@ func (d *Deriver) process(ctx context.Context, r *kgo.Record, pending dedupSet) 
 	}
 	e := dedupEntry{V: wire.Version, RequestID: id, CompletedAt: res.CompletedAt, Event: ev.Topic, Result: pos}
 	pending[id] = e
+	deriverEventsTotal.Inc(telemetry.Labels{"service": svc, "topic": ev.Topic, "type": ev.Type})
 	return []*kgo.Record{EventRecord(*ev), dedupRecord(svc, e)}
 }
 
@@ -391,6 +437,7 @@ func (d *Deriver) resultPartitions(ctx context.Context) (int32, error) {
 
 func (d *Deriver) failure(f Failure, pos Position) *kgo.Record {
 	f.V, f.Service, f.Result = wire.Version, d.cfg.Service.Name(), pos
+	deriverFailuresTotal.Inc(telemetry.Labels{"service": f.Service, "reason": f.Reason})
 	d.log.Warn("event not derived", "reason", f.Reason, "details", f.Details,
 		"requestId", f.RequestID, "operationId", f.OperationID, "result", pos)
 	value, err := marshalCompact(f)
@@ -423,4 +470,13 @@ func EventRecord(ev Event) *kgo.Record {
 		h = append(h, kgo.RecordHeader{Key: ceTraceParent, Value: []byte(ev.TraceParent)})
 	}
 	return &kgo.Record{Topic: ev.Topic, Key: ev.Key, Value: ev.Value, Headers: h}
+}
+
+func recordType(r *kgo.Record) string {
+	for _, h := range r.Headers {
+		if h.Key == wire.HeaderType {
+			return string(h.Value)
+		}
+	}
+	return ""
 }

@@ -136,9 +136,13 @@ func Suggest(ctx context.Context, opts Options) (*Result, error) {
 		return nil, err
 	}
 
+	norm, err := apispec.NormalizeOpenAPI(opts.Spec)
+	if err != nil {
+		return nil, fmt.Errorf("suggest: normalize openapi: %w", err)
+	}
 	loader := openapi3.NewLoader()
 	loader.IsExternalRefsAllowed = false
-	doc, err := loader.LoadFromData(opts.Spec)
+	doc, err := loader.LoadFromData(norm)
 	if err != nil {
 		return nil, fmt.Errorf("suggest: load openapi: %w", err)
 	}

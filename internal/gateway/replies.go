@@ -13,19 +13,31 @@ import (
 // Every entry is removed by the handler that registered it, whatever the exit
 // path (reply, timeout, client gone, produce failure): the map holds at most
 // one entry per request currently being served.
-type replies struct {
-	mu      sync.Mutex
-	pending map[string]chan wire.Response
+type pendingReply struct {
+	service string
+	ch      chan wire.Response
 }
 
-func newReplies() *replies { return &replies{pending: map[string]chan wire.Response{}} }
+type replies struct {
+	mu      sync.Mutex
+	pending map[string]pendingReply
+}
 
-func (r *replies) register(requestID string) <-chan wire.Response {
+func newReplies() *replies { return &replies{pending: map[string]pendingReply{}} }
+
+func (r *replies) register(requestID, service string) <-chan wire.Response {
 	ch := make(chan wire.Response, 1)
 	r.mu.Lock()
-	r.pending[requestID] = ch
+	r.pending[requestID] = pendingReply{service: service, ch: ch}
 	r.mu.Unlock()
 	return ch
+}
+
+func (r *replies) serviceOf(requestID string) (string, bool) {
+	r.mu.Lock()
+	p, ok := r.pending[requestID]
+	r.mu.Unlock()
+	return p.service, ok
 }
 
 func (r *replies) forget(requestID string) {
@@ -39,11 +51,11 @@ func (r *replies) forget(requestID string) {
 // is dropped instead of blocking, and the buffered send never blocks.
 func (r *replies) deliver(resp wire.Response) bool {
 	r.mu.Lock()
-	ch, ok := r.pending[resp.RequestID]
+	p, ok := r.pending[resp.RequestID]
 	delete(r.pending, resp.RequestID)
 	r.mu.Unlock()
 	if ok {
-		ch <- resp
+		p.ch <- resp
 	}
 	return ok
 }

@@ -49,6 +49,7 @@ type Entry struct {
 	Caller       *wire.Caller `json:"caller,omitempty"`
 	Authenticity string       `json:"authenticity"`
 	AuthError    string       `json:"authError,omitempty"`
+	Mode         string       `json:"mode,omitempty"`
 	Idempotent   bool         `json:"idempotent,omitempty"` // an Idempotency-Key was sent
 	Outcome      wire.Outcome `json:"outcome,omitempty"`
 	Status       int          `json:"status,omitempty"`
@@ -104,6 +105,24 @@ func (a Auditor) Entry(r *kgo.Record) Entry {
 			return unreadable(e, err)
 		}
 		e.Kind, e.At = "completed", res.CompletedAt
+		describe(&e, res.Command)
+		e.Outcome, e.Status, e.Fault = res.Outcome, res.Response.Status, res.Response.Fault
+		if res.Response.UpstreamStatus != 0 {
+			e.Status = res.Response.UpstreamStatus
+		}
+	case wire.TypeObservedResult:
+		e.Authenticity, e.AuthError = a.check(a.GatewayKeys, func() error {
+			_, err := wire.DecodeObservedResult(r, a.GatewayKeys)
+			if err != nil && !errors.Is(err, wire.ErrNotAuthentic) {
+				return wire.VerifySignature(r, a.GatewayKeys) // authentic but malformed
+			}
+			return err
+		})
+		res, err := wire.DecodeObservedResultUnverified(r)
+		if err != nil {
+			return unreadable(e, err)
+		}
+		e.Kind, e.At, e.Mode = "completed", res.CompletedAt, "observe"
 		describe(&e, res.Command)
 		e.Outcome, e.Status, e.Fault = res.Outcome, res.Response.Status, res.Response.Fault
 		if res.Response.UpstreamStatus != 0 {

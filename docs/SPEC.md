@@ -158,15 +158,19 @@ The decisions below fix the observable *behavior*. The *how* belongs to each com
 
 **D14 — The identity of the dedup state is verified, never assumed.** Partition count, topic IDs, retention policy, durability (RF, min.insync.replicas, unclean election) and the authenticity of every record are part of the state. Any mismatch makes the service refuse to serve, with the reset procedure in the message. An error where the broker does not answer is retried; a broker answer that proves a mismatch is fatal. A fresh memory never executes a command older than itself (502 `outcome_unknown`, key reserved). If history is incomplete, "blind" mode until the end of the window. Origin: five double-charge paths reproduced by the verifier, all through operator action.
 
-**D15 — One topic, one creator: its producer.** The gateway creates `http.requests.<svc>` and its reply topic. The bridge creates results, state and layout, with the partition count read from the command topic. The deriver creates events, event-failures and event-dedup.
+**D15 — One topic, one creator: its producer.** The gateway creates `http.requests.<svc>` and its reply topic (plus `http.results.<svc>` when any operation of `<svc>` uses `observe` mode). The bridge creates results, state and layout, with the partition count read from the command topic. The deriver creates events, event-failures and event-dedup.
 
-## Known limits (final POC state)
+**D16 — Progressive delivery modes (`observe`, `sync`, `async`) preserve D10 authenticity.** Operations (or whole services via `x-conduktor-mode` / `HOK_DEFAULT_MODE`) can start in `observe` mode (direct HTTP proxy to B with zero Kafka availability coupling) or `async` mode (`202 Accepted` after `acks=all` command commit, status queryable at `GET /_hok/requests/{requestId}`). In `observe` mode, the gateway never signs `result.v1`; it signs `observed-result.v1` under `http-over-kafka/observed-result/v1`, which `deriver` accepts *only* when verified against `HOK_TRUSTED_GATEWAY_KEYS` *and* the operation declares `observe` mode.
 
-- The no-double-effect guarantee assumes an `Idempotency-Key` and holds only within the retention window (24 h). A retry without a key after a 504 is a new request (D4).
-- Added latency (laptop, 1 broker, RF=1): about +2 ms P50 / +3.5 ms P99 at c=1; +6 ms P50 / +12–15 ms P99 at c=8. Never measured with RF=3 or multiple brokers. Multi-broker durability paths are only unit-tested.
-- Blind mode: after a history purge followed by a reset, commands with an unknown key get `outcome_unknown` for about 25 h.
-- Anyone who can write to an internal topic can stop a service (forged state → refusal to serve) or suppress events (`http.event-dedup`). Signatures detect; only ACLs prevent.
-- No per-service signing key: a compromised bridge can sign another service's Results.
-- An unknown outcome never produces an event (D13): the event stream can be incomplete relative to B's state.
-- Secrets not declared in the contract's `securitySchemes` pass through Kafka (D12).
-- State reload (bridge, deriver) is O(state) on every rebalance: fine for the POC, not for high volume.
+**D17 — Per-service bridge key isolation and enterprise auth.** `HOK_TRUSTED_BRIDGE_KEYS` supports `<service>@<kid>:<pub>` scoping so a bridge key for service X cannot sign `Result` or `Response` records for service Y. Caller authentication supports standard enterprise OIDC/JWKS (`RS256`/`ES256`/`EdDSA`), trusted service-mesh headers, and dev/PoC anonymous evaluation; Kafka clients support TLS/mTLS and SASL (`PLAIN`, `SCRAM`, `OAUTHBEARER`/OIDC).
+
+**D18 — Compressed dedup state and build-time contract generation.** State entries > 512 bytes in `http.bridge-state.<svc>` are zstd-compressed on wire (signed over exact compressed bytes) and kept compressed in memory until an idempotent replay occurs. `hok suggest` proposes `x-conduktor-event` mappings at build time (always gated by `apispec.Load`), and `hok asyncapi` / `hok schemas` derive typed JSON Schemas and AsyncAPI 3.0 contracts from OpenAPI 3.0/3.1 specs.
+
+## Known limits (current state)
+
+- In `sync` mode, the no-double-effect guarantee assumes an `Idempotency-Key` on caller retries and holds within the retention window (24 h). A retry without a key after a `504` is a new request (D4).
+- In `observe` mode, HTTP calls bypass the Kafka write-ahead log by design: if Kafka is down or the async queue overflows, HTTP calls still succeed and `hok_gateway_observed_dropped_total` increments.
+- Blind mode: after a history purge followed by a state reset in `sync`/`async` mode, keyed commands with an unseen key get `outcome_unknown` until the 24 h window passes.
+- Anyone who can write to internal topics can trigger fail-closed refusal on state tampering; Ed25519 signatures detect tampering, Kafka ACLs prevent it.
+- State index reload (`bridge`, `deriver`) remains `O(keys)` on partition reassignment (payloads are zstd-compressed; local disk checkpointing is tracked in issue #20).
+- Not supported on `sync`/`async` transported bodies: WebSocket, SSE, streaming bodies > 1 MiB, multipart.

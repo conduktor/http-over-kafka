@@ -301,3 +301,272 @@ paths:
 		t.Fatal("requirement on an undeclared scheme must fail at load")
 	}
 }
+
+func TestDeliveryModes(t *testing.T) {
+	// Default: mutations are ModeSync, reads have empty Mode.
+	orders := mustLoad(t, "orders", api.Orders)
+	for _, op := range orders.Operations() {
+		want := apispec.Mode("")
+		if op.Transported() {
+			want = apispec.ModeSync
+		}
+		if op.Mode != want {
+			t.Errorf("%s %s (%s): mode=%q, want %q", op.Method, op.PathTemplate, op.ID, op.Mode, want)
+		}
+	}
+
+	// Document-root default + operation-level overrides + non-mutation unaffected.
+	doc := []byte(`
+openapi: 3.0.3
+info: { title: Modes, version: 1.0.0 }
+x-conduktor-mode: observe
+paths:
+  /items:
+    get:  { operationId: listItems,  responses: { '200': { description: ok } } }
+    head: { operationId: headItems,  responses: { '200': { description: ok } } }
+    post: { operationId: createItem, responses: { '201': { description: ok } } }
+    put:  { operationId: putItem,    x-conduktor-mode: async, responses: { '200': { description: ok } } }
+    delete: { operationId: delItem,  x-conduktor-mode: sync,  responses: { '204': { description: ok } } }
+`)
+	s := mustLoad(t, "items", doc)
+	wantModes := map[string]apispec.Mode{
+		"listItems":  "",
+		"headItems":  "",
+		"createItem": apispec.ModeObserve,
+		"putItem":    apispec.ModeAsync,
+		"delItem":    apispec.ModeSync,
+	}
+	for id, want := range wantModes {
+		op, ok := s.Operation(id)
+		if !ok || op.Mode != want {
+			t.Errorf("%s: got ok=%v mode=%q, want %q", id, ok, op.Mode, want)
+		}
+	}
+
+	// LoadOptions.DefaultMode (e.g. HOK_DEFAULT_MODE=observe) sets default for
+	// unannotated specs, but explicit YAML x-conduktor-mode (root or operation) wins.
+	unannotated, err := apispec.LoadWithOptions("orders", api.Orders, apispec.LoadOptions{DefaultMode: apispec.ModeObserve})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if op, _ := unannotated.Operation("createOrder"); op.Mode != apispec.ModeObserve {
+		t.Fatalf("createOrder with DefaultMode=observe: got %q", op.Mode)
+	}
+	if op, _ := unannotated.Operation("listOrders"); op.Mode != "" {
+		t.Fatalf("GET listOrders must keep empty mode, got %q", op.Mode)
+	}
+
+	// Explicit root x-conduktor-mode: observe wins over DefaultMode: ModeAsync.
+	withRoot, err := apispec.LoadWithOptions("items", doc, apispec.LoadOptions{DefaultMode: apispec.ModeAsync})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if op, _ := withRoot.Operation("createItem"); op.Mode != apispec.ModeObserve {
+		t.Fatalf("root x-conduktor-mode must win over DefaultMode, got %q", op.Mode)
+	}
+	if op, _ := withRoot.Operation("delItem"); op.Mode != apispec.ModeSync {
+		t.Fatalf("operation x-conduktor-mode must win over root & DefaultMode, got %q", op.Mode)
+	}
+
+	// Rejections at startup.
+	badSpecs := map[string]string{
+		"mode on GET": `
+openapi: 3.0.3
+info: { title: T, version: '1' }
+paths:
+  /o:
+    get: { operationId: g, x-conduktor-mode: observe, responses: { '200': { description: ok } } }`,
+		"mode on HEAD": `
+openapi: 3.0.3
+info: { title: T, version: '1' }
+paths:
+  /o:
+    head: { operationId: h, x-conduktor-mode: async, responses: { '200': { description: ok } } }`,
+		"mode on path item": `
+openapi: 3.0.3
+info: { title: T, version: '1' }
+paths:
+  /o:
+    x-conduktor-mode: observe
+    post: { operationId: p, responses: { '201': { description: ok } } }`,
+		"unknown mode on operation": `
+openapi: 3.0.3
+info: { title: T, version: '1' }
+paths:
+  /o:
+    post: { operationId: p, x-conduktor-mode: fire-and-forget, responses: { '201': { description: ok } } }`,
+		"non-string mode on operation": `
+openapi: 3.0.3
+info: { title: T, version: '1' }
+paths:
+  /o:
+    post: { operationId: p, x-conduktor-mode: true, responses: { '201': { description: ok } } }`,
+		"unknown mode at root": `
+openapi: 3.0.3
+info: { title: T, version: '1' }
+x-conduktor-mode: shadow
+paths:
+  /o:
+    post: { operationId: p, responses: { '201': { description: ok } } }`,
+		"unknown extension at root": `
+openapi: 3.0.3
+info: { title: T, version: '1' }
+x-conduktor-default-mode: observe
+paths:
+  /o:
+    post: { operationId: p, responses: { '201': { description: ok } } }`,
+	}
+	for name, raw := range badSpecs {
+		if _, err := apispec.Load("svc", []byte(raw)); err == nil {
+			t.Errorf("%s: unexpectedly accepted", name)
+		}
+	}
+	if _, err := apispec.LoadWithOptions("orders", api.Orders, apispec.LoadOptions{DefaultMode: "bogus"}); err == nil {
+		t.Error("invalid LoadOptions.DefaultMode accepted")
+	}
+}
+
+func TestOpenAPI31Compatibility(t *testing.T) {
+	spec31YAML := []byte(`
+openapi: "3.1.0"
+jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
+x-conduktor-mode: observe
+info:
+  title: Orders 3.1
+  summary: OpenAPI 3.1 brownfield service
+  version: 2.0.0
+  license:
+    name: Apache 2.0
+    identifier: Apache-2.0
+paths:
+  /orders:
+    post:
+      operationId: createOrder
+      x-conduktor-event:
+        on: 201
+        topic: orders.events
+        type: OrderCreated
+        key: $.response.body.id
+        value:
+          id: $.response.body.id
+          currency: $.request.body.currency
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateOrderRequest'
+              description: Sibling description allowed in 3.1
+      responses:
+        201:
+          description: created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+    get:
+      operationId: listOrders
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: ["integer", "null"]
+            exclusiveMinimum: 0
+            exclusiveMaximum: 100
+      responses:
+        200:
+          description: ok
+  /orders/{id}/cancel:
+    post:
+      operationId: cancelOrder
+      x-conduktor-mode: async
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            examples: ["ord_123"]
+      responses:
+        202:
+          description: accepted
+components:
+  schemas:
+    CreateOrderRequest:
+      type: object
+      required: [currency, amount]
+      properties:
+        currency:
+          type: string
+          const: "USD"
+        note:
+          type: ["string", "null"]
+        discount:
+          anyOf:
+            - type: number
+              exclusiveMinimum: 0
+              exclusiveMaximum: 50.5
+            - type: "null"
+        # Properties literally named after JSON Schema keywords must not be rewritten as keywords:
+        const:
+          type: ["string", "null"]
+        type:
+          const: "standard"
+        tags:
+          type: array
+    Order:
+      type: object
+      required: [id]
+      properties:
+        id:
+          type: string
+        metadata:
+          type: ["object", "string", "null"]
+`)
+	s := mustLoad(t, "orders", spec31YAML)
+
+	create, ok := s.Operation("createOrder")
+	if !ok || create.Mode != apispec.ModeObserve || create.Event == nil || create.Event.Type != "OrderCreated" {
+		t.Fatalf("createOrder: %+v", create)
+	}
+	cancel, ok := s.Operation("cancelOrder")
+	if !ok || cancel.Mode != apispec.ModeAsync {
+		t.Fatalf("cancelOrder: %+v", cancel)
+	}
+	list, ok := s.Operation("listOrders")
+	if !ok || list.Mode != "" {
+		t.Fatalf("listOrders: %+v", list)
+	}
+
+	// JSON OpenAPI 3.1.1 document also loads and validates cleanly.
+	spec31JSON := []byte(`{
+		"openapi": "3.1.1",
+		"info": {"title": "JSON31", "summary": "3.1.1 JSON", "version": "1.0.0"},
+		"x-conduktor-mode": "async",
+		"paths": {
+			"/jobs": {
+				"post": {
+					"operationId": "submitJob",
+					"requestBody": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"type": "object",
+									"properties": {
+										"priority": {"type": ["null", "integer"], "exclusiveMinimum": 0, "exclusiveMaximum": 10},
+										"kind": {"const": "batch"}
+									}
+								}
+							}
+						}
+					},
+					"responses": {"202": {"description": "queued"}}
+				}
+			}
+		}
+	}`)
+	js := mustLoad(t, "jobs", spec31JSON)
+	if op, ok := js.Operation("submitJob"); !ok || op.Mode != apispec.ModeAsync {
+		t.Fatalf("submitJob: %+v", op)
+	}
+}

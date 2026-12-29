@@ -153,11 +153,14 @@ type gw struct {
 }
 
 type gwOpts struct {
-	instance string
-	brokers  []string
-	timeout  time.Duration
-	onTiming func(gateway.Timing)
-	onLog    func(line string)
+	instance         string
+	brokers          []string
+	timeout          time.Duration
+	onTiming         func(gateway.Timing)
+	onLog            func(line string)
+	observeQueueSize int
+	asyncCacheSize   int
+	asyncCacheTTL    time.Duration
 }
 
 // startGateway runs a gateway for the given services and waits until it can
@@ -175,17 +178,20 @@ func startGateway(t testing.TB, o gwOpts, services ...gateway.Service) *gw {
 	}
 	k := keys()
 	g, err := gateway.New(gateway.Config{
-		Instance:   o.instance,
-		Services:   services,
-		Auth:       &gateway.Authenticator{Keys: k.idpRing, Issuer: testIssuer, Audience: testAudience, Leeway: 30 * time.Second},
-		Signer:     k.gateway,
-		BridgeKeys: k.bridgeTrust,
-		Brokers:    o.brokers,
-		Timeout:    o.timeout,
-		CommandTTL: 5 * time.Minute,
-		Partitions: 3,
-		Logger:     slog.New(slog.NewTextHandler(testWriter{t, o.onLog}, &slog.HandlerOptions{Level: slog.LevelWarn})),
-		OnTiming:   o.onTiming,
+		Instance:         o.instance,
+		Services:         services,
+		Auth:             &gateway.Authenticator{Keys: k.idpRing, Issuer: testIssuer, Audience: testAudience, Leeway: 30 * time.Second},
+		Signer:           k.gateway,
+		BridgeKeys:       k.bridgeTrust,
+		Brokers:          o.brokers,
+		Timeout:          o.timeout,
+		CommandTTL:       5 * time.Minute,
+		Partitions:       3,
+		Logger:           slog.New(slog.NewTextHandler(testWriter{t, o.onLog}, &slog.HandlerOptions{Level: slog.LevelWarn})),
+		OnTiming:         o.onTiming,
+		ObserveQueueSize: o.observeQueueSize,
+		AsyncCacheSize:   o.asyncCacheSize,
+		AsyncCacheTTL:    o.asyncCacheTTL,
 	})
 	if err != nil {
 		t.Fatal(err)

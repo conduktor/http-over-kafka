@@ -37,7 +37,7 @@ func ParseCredentials(service, s string) (Credentials, error) {
 // Alternative picks the first alternative of op's security requirement that
 // c satisfies. ok is false when none is.
 func (c Credentials) Alternative(op *Operation) (alt []string, ok bool) {
-	if op.Security == nil {
+	if op == nil || op.Security == nil {
 		return nil, true
 	}
 	for _, a := range op.Security {

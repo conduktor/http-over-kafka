@@ -232,6 +232,59 @@ func TestAuditReadsMutationStream(t *testing.T) {
 	}
 }
 
+func TestAuditObservedResults(t *testing.T) {
+	svc := "orders"
+	gw := signerFor(t, identity.RoleGateway)
+	bridge := signerFor(t, identity.RoleBridge)
+
+	cmd := command(t, svc)
+	resp := wire.Response{
+		V:         wire.Version,
+		RequestID: cmd.RequestID,
+		Status:    201,
+		Headers:   wire.Headers{"content-type": {"application/json"}, "set-cookie": {"sid=" + secret}},
+		Body:      wire.NewBody([]byte(`{"id":"ord_obs","card":"` + secret + `"}`)),
+	}
+	res, err := wire.NewResult(cmd, resp, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	obsRec, err := wire.EncodeObservedResult(res, gw)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	aud := audit.Auditor{GatewayKeys: gw.Self(), BridgeKeys: bridge.Self()}
+	e := aud.Entry(obsRec)
+	if e.Kind != "completed" || e.Mode != "observe" || e.Authenticity != audit.Authentic ||
+		e.Outcome != wire.OutcomeSucceeded || e.Status != 201 || e.RequestID != cmd.RequestID {
+		t.Fatalf("authentic observed entry: %+v", e)
+	}
+	raw, err := json.Marshal(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte(secret)) {
+		t.Fatalf("observed audit entry leaked secret: %s", raw)
+	}
+
+	// Unverified when GatewayKeys are absent.
+	if got := (audit.Auditor{BridgeKeys: bridge.Self()}).Entry(obsRec).Authenticity; got != audit.Unverified {
+		t.Fatalf("without gateway keys: %q, want %q", got, audit.Unverified)
+	}
+	// Swapped role keys fail verification.
+	if got := (audit.Auditor{GatewayKeys: bridge.Self()}).Entry(obsRec).Authenticity; got != audit.NotAuthentic {
+		t.Fatalf("with bridge keys in GatewayKeys: %q, want %q", got, audit.NotAuthentic)
+	}
+	// Altered payload flagged not-authentic while keeping claimed caller visible.
+	tampered := *obsRec
+	tampered.Value = bytes.Replace(bytes.Clone(obsRec.Value), []byte(`"checkout"`), []byte(`"mallory"`), 1)
+	te := aud.Entry(&tampered)
+	if te.Authenticity != audit.NotAuthentic || te.AuthError == "" || te.Caller == nil || te.Caller.Application != "mallory" {
+		t.Fatalf("tampered observed entry: %+v", te)
+	}
+}
+
 func signerFor(t *testing.T, role identity.Role) *identity.Signer {
 	t.Helper()
 	signing, _, err := identity.Generate("audit-test-" + string(role))

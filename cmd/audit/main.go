@@ -9,18 +9,24 @@
 //	HOK_TRUSTED_BRIDGE_KEYS   public keys checking results
 //	                         either may be absent: that role's entries are then
 //	                         marked "unverified", never "authentic"
+//	HOK_ADMIN_ADDR           optional: serves /healthz and /metrics (e.g. :9083)
 package main
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
+	"time"
 
 	"github.com/conduktor/http-over-kafka/internal/audit"
 	"github.com/conduktor/http-over-kafka/internal/identity"
 	"github.com/conduktor/http-over-kafka/internal/kafkaenv"
+	"github.com/conduktor/http-over-kafka/internal/telemetry"
 )
 
 func main() {
@@ -56,6 +62,23 @@ func run() error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	if adminAddr := strings.TrimSpace(os.Getenv("HOK_ADMIN_ADDR")); adminAddr != "" {
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+		mux.Handle("GET /metrics", telemetry.DefaultHandler())
+		mux.Handle("HEAD /metrics", telemetry.DefaultHandler())
+		srv := &http.Server{Addr: adminAddr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+		go func() {
+			if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				slog.Error("audit admin server failed", "err", err)
+			}
+		}()
+		defer func() {
+			sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(sctx)
+		}()
+	}
 	cfg.Brokers, cfg.Group, cfg.Out = brokers, group, os.Stdout
 	return audit.Run(ctx, cfg)
 }
