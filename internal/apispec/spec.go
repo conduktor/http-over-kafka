@@ -104,6 +104,9 @@ type Operation struct {
 	// ReadModel is the x-conduktor-read-model projection config on GET
 	// operations, nil when GET/HEAD should passthrough straight to B.
 	ReadModel *ReadModel
+	// Policy holds the effective merged global -> service -> operation
+	// governance and upstream-protection policy.
+	Policy Policy
 	// Security lists alternative sets of SecurityScheme names B requires for
 	// this operation (operation-level, else document-level). Nil: none. An
 	// empty set among them: anonymous calls are accepted.
@@ -155,9 +158,14 @@ type Service struct {
 	byID    map[string]*Operation
 	schemes map[string]SecurityScheme
 	secrets Secrets
+	policy  Policy
 }
 
 func (s *Service) Name() string { return s.name }
+
+// Policy returns the effective service-level policy (global DefaultPolicy merged
+// with any document-root x-conduktor-policy).
+func (s *Service) Policy() Policy { return s.policy }
 
 // Operation returns the operation with the given operationId.
 func (s *Service) Operation(id string) (*Operation, bool) {
@@ -190,6 +198,9 @@ type LoadOptions struct {
 	// x-conduktor-event mappings that do not specify an explicit format field.
 	// Empty means EventFormatJSON.
 	DefaultEventFormat EventFormat
+	// DefaultPolicy sets global platform governance defaults merged underneath
+	// service-level and operation-level x-conduktor-policy declarations.
+	DefaultPolicy Policy
 }
 
 func LoadFile(service, path string) (*Service, error) {
@@ -247,7 +258,7 @@ func LoadWithOptions(service string, data []byte, opts LoadOptions) (*Service, e
 		return nil, fmt.Errorf("%s: validate: %w", service, err)
 	}
 	for name := range doc.Extensions {
-		if strings.HasPrefix(name, extPrefix) && name != ExtMode {
+		if strings.HasPrefix(name, extPrefix) && name != ExtMode && name != ExtPolicy {
 			return nil, fmt.Errorf("%s: unknown extension %q", service, name)
 		}
 	}
@@ -258,7 +269,15 @@ func LoadWithOptions(service string, data []byte, opts LoadOptions) (*Service, e
 		}
 		defaultMode = m
 	}
-	s := &Service{name: service, byID: map[string]*Operation{}}
+	servicePolicy := opts.DefaultPolicy
+	if v, ok := doc.Extensions[ExtPolicy]; ok {
+		docPol, err := parsePolicyExt(v)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %s: %w", service, ExtPolicy, err)
+		}
+		servicePolicy = MergePolicy(servicePolicy, docPol)
+	}
+	s := &Service{name: service, byID: map[string]*Operation{}, policy: servicePolicy}
 	if s.schemes, s.secrets, err = loadSecurity(doc); err != nil {
 		return nil, fmt.Errorf("%s: %w", service, err)
 	}
@@ -281,7 +300,7 @@ func LoadWithOptions(service string, data []byte, opts LoadOptions) (*Service, e
 		shapes[shape] = tmpl
 		r := route{template: tmpl, segs: segs, ops: map[string]*Operation{}}
 		for method, o := range item.Operations() {
-			op, err := buildOperation(service, method, tmpl, segs, o, defaultMode, defaultEventFormat, s.secrets)
+			op, err := buildOperation(service, method, tmpl, segs, o, defaultMode, defaultEventFormat, servicePolicy, s.secrets)
 			if err != nil {
 				return nil, fmt.Errorf("%s: %s %s: %w", service, method, tmpl, err)
 			}
@@ -346,8 +365,8 @@ func shapeOf(segs []segment) string {
 	return b.String()
 }
 
-func buildOperation(service, method, tmpl string, segs []segment, o *openapi3.Operation, defaultMode Mode, defaultEventFormat EventFormat, secrets Secrets) (*Operation, error) {
-	op := &Operation{Service: service, ID: o.OperationID, Method: method, PathTemplate: tmpl}
+func buildOperation(service, method, tmpl string, segs []segment, o *openapi3.Operation, defaultMode Mode, defaultEventFormat EventFormat, servicePolicy Policy, secrets Secrets) (*Operation, error) {
+	op := &Operation{Service: service, ID: o.OperationID, Method: method, PathTemplate: tmpl, Policy: MergePolicy(Policy{}, servicePolicy)}
 	if op.Transported() {
 		op.Mode = defaultMode
 		if op.ID == "" {
@@ -355,9 +374,16 @@ func buildOperation(service, method, tmpl string, segs []segment, o *openapi3.Op
 		}
 	}
 	for name := range o.Extensions {
-		if strings.HasPrefix(name, extPrefix) && name != ExtEvent && name != ExtRetrySafe && name != ExtMode && name != ExtReadModel {
+		if strings.HasPrefix(name, extPrefix) && name != ExtEvent && name != ExtRetrySafe && name != ExtMode && name != ExtReadModel && name != ExtPolicy {
 			return nil, fmt.Errorf("unknown extension %q", name)
 		}
+	}
+	if v, ok := o.Extensions[ExtPolicy]; ok {
+		opPol, err := parsePolicyExt(v)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", ExtPolicy, err)
+		}
+		op.Policy = MergePolicy(servicePolicy, opPol)
 	}
 	if v, ok := o.Extensions[ExtMode]; ok {
 		if !op.Transported() {

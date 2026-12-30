@@ -75,8 +75,16 @@ func (g *Gateway) observe(w http.ResponseWriter, r *http.Request, requestID stri
 	alt, _ := svc.Credentials.Alternative(match.Operation) // satisfiable: checked in New
 	outQuery := svc.Credentials.Inject(st.Spec, alt, h, rawQuery)
 
+	h.Del(wire.CallerDelegatedByHeader)
+	h.Del(wire.CallerAgentSessionHeader)
 	h.Set(wire.CallerApplicationHeader, caller.Application)
 	h.Set(wire.CallerInstanceHeader, caller.Instance)
+	if caller.DelegatedBy != "" {
+		h.Set(wire.CallerDelegatedByHeader, caller.DelegatedBy)
+	}
+	if caller.AgentSession != "" {
+		h.Set(wire.CallerAgentSessionHeader, caller.AgentSession)
+	}
 	h.Set(wire.RequestIDHeader, requestID)
 	if tp := r.Header.Get("traceparent"); tp != "" {
 		h.Set("Traceparent", tp)

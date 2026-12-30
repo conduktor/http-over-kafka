@@ -26,6 +26,7 @@ const (
 	commandTopicPrefix = "http.requests."
 	replyTopicPrefix   = "http.responses."
 	resultTopicPrefix  = "http.results."
+	dlqTopicPrefix     = "http.dlq."
 )
 
 // CommandTopic carries commands for one service. Record key: Command.DedupKey().
@@ -40,6 +41,9 @@ func ReplyTopic(gatewayInstance string) string { return replyTopicPrefix + gatew
 // Command.DedupKey(), the same key as the command, so with equal partition
 // counts a result lands on the partition number of its command.
 func ResultTopic(service string) string { return resultTopicPrefix + service }
+
+// DLQTopic carries dead-lettered commands that exhausted async retries for one service.
+func DLQTopic(service string) string { return dlqTopicPrefix + service }
 
 func validReplyTopic(t string) error {
 	inst, ok := strings.CutPrefix(t, replyTopicPrefix)

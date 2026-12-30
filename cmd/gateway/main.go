@@ -300,7 +300,12 @@ func config(logger *slog.Logger) (gateway.Config, map[string]string, apispec.Loa
 	}
 	watchInterval, err := apispec.WatchIntervalFromEnv()
 	errs = append(errs, err)
-	loadOpts := apispec.LoadOptions{DefaultMode: defaultMode}
+	defaultPolicy, polErr := apispec.PolicyFromEnv()
+	errs = append(errs, polErr)
+	loadOpts := apispec.LoadOptions{
+		DefaultMode:   defaultMode,
+		DefaultPolicy: defaultPolicy,
+	}
 	specFiles := map[string]string{}
 	specDir := os.Getenv("HOK_SPEC_DIR")
 	rawServices := os.Getenv("HOK_SERVICES")

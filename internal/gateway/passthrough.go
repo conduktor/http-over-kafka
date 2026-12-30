@@ -89,8 +89,16 @@ func (g *Gateway) newPassthrough(svc *service) http.Handler {
 				alt, _ := svc.Credentials.Alternative(info.op) // satisfiable: checked in New
 				pr.Out.URL.RawQuery = svc.Credentials.Inject(st.Spec, alt, h, pr.Out.URL.RawQuery)
 			}
+			h.Del(wire.CallerDelegatedByHeader)
+			h.Del(wire.CallerAgentSessionHeader)
 			h.Set(wire.CallerApplicationHeader, info.caller.Application)
 			h.Set(wire.CallerInstanceHeader, info.caller.Instance)
+			if info.caller.DelegatedBy != "" {
+				h.Set(wire.CallerDelegatedByHeader, info.caller.DelegatedBy)
+			}
+			if info.caller.AgentSession != "" {
+				h.Set(wire.CallerAgentSessionHeader, info.caller.AgentSession)
+			}
 			h.Set(wire.RequestIDHeader, info.requestID)
 			if tp := pr.In.Header.Get("traceparent"); tp != "" {
 				h.Set("Traceparent", tp)

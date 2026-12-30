@@ -27,6 +27,7 @@ const (
 	TypeResponse       = "response.v1"
 	TypeResult         = "result.v1"
 	TypeObservedResult = "observed-result.v1"
+	TypeDLQ            = "dlq.v1"
 
 	// Signature domains: a signature made for one record type never verifies
 	// as another, even under the same key.
@@ -34,6 +35,7 @@ const (
 	SignDomainResponse       = "http-over-kafka/response/v1"
 	SignDomainResult         = "http-over-kafka/result/v1"
 	SignDomainObservedResult = "http-over-kafka/observed-result/v1"
+	SignDomainDLQ            = "http-over-kafka/dlq/v1"
 )
 
 // signing maps a record type to its signature domain and the only role
@@ -46,6 +48,7 @@ var signing = map[string]struct {
 	TypeResponse:       {SignDomainResponse, identity.RoleBridge},
 	TypeResult:         {SignDomainResult, identity.RoleBridge},
 	TypeObservedResult: {SignDomainObservedResult, identity.RoleGateway},
+	TypeDLQ:            {SignDomainDLQ, identity.RoleBridge},
 }
 
 func signedRecord(typ, topic string, key, value []byte, s *identity.Signer) (*kgo.Record, error) {
@@ -354,6 +357,93 @@ func DecodeCommandUnverified(rec *kgo.Record) (Command, error) {
 		return Command{}, err
 	}
 	return c, c.Validate()
+}
+
+// DLQEntry is a signed dead-letter record published to http.dlq.<service> when
+// an async command exhausts its configured retry attempts or fails terminally.
+type DLQEntry struct {
+	V            int       `json:"v"`
+	Service      string    `json:"service"`
+	Reason       string    `json:"reason"`
+	Attempts     int       `json:"attempts"`
+	FailedAt     time.Time `json:"failedAt"`
+	Command      Command   `json:"command"`
+	LastResponse Response  `json:"lastResponse"`
+}
+
+// Validate checks structural validity of a DLQEntry.
+func (d DLQEntry) Validate() error {
+	if d.V != Version {
+		return fmt.Errorf("invalid dlq entry: unsupported version %d", d.V)
+	}
+	if err := ValidateName("service", d.Service); err != nil {
+		return fmt.Errorf("invalid dlq entry: %w", err)
+	}
+	if d.Reason == "" {
+		return errors.New("invalid dlq entry: reason is required")
+	}
+	if d.Attempts < 1 {
+		return errors.New("invalid dlq entry: attempts must be >= 1")
+	}
+	if d.FailedAt.IsZero() {
+		return errors.New("invalid dlq entry: failedAt is required")
+	}
+	if d.Command.Service != d.Service {
+		return fmt.Errorf("invalid dlq entry: command service %q != %q", d.Command.Service, d.Service)
+	}
+	if err := d.Command.Validate(); err != nil {
+		return fmt.Errorf("invalid dlq entry: %w", err)
+	}
+	if err := d.LastResponse.Validate(); err != nil {
+		return fmt.Errorf("invalid dlq entry: %w", err)
+	}
+	return nil
+}
+
+// EncodeDLQ signs entry with a bridge signer for http.dlq.<service>.
+func EncodeDLQ(entry DLQEntry, s *identity.Signer) (*kgo.Record, error) {
+	if err := entry.Validate(); err != nil {
+		return nil, err
+	}
+	value, err := marshal(entry)
+	if err != nil {
+		return nil, err
+	}
+	return signedRecord(TypeDLQ, DLQTopic(entry.Service), []byte(entry.Command.DedupKey()), value, s)
+}
+
+// DecodeDLQ authenticates rec against bridge keys trusted for the DLQ entry's
+// service and decodes it.
+func DecodeDLQ(rec *kgo.Record, bridge identity.TrustedKeys) (DLQEntry, error) {
+	if h := header(rec, HeaderType); h != TypeDLQ {
+		return DLQEntry{}, fmt.Errorf("%w: record type %q, want %q", ErrNotAuthentic, h, TypeDLQ)
+	}
+	if err := VerifySignature(rec, bridge.AnyService()); err != nil {
+		return DLQEntry{}, err
+	}
+	d, err := DecodeDLQUnverified(rec)
+	if err != nil {
+		return DLQEntry{}, err
+	}
+	if err := VerifySignature(rec, bridge.ForService(d.Service)); err != nil {
+		return DLQEntry{}, err
+	}
+	if rec.Topic != DLQTopic(d.Service) {
+		return DLQEntry{}, fmt.Errorf("%w: dlq entry for %q found on topic %q", ErrNotAuthentic, d.Service, rec.Topic)
+	}
+	return d, nil
+}
+
+// DecodeDLQUnverified decodes a DLQ record without checking signature authenticity.
+func DecodeDLQUnverified(rec *kgo.Record) (DLQEntry, error) {
+	var d DLQEntry
+	if h := header(rec, HeaderType); h != TypeDLQ {
+		return d, fmt.Errorf("record type %q, want %q", h, TypeDLQ)
+	}
+	if err := json.Unmarshal(rec.Value, &d); err != nil {
+		return DLQEntry{}, err
+	}
+	return d, d.Validate()
 }
 
 var marshalBufPool = sync.Pool{

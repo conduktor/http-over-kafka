@@ -187,6 +187,7 @@ type Gateway struct {
 	projCtx                context.Context
 	projWG                 sync.WaitGroup
 	projectors             map[string]*topicProjector
+	rateLimiter            *callerRateLimiter
 	replies                *replies
 	asyncStatuses          *asyncCache
 	observeClient          *http.Client
@@ -278,6 +279,7 @@ func New(cfg Config) (*Gateway, error) {
 		log:            cfg.Logger,
 		staticServices: staticServices,
 		projectors:     map[string]*topicProjector{},
+		rateLimiter:    newCallerRateLimiter(),
 		replies:        newReplies(),
 		asyncStatuses:  newAsyncCache(cfg.AsyncCacheSize, cfg.AsyncCacheTTL),
 		observeClient: &http.Client{
@@ -1086,6 +1088,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		if svc.PassthroughUndeclared && (errors.Is(err, apispec.ErrNoOperation) || errors.Is(err, apispec.ErrMethodNotAllowed)) {
+			if !g.enforcePolicy(w, r, requestID, svcName, "_undeclared", wire.IsMutation(r.Method), st.Spec.Policy(), caller, start) {
+				return
+			}
 			modeLabel = "undeclared"
 			g.undeclaredPassthroughs.Add(1)
 			gwUndeclaredPassthroughsTotal.Inc(telemetry.Labels{"instance": g.cfg.Instance, "service": svcName})
@@ -1109,6 +1114,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	span.SetString("hok.operation", match.Operation.ID)
+	opScope := match.Operation.ID
+	if opScope == "" {
+		opScope = match.Operation.Method + ":" + match.Operation.PathTemplate
+	}
+	if !g.enforcePolicy(w, r, requestID, svcName, opScope, match.Operation.Transported(), match.Operation.Policy, caller, start) {
+		return
+	}
 	if !match.Operation.Transported() {
 		if match.Operation.ReadModel != nil {
 			modeLabel = "readmodel"

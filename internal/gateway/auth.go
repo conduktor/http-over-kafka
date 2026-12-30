@@ -78,6 +78,10 @@ type Authenticator struct {
 	// TrustedInstanceHeader optionally names the header carrying Caller.Instance
 	// when Mode is AuthModeTrustedHeader (defaults to "default" if unset/absent).
 	TrustedInstanceHeader string
+	// TrustedDelegatorHeader optionally names a pre-authenticated header
+	// carrying Caller.DelegatedBy (for example "X-Delegating-Subject" injected
+	// by a service mesh or AI agent gateway).
+	TrustedDelegatorHeader string
 
 	jwksMu sync.Mutex
 	jwks   *jwksCache
@@ -105,16 +109,58 @@ func (a *Authenticator) currentTime() time.Time {
 }
 
 func (a *Authenticator) Authenticate(r *http.Request) (wire.Caller, error) {
+	var (
+		caller wire.Caller
+		err    error
+	)
 	switch a.Mode {
 	case "", AuthModeJWT:
-		return a.authenticateJWT(r)
+		caller, err = a.authenticateJWT(r)
 	case AuthModeTrustedHeader:
-		return a.authenticateTrustedHeader(r)
+		caller, err = a.authenticateTrustedHeader(r)
 	case AuthModeAnonymous:
-		return wire.Caller{Application: "anonymous", Instance: "default"}, nil
+		caller = wire.Caller{Application: "anonymous", Instance: "default"}
 	default:
 		return wire.Caller{}, &authError{detail: fmt.Sprintf("unsupported auth mode %q", a.Mode)}
 	}
+	if err != nil {
+		return wire.Caller{}, err
+	}
+	if sess, serr := extractAgentSessionHeader(r); serr != nil {
+		return wire.Caller{}, serr
+	} else if sess != "" {
+		caller.AgentSession = sess
+	}
+	if a.TrustedDelegatorHeader != "" && caller.DelegatedBy == "" {
+		if del, derr := extractSinglePrintableHeader(r, a.TrustedDelegatorHeader, 255); derr != nil {
+			return wire.Caller{}, derr
+		} else if del != "" {
+			caller.DelegatedBy = del
+		}
+	}
+	return caller, nil
+}
+
+func extractAgentSessionHeader(r *http.Request) (string, error) {
+	return extractSinglePrintableHeader(r, wire.CallerAgentSessionHeader, 128)
+}
+
+func extractSinglePrintableHeader(r *http.Request, hdr string, maxLen int) (string, error) {
+	vals := r.Header.Values(hdr)
+	if len(vals) == 0 {
+		return "", nil
+	}
+	if len(vals) > 1 {
+		return "", &authError{code: "invalid_request", detail: fmt.Sprintf("multiple %s headers", hdr)}
+	}
+	v := strings.TrimSpace(vals[0])
+	if v == "" {
+		return "", nil
+	}
+	if err := wire.ValidatePrintableASCII(hdr, v, maxLen); err != nil {
+		return "", &authError{code: "invalid_request", detail: fmt.Sprintf("invalid %s header: %v", hdr, err)}
+	}
+	return v, nil
 }
 
 func (a *Authenticator) authenticateTrustedHeader(r *http.Request) (wire.Caller, error) {
@@ -211,7 +257,31 @@ func (a *Authenticator) authenticateJWT(r *http.Request) (wire.Caller, error) {
 		}
 		inst = "default"
 	}
-	return wire.Caller{Application: app, Instance: inst}, nil
+	delegatedBy := extractJWTActSubject(claims)
+	if delegatedBy != "" {
+		if err := wire.ValidatePrintableASCII("jwt act.sub", delegatedBy, 255); err != nil {
+			return wire.Caller{}, &authError{code: "invalid_token", detail: err.Error()}
+		}
+	}
+	return wire.Caller{Application: app, Instance: inst, DelegatedBy: delegatedBy}, nil
+}
+
+// extractJWTActSubject reads RFC 8693 OAuth 2.0 Token Exchange `act` claims
+// (`{"act":{"sub":"alice@corp.com"}}` or `"act":"alice@corp.com"`).
+func extractJWTActSubject(claims jwt.MapClaims) string {
+	raw, ok := claims["act"]
+	if !ok || raw == nil {
+		return ""
+	}
+	switch x := raw.(type) {
+	case string:
+		return strings.TrimSpace(x)
+	case map[string]any:
+		if sub, ok := x["sub"].(string); ok {
+			return strings.TrimSpace(sub)
+		}
+	}
+	return ""
 }
 
 func (a *Authenticator) resolveKey(ctx context.Context, kid string) (crypto.PublicKey, error) {
@@ -287,30 +357,39 @@ func AuthenticatorFromEnv() (*Authenticator, error) {
 			return nil, err
 		}
 		return &Authenticator{
-			Mode:             AuthModeJWT,
-			PEMKeys:          pemKeys,
-			JWKSURL:          jwksURL,
-			Issuer:           issuer,
-			Audience:         audience,
-			Leeway:           30 * time.Second,
-			AppClaims:        appClaims,
-			OptionalInstance: optInst,
+			Mode:                   AuthModeJWT,
+			PEMKeys:                pemKeys,
+			JWKSURL:                jwksURL,
+			Issuer:                 issuer,
+			Audience:               audience,
+			Leeway:                 30 * time.Second,
+			AppClaims:              appClaims,
+			OptionalInstance:       optInst,
+			TrustedDelegatorHeader: strings.TrimSpace(os.Getenv("HOK_AUTH_DELEGATOR_HEADER")),
 		}, nil
 
 	case AuthModeTrustedHeader:
 		hdr := strings.TrimSpace(need("HOK_AUTH_HEADER"))
 		instHdr := strings.TrimSpace(os.Getenv("HOK_AUTH_INSTANCE_HEADER"))
+		delHdr := strings.TrimSpace(os.Getenv("HOK_AUTH_DELEGATOR_HEADER"))
+		if delHdr == "" {
+			delHdr = "X-Delegating-Subject"
+		}
 		if err := errors.Join(errs...); err != nil {
 			return nil, err
 		}
 		return &Authenticator{
-			Mode:                  AuthModeTrustedHeader,
-			TrustedAppHeader:      hdr,
-			TrustedInstanceHeader: instHdr,
+			Mode:                   AuthModeTrustedHeader,
+			TrustedAppHeader:       hdr,
+			TrustedInstanceHeader:  instHdr,
+			TrustedDelegatorHeader: delHdr,
 		}, nil
 
 	case AuthModeAnonymous:
-		return &Authenticator{Mode: AuthModeAnonymous}, nil
+		return &Authenticator{
+			Mode:                   AuthModeAnonymous,
+			TrustedDelegatorHeader: strings.TrimSpace(os.Getenv("HOK_AUTH_DELEGATOR_HEADER")),
+		}, nil
 
 	default:
 		return nil, fmt.Errorf("HOK_AUTH_MODE %q: must be jwt, trusted-header or anonymous", mode)

@@ -193,6 +193,7 @@ type Bridge struct {
 	replyTopics map[string]bool
 
 	metrics    bridgeMetrics
+	ctrl       *upstreamController
 	tracer     *telemetry.Tracer
 	ownsTracer bool
 
@@ -209,6 +210,10 @@ type bridgeMetrics struct {
 	replays           *telemetry.Counter
 	dropped           *telemetry.Counter
 	oversizedDegraded *telemetry.Counter
+	throttled         *telemetry.Counter
+	circuitTrips      *telemetry.Counter
+	asyncRetries      *telemetry.Counter
+	dlq               *telemetry.CounterVec
 	diskRestores      *telemetry.CounterVec
 	queueAge          *telemetry.Histogram
 	phaseStarted      *telemetry.Histogram
@@ -217,6 +222,8 @@ type bridgeMetrics struct {
 	phaseTotal        *telemetry.Histogram
 	dedupEntries      *telemetry.GaugeVec
 	diskBytes         *telemetry.GaugeVec
+	inflight          *telemetry.GaugeVec
+	circuitState      *telemetry.GaugeVec
 }
 
 func newBridgeMetrics(reg *telemetry.Registry, service string) bridgeMetrics {
@@ -240,6 +247,10 @@ func newBridgeMetrics(reg *telemetry.Registry, service string) bridgeMetrics {
 		replays:           reg.Counter("hok_bridge_replays_total", "Idempotent retries answered from the dedup store without calling upstream.").With(svcLabel),
 		dropped:           reg.Counter("hok_bridge_dropped_total", "Commands dropped without reply or result.").With(svcLabel),
 		oversizedDegraded: reg.Counter("hok_bridge_oversized_records_degraded_total", "Post-execution results degraded to response_too_large so TX 2 fits within broker max.message.bytes.").With(svcLabel),
+		throttled:         reg.Counter("hok_bridge_throttled_total", "Commands paced by upstreamRateLimitRPS policy before calling upstream.").With(svcLabel),
+		circuitTrips:      reg.Counter("hok_bridge_circuit_trips_total", "Upstream circuit breaker open transitions.").With(svcLabel),
+		asyncRetries:      reg.Counter("hok_bridge_async_retries_total", "Exponential backoff retries performed for ModeAsync commands.").With(svcLabel),
+		dlq:               reg.Counter("hok_bridge_dlq_total", "Exhausted async commands routed to http.dlq.<service> by service and reason."),
 		diskRestores:      reg.Counter("hok_bridge_disk_restores_total", "Disk-backed dedup store restores by service and result (incremental, cold, fallback)."),
 		queueAge:          queueAges.With(svcLabel),
 		phaseStarted:      phases.With(telemetry.Labels{"service": service, "phase": "started"}),
@@ -248,6 +259,8 @@ func newBridgeMetrics(reg *telemetry.Registry, service string) bridgeMetrics {
 		phaseTotal:        phases.With(telemetry.Labels{"service": service, "phase": "total"}),
 		dedupEntries:      reg.Gauge("hok_bridge_dedup_entries", "Current in-memory dedup store entries across assigned partitions."),
 		diskBytes:         reg.Gauge("hok_bridge_disk_bytes", "Total local disk bytes consumed by HOK_STATE_DIR checkpoints and cold responses across assigned partitions."),
+		inflight:          reg.Gauge("hok_bridge_inflight", "Current in-flight upstream HTTP requests from this bridge."),
+		circuitState:      reg.Gauge("hok_bridge_circuit_state", "Upstream circuit breaker state (0=closed, 1=open, 2=half-open)."),
 	}
 }
 
@@ -328,6 +341,7 @@ func New(cfg Config) (*Bridge, error) {
 		tracer:      tracer,
 		ownsTracer:  ownsTracer,
 	}
+	b.ctrl = newUpstreamController(b)
 	b.specPtr.Store(cfg.Spec)
 	return b, nil
 }
@@ -515,6 +529,14 @@ func (b *Bridge) Run(ctx context.Context) error {
 		return float64(b.DiskBytes())
 	})
 	defer unregDisk()
+	unregInflight := b.metrics.inflight.Func(telemetry.Labels{"service": b.cfg.Service}, func() float64 {
+		return float64(b.ctrl.currentInflight())
+	})
+	defer unregInflight()
+	unregCB := b.metrics.circuitState.Func(telemetry.Labels{"service": b.cfg.Service}, func() float64 {
+		return float64(b.ctrl.circuitState())
+	})
+	defer unregCB()
 	if b.ownsTracer && b.tracer != nil {
 		defer func() {
 			sctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -650,7 +672,11 @@ func (b *Bridge) prepareTopics(ctx context.Context) error {
 		two := "2"
 		state.Configs["min.insync.replicas"] = &two
 	}
-	if err := kafkaenv.EnsureTopics(ctx, b.admin, kafkaenv.ResultTopic(b.cfg.Service, partCount), state); err != nil {
+	if err := kafkaenv.EnsureTopics(ctx, b.admin,
+		kafkaenv.ResultTopic(b.cfg.Service, partCount),
+		kafkaenv.DLQTopic(b.cfg.Service, partCount),
+		state,
+	); err != nil {
 		return err
 	}
 	resultTopic := wire.ResultTopic(b.cfg.Service)
@@ -1030,9 +1056,24 @@ func (b *Bridge) replyTopicExists(topic string) bool {
 	return true
 }
 
+func (b *Bridge) setCircuitPaused(paused bool) {
+	b.mu.Lock()
+	ws := make([]*partition, 0, len(b.workers))
+	for _, w := range b.workers {
+		ws = append(ws, w)
+	}
+	b.mu.Unlock()
+	for _, w := range ws {
+		w.setCircuitPaused(paused)
+	}
+}
+
 func (b *Bridge) assigned(_ context.Context, cl *kgo.Client, m map[string][]int32) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	cbOpen := b.ctrl.isCircuitOpen()
+	var toResume []int32
+	var toPause []int32
 	for _, p := range m[b.cmdTopic] {
 		if int(p) >= b.partitions {
 			// Partitions were added while running: see LayoutTopic.
@@ -1047,11 +1088,23 @@ func (b *Bridge) assigned(_ context.Context, cl *kgo.Client, m map[string][]int3
 			b.mu.Lock()
 		}
 		w := newPartition(b, cl, p)
+		w.circuitPaused = cbOpen
+		w.fetchPaused = cbOpen
 		b.workers[p] = w
+		if cbOpen {
+			toPause = append(toPause, p)
+		} else {
+			toResume = append(toResume, p)
+		}
 		go w.run() //nolint:gosec // G118: partition worker lifetime is governed by rebalance revoke/lost, not assign callback ctx
 	}
 	b.log.Info("partitions assigned", "partitions", m[b.cmdTopic])
-	cl.ResumeFetchPartitions(m)
+	if len(toResume) > 0 {
+		cl.ResumeFetchPartitions(map[string][]int32{b.cmdTopic: toResume})
+	}
+	if len(toPause) > 0 {
+		cl.PauseFetchPartitions(map[string][]int32{b.cmdTopic: toPause})
+	}
 }
 
 func (b *Bridge) revoked(ctx context.Context, cl *kgo.Client, m map[string][]int32) {

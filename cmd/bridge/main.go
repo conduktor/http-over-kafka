@@ -189,6 +189,11 @@ func config(logger *slog.Logger) (bridge.Config, string, apispec.LoadOptions, ti
 			loadOpts.DefaultMode = dm
 		}
 	}
+	if pol, polErr := apispec.PolicyFromEnv(); polErr != nil {
+		errs = append(errs, polErr)
+	} else {
+		loadOpts.DefaultPolicy = pol
+	}
 	watchInterval, err := apispec.WatchIntervalFromEnv()
 	errs = append(errs, err)
 	name := need("HOK_SERVICE")

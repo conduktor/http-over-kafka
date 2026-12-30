@@ -20,6 +20,8 @@ const (
 	ProblemTransportUnavailable  = "urn:http-over-kafka:transport_unavailable"
 	ProblemProjectionUnavailable = "urn:http-over-kafka:projection-unavailable"
 	ProblemNotFound              = "urn:http-over-kafka:not-found"
+	ProblemPolicyDenied          = "urn:http-over-kafka:policy_denied"
+	ProblemRateLimited           = "urn:http-over-kafka:rate_limited"
 )
 
 // ProblemUpstreamUnavailable is a GET passthrough that could not reach B. It

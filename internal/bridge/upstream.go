@@ -138,11 +138,23 @@ func (u *upstream) request(ctx context.Context, cmd wire.Command, op *apispec.Op
 	}
 	req.GetBody = nil
 
-	for _, name := range []string{HeaderCallerApplication, HeaderCallerInstance, wire.RequestIDHeader} {
+	for _, name := range []string{
+		HeaderCallerApplication,
+		HeaderCallerInstance,
+		wire.CallerDelegatedByHeader,
+		wire.CallerAgentSessionHeader,
+		wire.RequestIDHeader,
+	} {
 		h.Del(name)
 	}
 	h.Set(HeaderCallerApplication, cmd.Caller.Application)
 	h.Set(HeaderCallerInstance, cmd.Caller.Instance)
+	if cmd.Caller.DelegatedBy != "" {
+		h.Set(wire.CallerDelegatedByHeader, cmd.Caller.DelegatedBy)
+	}
+	if cmd.Caller.AgentSession != "" {
+		h.Set(wire.CallerAgentSessionHeader, cmd.Caller.AgentSession)
+	}
 	h.Set(wire.RequestIDHeader, cmd.RequestID)
 	if cmd.TraceParent != "" {
 		h.Set("Traceparent", cmd.TraceParent)

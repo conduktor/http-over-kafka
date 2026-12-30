@@ -108,6 +108,11 @@ func ResultTopic(service string, partitions int32) Topic {
 	return Topic{Name: wire.ResultTopic(service), Partitions: partitions, Configs: baseConfigs()}
 }
 
+// DLQTopic is created by the bridge for dead-lettered async commands.
+func DLQTopic(service string, partitions int32) Topic {
+	return Topic{Name: wire.DLQTopic(service), Partitions: partitions, Configs: baseConfigs()}
+}
+
 // ReplyTopic is a gateway instance's private reply topic. One partition: one
 // reader. Replies are only useful while a caller waits, hence short retention.
 func ReplyTopic(gatewayInstance string) Topic {

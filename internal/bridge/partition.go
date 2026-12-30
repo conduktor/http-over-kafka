@@ -60,16 +60,18 @@ type partition struct {
 	cgone    chan struct{} // closed when the committer has exited
 	slots    chan struct{} // MaxInFlight
 
-	mu       sync.Mutex
-	st       store
-	gen      uint64        // store generation, bumped by each successful open
-	genCh    chan struct{} // closed when gen changes
-	lanes    map[string]*lane
-	lanesWG  sync.WaitGroup
-	inflight map[int64]struct{} // dispatched, not settled
-	maxSeen  int64
-	stopping bool
-	paused   bool
+	mu            sync.Mutex
+	st            store
+	gen           uint64        // store generation, bumped by each successful open
+	genCh         chan struct{} // closed when gen changes
+	lanes         map[string]*lane
+	lanesWG       sync.WaitGroup
+	inflight      map[int64]struct{} // dispatched, not settled
+	maxSeen       int64
+	stopping      bool
+	paused        bool
+	circuitPaused bool
+	fetchPaused   bool
 
 	// committer goroutine only
 	prod      *kgo.Client
@@ -118,6 +120,7 @@ type attempt struct {
 	requestID    string
 	id           string // written into "started"; recognizes our own marker
 	called       bool   // B may have received the request
+	attempts     int
 	resp         *wire.Response
 	degradeLevel int // 0=full, 1=strip response to FaultResponseTooLarge, 2=also omit Result.Command.Body
 }
@@ -192,7 +195,27 @@ func (w *partition) push(recs []*kgo.Record) {
 	}
 	if len(w.inflight) > highWater && !w.paused {
 		w.paused = true
+		w.syncFetchPauseLocked()
+	}
+}
+
+func (w *partition) setCircuitPaused(paused bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.circuitPaused = paused
+	w.syncFetchPauseLocked()
+}
+
+func (w *partition) syncFetchPauseLocked() {
+	want := w.paused || w.circuitPaused
+	if want == w.fetchPaused {
+		return
+	}
+	w.fetchPaused = want
+	if want {
 		w.cons.PauseFetchPartitions(map[string][]int32{w.b.cmdTopic: {w.id}})
+	} else {
+		w.cons.ResumeFetchPartitions(map[string][]int32{w.b.cmdTopic: {w.id}})
 	}
 }
 
@@ -260,7 +283,7 @@ func (w *partition) settle(rec *kgo.Record) {
 	delete(w.inflight, rec.Offset)
 	if w.paused && len(w.inflight) < lowWater {
 		w.paused = false
-		w.cons.ResumeFetchPartitions(map[string][]int32{w.b.cmdTopic: {w.id}})
+		w.syncFetchPauseLocked()
 	}
 }
 
@@ -1168,7 +1191,8 @@ func (w *partition) process(l *lane, rec *kgo.Record, g uint64) error {
 		// "started": B was, or may have been, called for this very command.
 		if e.Attempt == cur.id {
 			if cur.resp != nil {
-				return w.completeAttempt(rec, cmd, cur, g)
+				op, _ := spec.Check(cmd)
+				return w.completeAttempt(rec, cmd, op, cur, g)
 			}
 			if !cur.called {
 				if op, err := spec.Check(cmd); err == nil {
@@ -1222,7 +1246,7 @@ func (w *partition) process(l *lane, rec *kgo.Record, g uint64) error {
 				"; a request with an Idempotency-Key it has not seen is not executed before then"), false, g)
 	}
 	if cur.resp != nil {
-		return w.completeAttempt(rec, cmd, cur, g)
+		return w.completeAttempt(rec, cmd, op, cur, g)
 	}
 	if cur.called && !op.Replayable() {
 		return w.complete(rec, cmd, wire.FaultResponse(cmd.RequestID, wire.FaultOutcomeUnknown, "dedup entry lost after the call"), true, g)
@@ -1248,6 +1272,23 @@ func (w *partition) execute(rec *kgo.Record, cmd wire.Command, op *apispec.Opera
 	key := cmd.DedupKey()
 	prev := w.entry(key)
 	priorAttempt := prev != nil && prev.RequestID == cmd.RequestID && prev.Phase == started && prev.Attempt != cur.id
+	isAsync := op.Mode == apispec.ModeAsync
+	// Pre-TX-1 fail-fast gate for synchronous calls when the circuit breaker is
+	// already open: B has provably not been called, so skip TX 1 completely.
+	if !isAsync && !cur.called && !priorAttempt && w.b.ctrl.syncWouldRejectOnOpenCircuit(op.Policy.CircuitBreaker) {
+		cbResp := wire.FaultResponse(cmd.RequestID, wire.FaultUpstreamUnavailable,
+			"upstream circuit breaker is open; service B was not called")
+		cur.resp = &cbResp
+		cur.attempts = 1
+		if err := w.completeAttempt(rec, cmd, op, cur, g); err != nil {
+			execSpan.SetError(err.Error())
+			return err
+		}
+		execSpan.SetInt("http.response.status_code", int64(cbResp.Status))
+		execSpan.SetError(string(cbResp.Fault))
+		return nil
+	}
+
 	if !op.Replayable() && (prev == nil || prev.Attempt != cur.id) {
 		if err := w.isExpired(cmd); err != nil && !cur.called && !priorAttempt {
 			stale := wire.FaultResponse(cmd.RequestID, wire.FaultCommandStale, err.Error())
@@ -1269,6 +1310,19 @@ func (w *partition) execute(rec *kgo.Record, cmd wire.Command, op *apispec.Opera
 	}
 	t.Started = time.Since(t0)
 
+	maxTries := 1
+	if op.Replayable() {
+		maxTries = w.b.cfg.ReplayAttempts
+	}
+	if isAsync && op.Policy.AsyncRetry.MaxAttempts > 0 {
+		maxTries = op.Policy.AsyncRetry.MaxAttempts
+	}
+
+	waitDeadline := cmd.Deadline
+	if isAsync {
+		waitDeadline = cmd.ExpiresAt
+	}
+
 	t1 := time.Now()
 	var resp wire.Response
 	for try := 1; ; try++ {
@@ -1276,7 +1330,8 @@ func (w *partition) execute(rec *kgo.Record, cmd wire.Command, op *apispec.Opera
 			if !cur.called && !priorAttempt {
 				stale := wire.FaultResponse(cmd.RequestID, wire.FaultCommandStale, err.Error())
 				cur.resp = &stale
-				if err := w.complete(rec, cmd, stale, true, g); err != nil {
+				cur.attempts = try
+				if err := w.completeAttempt(rec, cmd, op, cur, g); err != nil {
 					execSpan.SetError(err.Error())
 					return err
 				}
@@ -1290,7 +1345,52 @@ func (w *partition) execute(rec *kgo.Record, cmd wire.Command, op *apispec.Opera
 			}
 			break
 		}
+
+		probe, cbRejected, cbOK := w.b.ctrl.beforeCall(w.ctx, w.stop, op.Policy.CircuitBreaker, isAsync, waitDeadline)
+		if !cbOK {
+			return errStopped
+		}
+		if cbRejected {
+			if !cur.called && !priorAttempt {
+				resp = wire.FaultResponse(cmd.RequestID, wire.FaultUpstreamUnavailable,
+					"upstream circuit breaker is open; service B was not called")
+			} else if resp.Status == 0 {
+				resp = wire.FaultResponse(cmd.RequestID, wire.FaultUpstreamUnavailable,
+					"upstream circuit breaker remained open past command window")
+			}
+			break
+		}
+
+		_, rateExceeded, rateOK := w.b.ctrl.paceUpstream(w.ctx, w.stop, op.Policy.UpstreamRateLimitRPS, waitDeadline)
+		if !rateOK {
+			if probe {
+				w.b.ctrl.recordOutcome(op.Policy.CircuitBreaker, true, wire.FaultResponse(cmd.RequestID, wire.FaultUpstreamUnavailable, "stopped"))
+			}
+			return errStopped
+		}
+		if rateExceeded {
+			if probe {
+				w.b.ctrl.recordOutcome(op.Policy.CircuitBreaker, true, wire.FaultResponse(cmd.RequestID, wire.FaultUpstreamUnavailable, "rate limit window exceeded"))
+			}
+			if !cur.called && !priorAttempt {
+				resp = wire.FaultResponse(cmd.RequestID, wire.FaultUpstreamUnavailable,
+					"upstream rate limit exceeded within command deadline; service B was not called")
+			} else if resp.Status == 0 {
+				resp = wire.FaultResponse(cmd.RequestID, wire.FaultUpstreamUnavailable,
+					"upstream rate limit exceeded within command window")
+			}
+			break
+		}
+
+		capped := op.Policy.MaxInflight > 0
+		if !w.b.ctrl.acquireInflight(w.ctx, w.stop, op.Policy.MaxInflight) {
+			if probe {
+				w.b.ctrl.recordOutcome(op.Policy.CircuitBreaker, true, wire.FaultResponse(cmd.RequestID, wire.FaultUpstreamUnavailable, "stopped"))
+			}
+			return errStopped
+		}
 		cur.called = true
+		cur.attempts = try
 		upSpan := w.b.tracer.StartChild(execSpan, cmd.TraceParent, "bridge.upstream", telemetry.SpanKindClient)
 		upSpan.SetString("hok.service", w.b.cfg.Service)
 		upSpan.SetString("hok.request_id", cmd.RequestID)
@@ -1299,12 +1399,41 @@ func (w *partition) execute(rec *kgo.Record, cmd wire.Command, op *apispec.Opera
 		upSpan.SetString("url.path", cmd.Path)
 		upSpan.SetInt("hok.attempt", int64(try))
 		resp = w.b.up.call(w.ctx, cmd, op)
+		w.b.ctrl.releaseInflight(capped)
+		w.b.ctrl.recordOutcome(op.Policy.CircuitBreaker, probe, resp)
 		upSpan.SetInt("http.response.status_code", int64(resp.Status))
 		if resp.Fault != "" {
 			upSpan.SetError(string(resp.Fault))
 		}
 		upSpan.End()
-		if resp.Fault != wire.FaultOutcomeUnknown || !op.Replayable() || try >= w.b.cfg.ReplayAttempts || w.ctx.Err() != nil {
+
+		if try >= maxTries || w.ctx.Err() != nil {
+			break
+		}
+		if isAsync && op.Policy.AsyncRetry.MaxAttempts > 1 {
+			if !shouldRetryAsync(op, resp) {
+				break
+			}
+			backoff := computeAsyncBackoff(op.Policy.AsyncRetry, try)
+			if w.b.now().Add(backoff).After(cmd.ExpiresAt) {
+				break
+			}
+			w.b.metrics.asyncRetries.Inc()
+			w.b.log.Warn("async command transient upstream failure; retrying with exponential backoff",
+				"requestId", cmd.RequestID, "try", try, "backoff", backoff, "status", resp.Status, "fault", resp.Fault)
+			timer := time.NewTimer(backoff)
+			select {
+			case <-timer.C:
+			case <-w.stop:
+				timer.Stop()
+				return errStopped
+			case <-w.ctx.Done():
+				timer.Stop()
+				return errStopped
+			}
+			continue
+		}
+		if resp.Fault != wire.FaultOutcomeUnknown || !op.Replayable() {
 			break
 		}
 		w.b.log.Warn("replayable operation retried after unknown outcome", "requestId", cmd.RequestID, "try", try)
@@ -1314,7 +1443,7 @@ func (w *partition) execute(rec *kgo.Record, cmd wire.Command, op *apispec.Opera
 	w.b.cfg.Hooks.afterUpstream(cmd.RequestID)
 
 	t2 := time.Now()
-	if err := w.completeAttempt(rec, cmd, cur, g); err != nil {
+	if err := w.completeAttempt(rec, cmd, op, cur, g); err != nil {
 		execSpan.SetError(err.Error())
 		return err
 	}
@@ -1353,9 +1482,9 @@ func degradeOversizedResponse(requestID string, orig wire.Response, limit int64)
 	return fr
 }
 
-func (w *partition) completeAttempt(rec *kgo.Record, cmd wire.Command, cur *attempt, g uint64) error {
+func (w *partition) completeAttempt(rec *kgo.Record, cmd wire.Command, op *apispec.Operation, cur *attempt, g uint64) error {
 	resp := *cur.resp
-	err := w.completeWithDegrade(rec, cmd, resp, true, g, cur.degradeLevel)
+	err := w.completeWithDegrade(rec, cmd, op, resp, true, max(1, cur.attempts), g, cur.degradeLevel)
 	if err != nil && errors.Is(err, kerr.MessageTooLarge) && cur.degradeLevel < 2 {
 		cur.degradeLevel++
 		w.b.log.Warn("broker rejected post-execution TX 2 record as MESSAGE_TOO_LARGE; degrading body relay on retry to preserve at-most-once commit",
@@ -1367,10 +1496,10 @@ func (w *partition) completeAttempt(rec *kgo.Record, cmd wire.Command, cur *atte
 // complete publishes the outcome of cmd: Response, Result, and either its
 // dedup entry (ownEntry) or an "answered" marker, in one transaction.
 func (w *partition) complete(rec *kgo.Record, cmd wire.Command, resp wire.Response, ownEntry bool, g uint64) error {
-	return w.completeWithDegrade(rec, cmd, resp, ownEntry, g, 0)
+	return w.completeWithDegrade(rec, cmd, nil, resp, ownEntry, 1, g, 0)
 }
 
-func (w *partition) completeWithDegrade(rec *kgo.Record, cmd wire.Command, resp wire.Response, ownEntry bool, g uint64, degradeLevel int) error {
+func (w *partition) completeWithDegrade(rec *kgo.Record, cmd wire.Command, op *apispec.Operation, resp wire.Response, ownEntry bool, attempts int, g uint64, degradeLevel int) error {
 	// Capture original command fingerprint BEFORE any Result.Command.Body degradation
 	// so idempotency-key reuse verification in bridge-state remains exact.
 	origFingerprint := cmd.Fingerprint()
@@ -1437,6 +1566,34 @@ func (w *partition) completeWithDegrade(rec *kgo.Record, cmd wire.Command, resp 
 	if hasReply {
 		out = append(out, replyRec)
 	}
+	var dlqReason string
+	if ownEntry && op != nil && op.Mode == apispec.ModeAsync && op.Policy.AsyncRetry.DLQ &&
+		(res.Outcome != wire.OutcomeSucceeded || resp.Status >= 500) {
+		dlqReason = string(resp.Fault)
+		if dlqReason == "" {
+			dlqReason = fmt.Sprintf("upstream_http_%d", resp.Status)
+		}
+		dlqEntry := wire.DLQEntry{
+			V:            wire.Version,
+			Service:      w.b.cfg.Service,
+			Reason:       dlqReason,
+			Attempts:     max(1, attempts),
+			FailedAt:     w.b.now().UTC(),
+			Command:      resCmd,
+			LastResponse: resp,
+		}
+		dlqRec, derr := wire.EncodeDLQ(dlqEntry, w.b.cfg.Signer)
+		if derr == nil {
+			if approxKafkaRecordBytes(dlqRec) > limit && dlqEntry.Command.Body.Len() > 0 {
+				dlqEntry.Command.Body = wire.NewBody(nil)
+				dlqRec, derr = wire.EncodeDLQ(dlqEntry, w.b.cfg.Signer)
+			}
+			if derr == nil {
+				dlqRec.Partition = w.id
+				out = append(out, dlqRec)
+			}
+		}
+	}
 	e := &entry{RequestID: cmd.RequestID, Fingerprint: origFingerprint, Phase: done, Outcome: res.Outcome, PurgeAfter: w.purgeAfter(cmd)}
 	key := answeredKey(cmd.RequestID)
 	if ownEntry {
@@ -1453,6 +1610,9 @@ func (w *partition) completeWithDegrade(rec *kgo.Record, cmd wire.Command, resp 
 		return err
 	}
 	w.b.metrics.commands.Inc(telemetry.Labels{"service": w.b.cfg.Service, "outcome": string(res.Outcome)})
+	if dlqReason != "" {
+		w.b.metrics.dlq.Inc(telemetry.Labels{"service": w.b.cfg.Service, "reason": dlqReason})
+	}
 	return nil
 }
 

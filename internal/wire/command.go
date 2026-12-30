@@ -23,15 +23,19 @@ const RequestIDHeader = "X-Request-Id"
 // bridge sets them for mutations, the gateway for GET passthrough. Values a
 // caller sent under these names are replaced, never forwarded.
 const (
-	CallerApplicationHeader = "X-Caller-Application"
-	CallerInstanceHeader    = "X-Caller-Instance"
+	CallerApplicationHeader  = "X-Caller-Application"
+	CallerInstanceHeader     = "X-Caller-Instance"
+	CallerDelegatedByHeader  = "X-Caller-Delegated-By"
+	CallerAgentSessionHeader = "X-Agent-Session-Id"
 )
 
 // Caller is the authenticated identity the gateway vouches for. It is only
 // trustworthy once the command signature has been verified.
 type Caller struct {
-	Application string `json:"application"`
-	Instance    string `json:"instance"`
+	Application  string `json:"application"`
+	Instance     string `json:"instance"`
+	DelegatedBy  string `json:"delegatedBy,omitempty"`
+	AgentSession string `json:"agentSession,omitempty"`
 }
 
 // Command is one HTTP mutation in transit. It is a request, not a fact: it
@@ -102,6 +106,8 @@ func (c Command) Validate() error {
 	if c.Caller.Application == "" || c.Caller.Instance == "" {
 		add(errors.New("caller application and instance are required"))
 	}
+	add(ValidatePrintableASCII("caller delegatedBy", c.Caller.DelegatedBy, 255))
+	add(ValidatePrintableASCII("caller agentSession", c.Caller.AgentSession, 128))
 	add(c.Headers.validate(true))
 	if c.Body.Len() > MaxBodyBytes {
 		add(fmt.Errorf("body exceeds %d bytes", MaxBodyBytes))
@@ -119,12 +125,17 @@ func (c Command) Validate() error {
 
 // ValidateIdempotencyKey accepts "" (no key) or 1..255 printable ASCII chars.
 func ValidateIdempotencyKey(k string) error {
-	if len(k) > 255 {
-		return errors.New("idempotency key longer than 255")
+	return ValidatePrintableASCII("idempotency key", k, 255)
+}
+
+// ValidatePrintableASCII accepts "" or 1..maxLen printable ASCII characters (0x20..0x7e).
+func ValidatePrintableASCII(kind, s string, maxLen int) error {
+	if len(s) > maxLen {
+		return fmt.Errorf("%s longer than %d", kind, maxLen)
 	}
-	for i := range len(k) {
-		if k[i] < 0x20 || k[i] > 0x7e {
-			return errors.New("idempotency key must be printable ASCII")
+	for i := range len(s) {
+		if s[i] < 0x20 || s[i] > 0x7e {
+			return fmt.Errorf("%s must be printable ASCII", kind)
 		}
 	}
 	return nil
