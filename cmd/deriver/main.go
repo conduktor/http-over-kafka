@@ -8,6 +8,8 @@
 //	                        operations declared x-conduktor-mode: observe
 //	HOK_DEFAULT_MODE         optional: sync|observe|async default mode when
 //	                        x-conduktor-mode is unset in the OpenAPI file
+//	HOK_EVENT_FORMAT         optional: json|avro|protobuf default serialization
+//	                        format when x-conduktor-event.format is unset
 //	HOK_DERIVER_INSTANCE     required, stable across restarts (it names the
 //	                        transactional id: see events.TransactionalID)
 //	HOK_SPEC_DIR             optional, reads <dir>/<service>.openapi.yaml;
@@ -17,7 +19,8 @@
 //	                        open transaction, stay frozen (default 10s)
 //	HOK_DEDUP_WINDOW         Results completed longer ago yield no event, only a
 //	                        beyond_dedup_window failure (default 168h)
-//	HOK_SCHEMA_REGISTRY_URL  optional: registers derived event JSON Schemas at startup
+//	HOK_SCHEMA_REGISTRY_URL  optional: registers derived event schemas (JSON/Avro/Protobuf)
+//	HOK_SCHEMA_REGISTRY_WIRE_FORMAT optional: auto|none|header|confluent
 //	HOK_ADMIN_ADDR           optional: serves /healthz and /metrics (e.g. :9082)
 package main
 
@@ -79,11 +82,20 @@ func run() error {
 			return fmt.Errorf("HOK_DEFAULT_MODE: %w", err)
 		}
 	}
+	var defaultEventFormat apispec.EventFormat
+	if v := strings.TrimSpace(os.Getenv("HOK_EVENT_FORMAT")); v != "" {
+		if defaultEventFormat, err = apispec.ParseEventFormat(v); err != nil {
+			return fmt.Errorf("HOK_EVENT_FORMAT: %w", err)
+		}
+	}
 	watchInterval, err := apispec.WatchIntervalFromEnv()
 	if err != nil {
 		return err
 	}
-	loadOpts := apispec.LoadOptions{DefaultMode: defaultMode}
+	loadOpts := apispec.LoadOptions{
+		DefaultMode:        defaultMode,
+		DefaultEventFormat: defaultEventFormat,
+	}
 	specDir := os.Getenv("HOK_SPEC_DIR")
 	svc, rawSpec, specPath, err := loadSpec(os.Getenv("HOK_SERVICE"), specDir, loadOpts)
 	if err != nil {
@@ -104,14 +116,28 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	wf, err := schemareg.WireFormatFromEnv()
+	if err != nil {
+		return err
+	}
+	var (
+		registered []schemareg.Registration
+		srBaseURL  string
+	)
 	if sr != nil {
+		srBaseURL = sr.BaseURL()
+		wf = sr.WireFormat()
 		regCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		registered, err := schemareg.RegisterServiceSchemas(regCtx, sr, svc, rawSpec)
+		registered, err = schemareg.RegisterServiceSchemas(regCtx, sr, svc, rawSpec)
 		cancel()
 		if err != nil {
 			return err
 		}
-		logger.Info("registered event schemas", "service", svc.Name(), "count", len(registered))
+		logger.Info("registered event schemas", "service", svc.Name(), "count", len(registered), "wireFormat", wf)
+	}
+	payloadEnc, err := schemareg.BuildPayloadEncoder(svc, rawSpec, registered, srBaseURL, wf)
+	if err != nil {
+		return err
 	}
 	window := events.DefaultDedupWindow
 	if v := os.Getenv("HOK_DEDUP_WINDOW"); v != "" {
@@ -137,6 +163,7 @@ func run() error {
 		Logger:         logger,
 		SessionTimeout: session,
 		DedupWindow:    window,
+		Encoder:        payloadEnc,
 	})
 	if err != nil {
 		return err
@@ -179,15 +206,21 @@ func run() error {
 			SignalCh:    hupCh,
 			Logger:      logger,
 			Apply: func(_ string, newSpec *apispec.Service, newRaw []byte) error {
+				var newRegs []schemareg.Registration
 				if sr != nil {
 					regCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-					_, rerr := schemareg.RegisterServiceSchemas(regCtx, sr, newSpec, newRaw)
+					var rerr error
+					newRegs, rerr = schemareg.RegisterServiceSchemas(regCtx, sr, newSpec, newRaw)
 					cancel()
 					if rerr != nil {
 						return fmt.Errorf("schema registry update: %w", rerr)
 					}
 				}
-				return d.UpdateSpec(ctx, newSpec, partitions)
+				newEnc, eerr := schemareg.BuildPayloadEncoder(newSpec, newRaw, newRegs, srBaseURL, wf)
+				if eerr != nil {
+					return fmt.Errorf("compile event schema encoder: %w", eerr)
+				}
+				return d.UpdateSpecWithEncoder(ctx, newSpec, partitions, newEnc)
 			},
 		})
 	}

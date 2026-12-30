@@ -314,3 +314,50 @@ func TestCLIConduktor(t *testing.T) {
 		t.Fatalf("expected vCluster: ai-agents in output:\n%s", out.String())
 	}
 }
+
+func TestCLISchemasAvroAndProtobufFormats(t *testing.T) {
+	dir := t.TempDir()
+	ordersPath := filepath.Join(dir, "orders.openapi.yaml")
+	if err := os.WriteFile(ordersPath, api.Orders, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if code := run(context.Background(), []string{"schemas", "-format", "avro", ordersPath}, &out, &errBuf); code != exitOK {
+		t.Fatalf("hok schemas -format avro exit = %d: %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"schemaType": "AVRO"`) || !strings.Contains(out.String(), `"namespace": "io.conduktor.hok.orders"`) {
+		t.Fatalf("unexpected avro schemas output:\n%s", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run(context.Background(), []string{"schemas", "-format", "protobuf", ordersPath}, &out, &errBuf); code != exitOK {
+		t.Fatalf("hok schemas -format protobuf exit = %d: %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"schemaType": "PROTOBUF"`) || !strings.Contains(out.String(), `syntax = \"proto3\";`) {
+		t.Fatalf("unexpected protobuf schemas output:\n%s", out.String())
+	}
+
+	// Register Avro schema via CLI against mock Schema Registry
+	var gotType string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			SchemaType string `json:"schemaType"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotType = body.SchemaType
+		w.Header().Set("Content-Type", "application/vnd.schemaregistry.v1+json")
+		_, _ = w.Write([]byte(`{"id":303}`))
+	}))
+	defer srv.Close()
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run(context.Background(), []string{"schemas", "-format", "avro", "-register", srv.URL, ordersPath}, &out, &errBuf); code != exitOK {
+		t.Fatalf("hok schemas -format avro -register exit = %d: %s", code, errBuf.String())
+	}
+	if gotType != "AVRO" || !strings.Contains(out.String(), "303") {
+		t.Fatalf("expected AVRO registration ID 303, gotType=%q out=%s", gotType, out.String())
+	}
+}

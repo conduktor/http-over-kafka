@@ -226,11 +226,15 @@ func cmdValidate(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  (none declared)")
 	} else {
 		tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
-		fmt.Fprintln(tw, "  OPERATION\tON\tTOPIC\tEVENT TYPE\tKEY\tFIELDS")
+		fmt.Fprintln(tw, "  OPERATION\tON\tTOPIC\tEVENT TYPE\tFORMAT\tKEY\tFIELDS")
 		for _, op := range withEvents {
 			ev := op.Event
-			fmt.Fprintf(tw, "  %s\t%d\t%s\t%s\t%s\t%s\n",
-				op.ID, ev.On, ev.Topic, ev.Type, ev.Key.String(), strings.Join(ev.Value.FieldNames(), ","))
+			evFmt := ev.Format
+			if evFmt == "" {
+				evFmt = apispec.EventFormatJSON
+			}
+			fmt.Fprintf(tw, "  %s\t%d\t%s\t%s\t%s\t%s\t%s\n",
+				op.ID, ev.On, ev.Topic, ev.Type, evFmt, ev.Key.String(), strings.Join(ev.Value.FieldNames(), ","))
 		}
 		_ = tw.Flush()
 	}
@@ -381,24 +385,29 @@ func cmdAsyncAPI(args []string, stdout, stderr io.Writer) int {
 }
 
 type printedEventSchema struct {
-	Subject     string               `json:"subject"`
-	Service     string               `json:"service"`
-	OperationID string               `json:"operationId"`
-	Topic       string               `json:"topic"`
-	EventType   string               `json:"eventType"`
-	Source      string               `json:"source"`
-	KeySchema   *asyncapi.JSONSchema `json:"keySchema"`
-	Schema      *asyncapi.JSONSchema `json:"schema"`
+	Subject     string                     `json:"subject"`
+	SchemaType  string                     `json:"schemaType,omitempty"`
+	Format      apispec.EventFormat        `json:"format,omitempty"`
+	Service     string                     `json:"service"`
+	OperationID string                     `json:"operationId"`
+	Topic       string                     `json:"topic"`
+	EventType   string                     `json:"eventType"`
+	Source      string                     `json:"source"`
+	KeySchema   *asyncapi.JSONSchema       `json:"keySchema,omitempty"`
+	Schema      *asyncapi.JSONSchema       `json:"schema,omitempty"`
+	AvroSchema  *asyncapi.AvroRecordSchema `json:"avroSchema,omitempty"`
+	ProtoSchema string                     `json:"protoSchema,omitempty"`
 }
 
 func cmdSchemas(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("hok schemas", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	serviceFlag := fs.String("service", "", "service name (inferred from filename when omitted)")
-	registerFlag := fs.String("register", "", "Schema Registry URL to register derived JSON Schemas")
+	formatFlag := fs.String("format", "", "schema format override: json, avro, or protobuf (defaults to x-conduktor-event.format or json)")
+	registerFlag := fs.String("register", "", "Schema Registry URL to register derived schemas")
 	strategyFlag := fs.String("strategy", "", "subject naming strategy: auto, topic, topic-record, or record")
 	fs.Usage = func() {
-		fmt.Fprintln(fs.Output(), "Usage: hok schemas [-service <name>] [-register <registry-url>] [-strategy auto|topic|topic-record|record] <openapi.yaml>")
+		fmt.Fprintln(fs.Output(), "Usage: hok schemas [-service <name>] [-format json|avro|protobuf] [-register <registry-url>] [-strategy auto|topic|topic-record|record] <openapi.yaml>")
 		fs.PrintDefaults()
 	}
 	code, ok := parseFlags(fs, args, stdout)
@@ -408,6 +417,16 @@ func cmdSchemas(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	if fs.NArg() != 1 {
 		fs.Usage()
 		return exitUsage
+	}
+
+	var formatOverride apispec.EventFormat
+	if *formatFlag != "" {
+		var ferr error
+		formatOverride, ferr = apispec.ParseEventFormat(*formatFlag)
+		if ferr != nil {
+			fmt.Fprintf(stderr, "hok schemas: %v\n", ferr)
+			return exitUsage
+		}
 	}
 
 	path := fs.Arg(0)
@@ -447,7 +466,7 @@ func cmdSchemas(ctx context.Context, args []string, stdout, stderr io.Writer) in
 			fmt.Fprintf(stderr, "hok schemas: %v\n", err)
 			return exitErr
 		}
-		regs, err := schemareg.RegisterServiceSchemas(ctx, client, svc, raw)
+		regs, err := schemareg.RegisterServiceSchemasWithFormat(ctx, client, svc, raw, formatOverride)
 		if err != nil {
 			fmt.Fprintf(stderr, "hok schemas: %v\n", err)
 			return exitErr
@@ -457,9 +476,9 @@ func cmdSchemas(ctx context.Context, args []string, stdout, stderr io.Writer) in
 			return exitOK
 		}
 		tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
-		fmt.Fprintln(tw, "SUBJECT\tSCHEMA ID\tTOPIC\tEVENT TYPE\tOPERATION")
+		fmt.Fprintln(tw, "SUBJECT\tSCHEMA TYPE\tSCHEMA ID\tTOPIC\tEVENT TYPE\tOPERATION")
 		for _, r := range regs {
-			fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%s\n", r.Subject, r.SchemaID, r.Topic, r.EventType, r.OperationID)
+			fmt.Fprintf(tw, "%s\t%s\t%d\t%s\t%s\t%s\n", r.Subject, r.SchemaType, r.SchemaID, r.Topic, r.EventType, r.OperationID)
 		}
 		_ = tw.Flush()
 		return exitOK
@@ -481,16 +500,43 @@ func cmdSchemas(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	out := make([]printedEventSchema, 0, len(derived))
 	for _, ev := range derived {
 		subj := schemareg.SubjectForEvent(cfg.SubjectStrategy, ev.Topic, ev.EventType, len(topicTypes[ev.Topic]))
-		out = append(out, printedEventSchema{
+		fmtChoice := ev.Format
+		if formatOverride != "" {
+			fmtChoice = formatOverride
+		}
+		if fmtChoice == "" {
+			fmtChoice = apispec.EventFormatJSON
+		}
+		item := printedEventSchema{
 			Subject:     subj,
+			SchemaType:  schemareg.SchemaTypeForFormat(fmtChoice),
+			Format:      fmtChoice,
 			Service:     ev.Service,
 			OperationID: ev.OperationID,
 			Topic:       ev.Topic,
 			EventType:   ev.EventType,
 			Source:      ev.CloudEventSource,
-			KeySchema:   ev.KeySchema,
-			Schema:      ev.PayloadSchema,
-		})
+		}
+		switch fmtChoice {
+		case apispec.EventFormatAvro:
+			rec, _, aerr := ev.AvroSchema()
+			if aerr != nil {
+				fmt.Fprintf(stderr, "hok schemas: %v\n", aerr)
+				return exitErr
+			}
+			item.AvroSchema = rec
+		case apispec.EventFormatProtobuf:
+			_, protoText, perr := ev.ProtoSchema()
+			if perr != nil {
+				fmt.Fprintf(stderr, "hok schemas: %v\n", perr)
+				return exitErr
+			}
+			item.ProtoSchema = protoText
+		default:
+			item.KeySchema = ev.KeySchema
+			item.Schema = ev.PayloadSchema
+		}
+		out = append(out, item)
 	}
 	enc := json.NewEncoder(stdout)
 	enc.SetEscapeHTML(false)

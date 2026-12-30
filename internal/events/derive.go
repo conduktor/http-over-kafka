@@ -23,6 +23,12 @@ type Event struct {
 	Type  string
 	Key   []byte
 	Value []byte
+	// ContentType overrides the default "application/json" media type when set
+	// (e.g. for Avro or Protobuf binary event serialization).
+	ContentType string
+	// Headers holds optional extra Kafka record headers (e.g. ce_dataschema,
+	// hok-schema-id) attached by Schema Registry / wire-format encoders.
+	Headers map[string]string
 	// ID is the requestId of the command: one command, at most one event, so
 	// consumers that see the same ID twice know it is the same fact.
 	ID          string
@@ -30,6 +36,11 @@ type Event struct {
 	Time        time.Time
 	TraceParent string
 }
+
+// PayloadEncoder transforms a derived JSON Event in place (for example into
+// Avro or Protobuf binary bytes and/or Confluent Wire Format with Schema
+// Registry headers).
+type PayloadEncoder func(operationID string, ev *Event) error
 
 // Error is a derivation that should have produced an event and could not.
 type Error struct {

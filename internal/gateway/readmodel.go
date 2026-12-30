@@ -831,11 +831,11 @@ func (p *topicProjector) applyRecordLocked(rec *kgo.Record, buildEvent bool) (bo
 		return true, ev
 	}
 
-	val := rec.Value
+	val := stripConfluentJSONWireHeader(rec.Value)
 	if p.shallowMerge {
 		if prev, exists := p.entries[key]; exists {
 			if prevRaw, err := prev.payload(); err == nil {
-				val = shallowMergeJSON(prevRaw, rec.Value)
+				val = shallowMergeJSON(prevRaw, val)
 			}
 		}
 	}
@@ -1801,4 +1801,15 @@ func etagMatches(ifNoneMatch []string, etag string) bool {
 		}
 	}
 	return false
+}
+
+// stripConfluentJSONWireHeader transparently strips the 5-byte Confluent Schema
+// Registry wire header ([0x00][4-byte big-endian schemaID]) when projecting
+// JSON domain events so CQRS projections work with both header and confluent
+// wire framing.
+func stripConfluentJSONWireHeader(raw []byte) []byte {
+	if len(raw) > 5 && raw[0] == 0x00 && json.Valid(raw[5:]) {
+		return raw[5:]
+	}
+	return raw
 }

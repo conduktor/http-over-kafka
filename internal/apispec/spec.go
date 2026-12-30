@@ -39,6 +39,35 @@ const (
 	ModeAsync   Mode = "async"
 )
 
+// EventFormat controls how derived domain events are serialized by the deriver
+// and registered with Schema Registry.
+type EventFormat string
+
+const (
+	EventFormatJSON     EventFormat = "json"
+	EventFormatAvro     EventFormat = "avro"
+	EventFormatProtobuf EventFormat = "protobuf"
+)
+
+// Valid reports whether f is a supported derived event serialization format.
+func (f EventFormat) Valid() bool {
+	return f == EventFormatJSON || f == EventFormatAvro || f == EventFormatProtobuf
+}
+
+// ParseEventFormat parses an event format string ("json", "avro", "protobuf").
+func ParseEventFormat(s string) (EventFormat, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "json", "jsonschema", "json-schema":
+		return EventFormatJSON, nil
+	case "avro":
+		return EventFormatAvro, nil
+	case "protobuf", "proto", "proto3":
+		return EventFormatProtobuf, nil
+	default:
+		return "", fmt.Errorf("event format %q: must be %q, %q, or %q", s, EventFormatJSON, EventFormatAvro, EventFormatProtobuf)
+	}
+}
+
 // Valid reports whether m is one of the supported mutation delivery modes.
 func (m Mode) Valid() bool {
 	return m == ModeSync || m == ModeObserve || m == ModeAsync
@@ -94,11 +123,12 @@ func (o *Operation) Replayable() bool {
 // EventMapping is a parsed x-conduktor-event. An event is derived only from a
 // Result whose response came from B (Response.Fault == "") with Status == On.
 type EventMapping struct {
-	On    int
-	Topic string
-	Type  string
-	Key   Expr
-	Value Template
+	On     int
+	Topic  string
+	Type   string
+	Format EventFormat
+	Key    Expr
+	Value  Template
 }
 
 // Match is a resolved request.
@@ -156,6 +186,10 @@ type LoadOptions struct {
 	// carry an explicit x-conduktor-mode in the document (at document root or
 	// operation level). Empty means ModeSync.
 	DefaultMode Mode
+	// DefaultEventFormat sets the default serialization format for
+	// x-conduktor-event mappings that do not specify an explicit format field.
+	// Empty means EventFormatJSON.
+	DefaultEventFormat EventFormat
 }
 
 func LoadFile(service, path string) (*Service, error) {
@@ -190,6 +224,14 @@ func LoadWithOptions(service string, data []byte, opts LoadOptions) (*Service, e
 			return nil, fmt.Errorf("%s: default mode %q: must be %q, %q, or %q", service, opts.DefaultMode, ModeSync, ModeObserve, ModeAsync)
 		}
 		defaultMode = opts.DefaultMode
+	}
+	defaultEventFormat := EventFormatJSON
+	if opts.DefaultEventFormat != "" {
+		if !opts.DefaultEventFormat.Valid() {
+			return nil, fmt.Errorf("%s: default event format %q: must be %q, %q, or %q",
+				service, opts.DefaultEventFormat, EventFormatJSON, EventFormatAvro, EventFormatProtobuf)
+		}
+		defaultEventFormat = opts.DefaultEventFormat
 	}
 	normData, err := normalizeOpenAPI31(data)
 	if err != nil {
@@ -239,7 +281,7 @@ func LoadWithOptions(service string, data []byte, opts LoadOptions) (*Service, e
 		shapes[shape] = tmpl
 		r := route{template: tmpl, segs: segs, ops: map[string]*Operation{}}
 		for method, o := range item.Operations() {
-			op, err := buildOperation(service, method, tmpl, segs, o, defaultMode, s.secrets)
+			op, err := buildOperation(service, method, tmpl, segs, o, defaultMode, defaultEventFormat, s.secrets)
 			if err != nil {
 				return nil, fmt.Errorf("%s: %s %s: %w", service, method, tmpl, err)
 			}
@@ -304,7 +346,7 @@ func shapeOf(segs []segment) string {
 	return b.String()
 }
 
-func buildOperation(service, method, tmpl string, segs []segment, o *openapi3.Operation, defaultMode Mode, secrets Secrets) (*Operation, error) {
+func buildOperation(service, method, tmpl string, segs []segment, o *openapi3.Operation, defaultMode Mode, defaultEventFormat EventFormat, secrets Secrets) (*Operation, error) {
 	op := &Operation{Service: service, ID: o.OperationID, Method: method, PathTemplate: tmpl}
 	if op.Transported() {
 		op.Mode = defaultMode
@@ -338,7 +380,7 @@ func buildOperation(service, method, tmpl string, segs []segment, o *openapi3.Op
 		if !op.Transported() {
 			return nil, fmt.Errorf("%s on %s: only mutations produce results to derive from", ExtEvent, method)
 		}
-		ev, err := parseEvent(v, segs, o)
+		ev, err := parseEvent(v, segs, o, defaultEventFormat)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", ExtEvent, err)
 		}
@@ -370,13 +412,13 @@ var (
 	eventTypeRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.]*$`)
 )
 
-func parseEvent(v any, segs []segment, o *openapi3.Operation) (*EventMapping, error) {
+func parseEvent(v any, segs []segment, o *openapi3.Operation, defaultFormat EventFormat) (*EventMapping, error) {
 	m, ok := v.(map[string]any)
 	if !ok {
 		return nil, errors.New("must be an object")
 	}
 	for k := range m {
-		if !slices.Contains([]string{"on", "topic", "type", "key", "value"}, k) {
+		if !slices.Contains([]string{"on", "topic", "type", "format", "key", "value"}, k) {
 			return nil, fmt.Errorf("unknown field %q", k)
 		}
 	}
@@ -384,7 +426,21 @@ func parseEvent(v any, segs []segment, o *openapi3.Operation) (*EventMapping, er
 	if !ok || on != float64(int(on)) {
 		return nil, errors.New("on must be an integer status code")
 	}
-	ev := &EventMapping{On: int(on)}
+	if defaultFormat == "" {
+		defaultFormat = EventFormatJSON
+	}
+	ev := &EventMapping{On: int(on), Format: defaultFormat}
+	if rawFmt, hasFmt := m["format"]; hasFmt {
+		fmtStr, isStr := rawFmt.(string)
+		if !isStr {
+			return nil, errors.New("format must be a string (json, avro, or protobuf)")
+		}
+		parsedFmt, err := ParseEventFormat(fmtStr)
+		if err != nil {
+			return nil, fmt.Errorf("format: %w", err)
+		}
+		ev.Format = parsedFmt
+	}
 	if o.Responses == nil || o.Responses.Value(strconv.Itoa(ev.On)) == nil {
 		return nil, fmt.Errorf("on: %d is not a declared response of the operation", ev.On)
 	}

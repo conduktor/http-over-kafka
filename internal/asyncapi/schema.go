@@ -59,17 +59,18 @@ type JSONSchema struct {
 // DerivedEvent holds the derived key and value JSON Schemas and metadata for
 // one x-conduktor-event declaration.
 type DerivedEvent struct {
-	Service          string      `json:"service" yaml:"service"`
-	OperationID      string      `json:"operationId" yaml:"operationId"`
-	Method           string      `json:"method" yaml:"method"`
-	PathTemplate     string      `json:"path" yaml:"path"`
-	On               int         `json:"on" yaml:"on"`
-	Topic            string      `json:"topic" yaml:"topic"`
-	EventType        string      `json:"eventType" yaml:"eventType"`
-	CloudEventSource string      `json:"source" yaml:"source"`
-	KeyExpr          string      `json:"keyExpr" yaml:"keyExpr"`
-	KeySchema        *JSONSchema `json:"keySchema" yaml:"keySchema"`
-	PayloadSchema    *JSONSchema `json:"schema" yaml:"schema"`
+	Service          string              `json:"service" yaml:"service"`
+	OperationID      string              `json:"operationId" yaml:"operationId"`
+	Method           string              `json:"method" yaml:"method"`
+	PathTemplate     string              `json:"path" yaml:"path"`
+	On               int                 `json:"on" yaml:"on"`
+	Topic            string              `json:"topic" yaml:"topic"`
+	EventType        string              `json:"eventType" yaml:"eventType"`
+	Format           apispec.EventFormat `json:"format,omitempty" yaml:"format,omitempty"`
+	CloudEventSource string              `json:"source" yaml:"source"`
+	KeyExpr          string              `json:"keyExpr" yaml:"keyExpr"`
+	KeySchema        *JSONSchema         `json:"keySchema" yaml:"keySchema"`
+	PayloadSchema    *JSONSchema         `json:"schema" yaml:"schema"`
 }
 
 // CompactSchemaJSON encodes the standalone event payload JSON Schema in
@@ -82,6 +83,16 @@ func (e DerivedEvent) CompactSchemaJSON() ([]byte, error) {
 		return nil, err
 	}
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+// AvroSchema derives the Apache Avro record schema (.avsc) for this event.
+func (e DerivedEvent) AvroSchema() (*AvroRecordSchema, []byte, error) {
+	return DeriveAvroSchema(e.Service, e.EventType, e.PayloadSchema)
+}
+
+// ProtoSchema derives the Protocol Buffers (proto3) schema for this event.
+func (e DerivedEvent) ProtoSchema() (*ProtoMessageSchema, string, error) {
+	return DeriveProtoSchema(e.Service, e.EventType, e.PayloadSchema)
 }
 
 // DeriveEventSchemas walks every x-conduktor-event mapping in svc against the
@@ -144,6 +155,10 @@ func deriveFromDoc(svc *apispec.Service, doc *openapi3.T) ([]DerivedEvent, error
 		payloadSchema.Description = fmt.Sprintf("Domain event derived from %s.%s (%s %s on %d)",
 			svc.Name(), op.ID, op.Method, op.PathTemplate, op.Event.On)
 
+		evFmt := op.Event.Format
+		if evFmt == "" {
+			evFmt = apispec.EventFormatJSON
+		}
 		out = append(out, DerivedEvent{
 			Service:          svc.Name(),
 			OperationID:      op.ID,
@@ -152,6 +167,7 @@ func deriveFromDoc(svc *apispec.Service, doc *openapi3.T) ([]DerivedEvent, error
 			On:               op.Event.On,
 			Topic:            op.Event.Topic,
 			EventType:        op.Event.Type,
+			Format:           evFmt,
 			CloudEventSource: events.Source(svc.Name(), op.ID),
 			KeyExpr:          op.Event.Key.String(),
 			KeySchema:        keySchema,

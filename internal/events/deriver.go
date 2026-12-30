@@ -123,6 +123,9 @@ type Config struct {
 	// beyond_dedup_window failure. It must exceed the longest lag the
 	// deriver may have behind the bridge.
 	DedupWindow time.Duration
+	// Encoder optionally transforms derived JSON event payloads into Avro or
+	// Protobuf binary bytes and/or attaches Schema Registry wire framing.
+	Encoder PayloadEncoder
 }
 
 // Deriver consumes a service's Results and produces its domain events.
@@ -148,8 +151,9 @@ type Deriver struct {
 	onEnd        func(committed bool)
 
 	// Owned by the Run goroutine, except needLoad (set by group callbacks),
-	// specPtr (updated atomically via UpdateSpec), and ready.
+	// specPtr / encPtr (updated atomically via UpdateSpec*), and ready.
 	specPtr    atomic.Pointer[apispec.Service]
+	encPtr     atomic.Pointer[PayloadEncoder]
 	ready      atomic.Bool
 	seen       dedupSet
 	needLoad   atomic.Bool
@@ -189,6 +193,10 @@ func New(cfg Config) (*Deriver, error) {
 		now:  time.Now,
 	}
 	d.specPtr.Store(cfg.Service)
+	if cfg.Encoder != nil {
+		enc := cfg.Encoder
+		d.encPtr.Store(&enc)
+	}
 	return d, nil
 }
 
@@ -197,9 +205,31 @@ func (d *Deriver) Ready() bool { return d.ready.Load() }
 
 func (d *Deriver) currentSpec() *apispec.Service { return d.specPtr.Load() }
 
+func (d *Deriver) currentEncoder() PayloadEncoder {
+	if p := d.encPtr.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// SetEncoder atomically updates the active payload/wire-format encoder.
+func (d *Deriver) SetEncoder(enc PayloadEncoder) {
+	if enc == nil {
+		d.encPtr.Store(nil)
+		return
+	}
+	d.encPtr.Store(&enc)
+}
+
 // UpdateSpec atomically hot-reloads the service's OpenAPI contract after
 // ensuring any newly declared event topics exist on Kafka.
 func (d *Deriver) UpdateSpec(ctx context.Context, newSpec *apispec.Service, partitions int32) error {
+	return d.UpdateSpecWithEncoder(ctx, newSpec, partitions, d.currentEncoder())
+}
+
+// UpdateSpecWithEncoder atomically hot-reloads both the service's OpenAPI
+// contract and its compiled Schema Registry / Avro / Protobuf payload encoder.
+func (d *Deriver) UpdateSpecWithEncoder(ctx context.Context, newSpec *apispec.Service, partitions int32, enc PayloadEncoder) error {
 	svcName := d.cfg.Service.Name()
 	if newSpec == nil || newSpec.Name() != svcName {
 		return fmt.Errorf("events: spec missing or service %q does not match %q", func() string {
@@ -222,6 +252,7 @@ func (d *Deriver) UpdateSpec(ctx context.Context, newSpec *apispec.Service, part
 	if err := kafkaenv.EnsureTopics(pctx, kadm.NewClient(cl), Topics(newSpec, partitions, d.cfg.DedupWindow)...); err != nil {
 		return err
 	}
+	d.SetEncoder(enc)
 	d.specPtr.Store(newSpec)
 	return nil
 }
@@ -425,6 +456,12 @@ func (d *Deriver) process(ctx context.Context, r *kgo.Record, pending dedupSet, 
 	if ev == nil {
 		return nil
 	}
+	if enc := d.currentEncoder(); enc != nil {
+		if err := enc(res.Command.OperationID, ev); err != nil {
+			f.Reason, f.Details = ReasonEvaluationFailed, []string{fmt.Sprintf("schema encode: %v", err)}
+			return fail(f)
+		}
+	}
 	id := res.Command.RequestID
 	if age := d.now().Sub(res.CompletedAt); age > d.cfg.DedupWindow {
 		f.Reason, f.Details = ReasonBeyondDedupWindow, []string{fmt.Sprintf(
@@ -519,16 +556,30 @@ func (d *Deriver) failure(f Failure, pos Position, metrics *pendingMetrics) *kgo
 
 // EventRecord encodes ev with the CloudEvents Kafka binding (binary mode).
 func EventRecord(ev Event) *kgo.Record {
+	ct := ev.ContentType
+	if ct == "" {
+		ct = "application/json"
+	}
 	h := []kgo.RecordHeader{
 		{Key: ceSpecVersion, Value: []byte("1.0")},
 		{Key: ceID, Value: []byte(ev.ID)},
 		{Key: ceSource, Value: []byte(ev.Source)},
 		{Key: ceType, Value: []byte(ev.Type)},
 		{Key: ceTime, Value: []byte(ev.Time.UTC().Format(time.RFC3339Nano))},
-		{Key: contentType, Value: []byte("application/json")},
+		{Key: contentType, Value: []byte(ct)},
 	}
 	if ev.TraceParent != "" {
 		h = append(h, kgo.RecordHeader{Key: ceTraceParent, Value: []byte(ev.TraceParent)})
+	}
+	if len(ev.Headers) > 0 {
+		keys := make([]string, 0, len(ev.Headers))
+		for k := range ev.Headers {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			h = append(h, kgo.RecordHeader{Key: k, Value: []byte(ev.Headers[k])})
+		}
 	}
 	return &kgo.Record{Topic: ev.Topic, Key: ev.Key, Value: ev.Value, Headers: h}
 }
