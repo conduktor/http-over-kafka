@@ -36,8 +36,9 @@
       <a href="#how-it-works">How it works</a>
       <a href="#adopt">Adopt safely</a>
       <a href="#superpowers">Included free</a>
-      <a href="#multipoint">Enterprise &amp; Protect</a>
+      <a href="#multipoint">Protect</a>
       <a href="#guarantees">Guarantees</a>
+      <a class="nav-trust" href="trust.html">Engineering &amp; Trust</a>
     </div>
 
     <div class="nav-actions">
@@ -82,15 +83,15 @@
           <span>Explore 3 zero-risk modes</span>
           <span class="btn-icon" aria-hidden="true"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M8 3v10m0 0 4-4m-4 4-4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
         </a>
-        <a class="btn btn-ghost" href="https://github.com/conduktor/http-over-kafka">
-          <span>View on GitHub</span>
-          <span class="btn-icon" aria-hidden="true"><svg viewBox="0 0 16 16" width="14" height="14"><path d="m8 1.8 1.9 3.9 4.3.6-3.1 3 .7 4.3L8 11.6l-3.8 2 .7-4.3-3.1-3 4.3-.6L8 1.8Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg></span>
+        <a class="btn btn-ghost" href="trust.html">
+          <span>Engineering &amp; Trust proofs</span>
+          <span class="btn-icon" aria-hidden="true"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M8 1.6 13.4 3.8v4.3c0 3.2-2.2 5.4-5.4 6.3-3.2-.9-5.4-3.1-5.4-6.3V3.8L8 1.6Zm-2 6.5 1.4 1.4 3-3.1" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
         </a>
       </div>
 
       <ul class="hero-facts reveal" aria-label="Architectural highlights">
-        <li><strong>OpenAPI → CloudEvents</strong> + AsyncAPI 3.0</li>
-        <li><strong>3 Modes:</strong> Observe · Transactional Sync · 202 Async</li>
+        <li><strong>OpenAPI → CloudEvents</strong> + Materialized <code>GET</code> + AsyncAPI 3.0</li>
+        <li><strong>9,137 req/s</strong> · <strong>1.02 ms</strong> P50 · <strong>41 MiB</strong> RAM</li>
         <li><strong>Ed25519</strong> signed · <strong>0</strong> double charges under chaos</li>
       </ul>
     </div>
@@ -116,7 +117,8 @@
       <span>OrderCreated <em>ord_7Q2K · ce_source=/orders</em></span>
       <span>PaymentCaptured <em>ch_19XA · idempotent</em></span>
       <span>CreateOrderFailed <em>400 · audit only, no bogus event</em></span>
-      <span>InventoryReserved <em>sku_A123 · +2.1ms P50</em></span>
+      <span>InventoryReserved <em>sku_A123 · 1.02ms P50 observe</em></span>
+      <span>GET /orders/ord_7Q2K <em>304 ETag · 0.1ms read-model</em></span>
       <span>AddressChanged <em>cus_2210 · secrets stripped</em></span>
       <span>RefundIssued <em>rf_031 · Ed25519 signed</em></span>
       <span>ShipmentDispatched <em>shp_5C1 · partner feed</em></span>
@@ -192,23 +194,24 @@ Location: /orders/ord_01M47PY0YP2DD5XYX2Y80Q58QP</pre>
           <div class="qs-text">
             <span class="j-num">4</span>
             <h3>Onboard your own OpenAPI in 10s</h3>
-            <p>Auto-propose contract-validated <code>x-conduktor-event</code> mappings and export AsyncAPI&nbsp;3.0 + JSON Schemas for downstream consumers.</p>
+            <p>Auto-propose contract-validated <code>x-conduktor-event</code> mappings, export AsyncAPI&nbsp;3.0 + JSON Schemas, and generate declarative Conduktor GitOps &amp; PII masking manifests.</p>
           </div>
           <div class="term-block">
             <div class="term-cmd">
               <div class="term-bar">
                 <span class="term-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-                <span class="term-label">OpenAPI → CloudEvents &amp; AsyncAPI 3.0</span>
+                <span class="term-label">OpenAPI → CloudEvents, AsyncAPI 3.0 &amp; GitOps</span>
                 <button class="copy" type="button">Copy</button>
               </div>
               <pre><code>hok suggest orders.openapi.yaml --write
-hok asyncapi orders.openapi.yaml &gt; orders.asyncapi.yaml</code></pre>
+hok asyncapi orders.openapi.yaml &gt; orders.asyncapi.yaml
+hok conduktor orders.openapi.yaml -out orders.conduktor.yaml</code></pre>
             </div>
             <pre class="term-out"><span class="ok">✔</span> Proposed &amp; validated 3 event mappings in orders.openapi.yaml
   POST   /orders            201 → OrderCreated   (key: $.response.body.id)
   PUT    /orders/{orderId}  200 → OrderReplaced  (key: $.request.pathParams.orderId)
   DELETE /orders/{orderId}  204 → OrderDeleted   (key: $.request.pathParams.orderId)
-<span class="ok">✔</span> Wrote AsyncAPI 3.0.0 contract + JSON Schemas → orders.asyncapi.yaml</pre>
+<span class="ok">✔</span> Wrote AsyncAPI 3.0.0 + JSON Schemas + Conduktor GitOps &amp; PII Masking → orders.conduktor.yaml</pre>
           </div>
         </li>
       </ol>
@@ -809,7 +812,25 @@ hok asyncapi orders.openapi.yaml &gt; orders.asyncapi.yaml</code></pre>
           </div>
         </article>
 
-        <!-- Cell 6: Enterprise Ready Bar -->
+        <!-- Cell 6: Zero-DB Materialized GET Read Models -->
+        <article class="cell cell-readmodel reveal">
+          <div class="cell-core">
+            <span class="cell-eyebrow">Zero-DB CQRS · x-conduktor-read-model</span>
+            <h3>Sub-millisecond materialized <code>GET</code> projections</h3>
+            <p>Declare <code>x-conduktor-read-model</code> on selected <code>GET</code> routes to serve key lookups and filtered, sorted, paginated collections straight from Kafka (<code>read_committed</code>) with <code>ETag</code> / <code>304</code>, <code>TopicID</code> invalidation, and automatic <code>maxLag</code> passthrough or fail-closed safety.</p>
+          </div>
+        </article>
+
+        <!-- Cell 7: Multi-Instance Cloud-Native HA -->
+        <article class="cell cell-ha reveal">
+          <div class="cell-core">
+            <span class="cell-eyebrow">Multi-Replica Kubernetes · Zero Downtime</span>
+            <h3>Cloud-native HA, KEDA scaling &amp; live hot-reload</h3>
+            <p>Horizontal <code>StatefulSet</code> gateways, consumer-group bridges with <strong>KEDA</strong> Kafka-lag autoscaling, pure-Go disk-offloaded 24h dedup (<code>HOK_STATE_DIR</code>), and live zero-downtime hot-reload of OpenAPI <code>ConfigMap</code>s and <code>cert-manager</code> mTLS certificates.</p>
+          </div>
+        </article>
+
+        <!-- Cell 8: Enterprise Ready Bar -->
         <article class="cell cell-enterprise reveal">
           <div class="cell-core enterprise-bar">
             <div class="ent-intro">
@@ -817,12 +838,13 @@ hok asyncapi orders.openapi.yaml &gt; orders.asyncapi.yaml</code></pre>
               <h3>Enterprise-ready from laptop to Kubernetes</h3>
             </div>
             <ul class="ent-chips">
-              <li><strong>Kafka TLS / mTLS</strong> &amp; SASL / OIDC</li>
+              <li><strong>Go 1.27 · 13.2 MiB</strong> distroless binary</li>
+              <li><strong>Kafka TLS / mTLS hot-reload</strong> &amp; SASL / OIDC</li>
               <li><strong>Caller OIDC / JWKS</strong> verification</li>
               <li><strong>Disk-backed dedup</strong> (<code>HOK_STATE_DIR</code>)</li>
-              <li><strong>Materialized <code>GET</code></strong> (<code>x-conduktor-read-model</code>)</li>
-              <li><strong>Prometheus</strong> <code>/metrics</code> &amp; <strong>OTLP</strong> tracing</li>
-              <li><strong>Kubernetes Helm</strong> chart &amp; <code>hok conduktor</code> GitOps</li>
+              <li><strong>KEDA, HPA, PDB</strong> &amp; <code>NetworkPolicy</code> Helm chart</li>
+              <li><strong>Prometheus</strong> <code>/metrics</code>, JSON logs &amp; <strong>OTLP</strong></li>
+              <li><strong>33 static linters</strong> · <strong>0</strong> CVEs · <code>hok conduktor</code></li>
             </ul>
           </div>
         </article>
@@ -1008,23 +1030,37 @@ hok asyncapi orders.openapi.yaml &gt; orders.asyncapi.yaml</code></pre>
 
       <div class="stats">
         <div class="stat stat-indigo reveal">
-          <span class="stat-n" data-count="8">8</span>
-          <span class="stat-l">60-second chaos runs killing &amp; freezing bridges, gateways, and Kafka at random</span>
+          <span class="stat-n">0</span>
+          <span class="stat-l">duplicate debits across multi-wave <code>kill -9</code> chaos, broker freezes &amp; live <code>observe → sync</code> cutovers</span>
         </div>
         <div class="stat stat-mint reveal">
-          <span class="stat-n">0</span>
-          <span class="stat-l">double charges across 2,800 to 8,200 payment requests per chaos run</span>
+          <span class="stat-n">9,137<small>req/s</small></span>
+          <span class="stat-l">in <code>observe</code> mode at <strong>1.02 ms P50</strong> (3.83 ms P95) inside <strong>41.3 MiB</strong> Gateway RSS</span>
         </div>
         <div class="stat stat-peach reveal">
-          <span class="stat-n">+2.1<small>ms</small></span>
-          <span class="stat-l">added P50 latency vs direct HTTP (single request in-flight)</span>
+          <span class="stat-n">16.3<small>ms</small></span>
+          <span class="stat-l">transactional <code>sync</code> P50 at <strong>481 req/s</strong> (2× Kafka TX + disk-offloaded 24h dedup + CloudEvents)</span>
         </div>
         <div class="stat stat-sky reveal">
-          <span class="stat-n">+15<small>ms</small></span>
-          <span class="stat-l">worst added P99 latency at 8 concurrent requests (~1,300 req/s)</span>
+          <span class="stat-n">13.2<small>MiB</small></span>
+          <span class="stat-l">reproducible <code>CGO_ENABLED=0</code> binary (~22 MiB idle RSS, 33 static linters, 0 CVEs)</span>
         </div>
       </div>
-      <p class="fine reveal">Verified against real Kafka brokers with zero infrastructure mocks (38 end-to-end tests + payment debit ground-truth oracle). Latency measured on one Apple M4 Max laptop, single broker, <code>RF=1</code>. Writing the adversarial test suite uncovered five operator-induced double-charge paths — every one is fixed, fail-closed, and covered by regression tests in <a href="https://github.com/conduktor/http-over-kafka/blob/main/docs/SPEC.md"><code>docs/SPEC.md</code></a>.</p>
+      <p class="fine reveal">Verified against real Apache Kafka 4.4 brokers with zero infrastructure mocks under Go 1.27’s race detector (multi-wave fault-injection suites + payment debit ground-truth oracle). Benchmarks measured end-to-end on Apple M4 Max, static pure-Go binaries. Every architectural invariant (<code>D1</code>–<code>D22</code>) is documented in <a href="https://github.com/conduktor/http-over-kafka/blob/main/docs/SPEC.md"><code>docs/SPEC.md</code></a> and proven step-by-step on our <a href="trust.html">Engineering &amp; Trust</a> page.</p>
+
+      <div class="trust-callout bezel reveal">
+        <div class="bezel-core trust-callout-core">
+          <div>
+            <span class="cell-eyebrow">Deep-Dive Verification &amp; Cloud-Native Architecture</span>
+            <h3>Need proof for your Security, SRE, and Architecture review?</h3>
+            <p>Inspect the 2-phase transactional crash proof, 6-domain Ed25519 signature matrix, safe <code>observe → sync</code> live cutover, memory/CPU profiles, 33-linter deterministic build gate, and multi-instance Kubernetes topology.</p>
+          </div>
+          <a class="btn btn-ink" href="trust.html">
+            <span>Read Engineering &amp; Trust</span>
+            <span class="btn-icon" aria-hidden="true"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M4 12 12 4M6 4h6v6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          </a>
+        </div>
+      </div>
 
       <div class="arch-subhead reveal">
         <h3>Inside transactional <code>sync</code> mode: end-to-end record &amp; signature flow</h3>
@@ -1053,10 +1089,10 @@ hok asyncapi orders.openapi.yaml &gt; orders.asyncapi.yaml</code></pre>
           <h3>Build with us on GitHub</h3>
           <p>Apache&nbsp;2.0 licensed, built in Go against real Kafka with zero mocks. Try the quickstart, inspect the architecture spec, or shape what ships next:</p>
           <div class="roadmap">
-            <a href="https://github.com/conduktor/http-over-kafka/blob/main/docs/SPEC.md">Read SPEC.md decisions</a>
-            <a href="https://github.com/conduktor/http-over-kafka/issues/new?labels=enhancement&amp;title=Multi-broker+RF%3D3+latency+and+chaos+benchmarks">3-broker RF=3 benchmarks</a>
-            <a href="https://github.com/conduktor/http-over-kafka/issues/new?labels=enhancement&amp;title=Materialized+GET+projections+via+x-conduktor-read-model">CQRS materialized GETs</a>
-            <a href="https://github.com/conduktor/http-over-kafka/issues/new?labels=enhancement&amp;title=Schema+Registry+auto-registration+from+hok+asyncapi">Schema Registry sync</a>
+            <a href="trust.html">Engineering &amp; Trust proofs</a>
+            <a href="https://github.com/conduktor/http-over-kafka/blob/main/docs/SPEC.md">Read SPEC.md (D1–D22)</a>
+            <a href="https://github.com/conduktor/http-over-kafka/blob/main/scripts/bench-rf3.sh">3-broker RF=3 chaos bench</a>
+            <a href="https://github.com/conduktor/http-over-kafka/tree/main/charts/http-over-kafka">Multi-instance Helm chart</a>
           </div>
           <div class="community-cta">
             <a class="btn btn-ink" href="https://github.com/conduktor/http-over-kafka">
@@ -1085,6 +1121,7 @@ hok asyncapi orders.openapi.yaml &gt; orders.asyncapi.yaml</code></pre>
     </div>
     <p>Open source under the Apache License 2.0.</p>
     <nav aria-label="Project links">
+      <a href="trust.html">Engineering &amp; Trust</a>
       <a href="https://github.com/conduktor/http-over-kafka">GitHub</a>
       <a href="https://github.com/conduktor/http-over-kafka/blob/main/docs/SPEC.md">SPEC.md</a>
       <a href="https://conduktor.github.io/http-over-kafka/quickstart.yml">quickstart.yml</a>

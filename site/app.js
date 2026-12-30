@@ -115,38 +115,42 @@ document.querySelectorAll(".copy").forEach((btn) => {
   });
 });
 
-// Interactive 3-Mode Progressive Adoption Switcher (Observe -> Sync -> Async).
-(function adoptionModes() {
-  const tabs = [...document.querySelectorAll("[data-mode-tab]")];
-  const panels = [...document.querySelectorAll("[data-mode-panel]")];
-  if (!tabs.length || !panels.length) return;
+// Interactive Accessible Tab Switchers (3-Mode Adoption & 4-Crash-Point Proof Explorer).
+(function tabSwitchers() {
+  const scopes = [...document.querySelectorAll("[data-tab-scope], .modes-wrap")];
+  const uniqueScopes = [...new Set(scopes)];
+  uniqueScopes.forEach((scope) => {
+    const tabs = [...scope.querySelectorAll("[data-mode-tab]")];
+    const panels = [...scope.querySelectorAll("[data-mode-panel]")];
+    if (!tabs.length || !panels.length) return;
 
-  function activate(mode, moveFocus) {
-    tabs.forEach((tab) => {
-      const selected = tab.dataset.modeTab === mode;
-      tab.classList.toggle("is-active", selected);
-      tab.setAttribute("aria-selected", String(selected));
-      tab.tabIndex = selected ? 0 : -1;
-      if (selected && moveFocus) tab.focus();
-    });
-    panels.forEach((panel) => {
-      const match = panel.dataset.modePanel === mode;
-      panel.hidden = !match;
-    });
-  }
+    function activate(mode, moveFocus) {
+      tabs.forEach((tab) => {
+        const selected = tab.dataset.modeTab === mode;
+        tab.classList.toggle("is-active", selected);
+        tab.setAttribute("aria-selected", String(selected));
+        tab.tabIndex = selected ? 0 : -1;
+        if (selected && moveFocus) tab.focus();
+      });
+      panels.forEach((panel) => {
+        const match = panel.dataset.modePanel === mode;
+        panel.hidden = !match;
+      });
+    }
 
-  tabs.forEach((tab, idx) => {
-    tab.addEventListener("click", () => activate(tab.dataset.modeTab, false));
-    tab.addEventListener("keydown", (e) => {
-      let nextIdx = null;
-      if (e.key === "ArrowRight" || e.key === "ArrowDown") nextIdx = (idx + 1) % tabs.length;
-      else if (e.key === "ArrowLeft" || e.key === "ArrowUp") nextIdx = (idx - 1 + tabs.length) % tabs.length;
-      else if (e.key === "Home") nextIdx = 0;
-      else if (e.key === "End") nextIdx = tabs.length - 1;
-      if (nextIdx !== null) {
-        e.preventDefault();
-        activate(tabs[nextIdx].dataset.modeTab, true);
-      }
+    tabs.forEach((tab, idx) => {
+      tab.addEventListener("click", () => activate(tab.dataset.modeTab, false));
+      tab.addEventListener("keydown", (e) => {
+        let nextIdx = null;
+        if (e.key === "ArrowRight" || e.key === "ArrowDown") nextIdx = (idx + 1) % tabs.length;
+        else if (e.key === "ArrowLeft" || e.key === "ArrowUp") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+        else if (e.key === "Home") nextIdx = 0;
+        else if (e.key === "End") nextIdx = tabs.length - 1;
+        if (nextIdx !== null) {
+          e.preventDefault();
+          activate(tabs[nextIdx].dataset.modeTab, true);
+        }
+      });
     });
   });
 })();

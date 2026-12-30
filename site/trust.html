@@ -1,0 +1,825 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Engineering &amp; Trust — http-over-kafka Cryptographic, Chaos &amp; Cloud-Native Proofs</title>
+  <meta name="description" content="Verify every crash point, Ed25519 signature domain, chaos fault-injection campaign, Go 1.27 memory/latency benchmark, 33-linter deterministic build gate, and multi-instance Kubernetes topology behind http-over-kafka.">
+  <meta property="og:title" content="Engineering &amp; Trust · http-over-kafka Technical Proofs">
+  <meta property="og:description" content="0 duplicate debits under kill -9 chaos, 7 Ed25519 signature domains, 9,137 req/s in 41 MiB RAM, 13.2 MiB reproducible binary, and multi-replica Kubernetes HA.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://conduktor.github.io/http-over-kafka/trust.html">
+  <meta property="og:image" content="https://conduktor.github.io/http-over-kafka/og.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700;800&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+  <script>document.documentElement.classList.add("js")</script>
+</head>
+<body>
+
+<header class="nav-wrap">
+  <nav class="nav" aria-label="Main">
+    <div class="brand-group">
+      <a class="brand" href="index.html" aria-label="http-over-kafka home">
+        <img src="favicon.svg" alt="" width="24" height="24">
+        <span>http-over-kafka</span>
+      </a>
+      <a class="brand-by" href="https://www.conduktor.io" target="_blank" rel="noopener">by Conduktor</a>
+    </div>
+
+    <div class="nav-links" id="nav-links">
+      <a href="index.html">← Overview</a>
+      <a href="#protocol">2-Phase Protocol</a>
+      <a href="#security">Ed25519 &amp; Secrets</a>
+      <a href="#chaos">Chaos Proofs</a>
+      <a href="#performance">Footprint &amp; Speed</a>
+      <a href="#determinism">Determinism</a>
+      <a href="#kubernetes">Kubernetes HA</a>
+    </div>
+
+    <div class="nav-actions">
+      <a class="gh-pill" href="https://github.com/conduktor/http-over-kafka" aria-label="Star conduktor/http-over-kafka on GitHub">
+        <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M8 .2a8 8 0 0 0-2.5 15.6c.4 0 .5-.2.5-.4v-1.5c-2.2.5-2.7-1-2.7-1-.4-.9-.9-1.2-.9-1.2-.7-.5.1-.5.1-.5.8.1 1.2.8 1.2.8.7 1.3 1.9.9 2.4.7 0-.5.3-.9.5-1.1-1.8-.2-3.6-.9-3.6-4 0-.9.3-1.6.8-2.1-.1-.2-.4-1 .1-2.1 0 0 .7-.2 2.2.8a7.5 7.5 0 0 1 4 0c1.5-1 2.2-.8 2.2-.8.4 1.1.2 1.9.1 2.1.5.6.8 1.3.8 2.1 0 3.1-1.9 3.8-3.7 4 .3.3.6.8.6 1.5v2.2c0 .2.1.5.6.4A8 8 0 0 0 8 .2Z"/></svg>
+        <span>Star</span>
+        <span class="gh-count" data-gh="stars">–</span>
+      </a>
+      <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="nav-links" aria-label="Toggle navigation menu">
+        <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M3 5.5h14M3 10h14M3 14.5h14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+  </nav>
+</header>
+
+<main id="top">
+
+  <!-- HERO & TRUST SCORECARD -->
+  <section class="hero trust-hero">
+    <div class="hero-glow" aria-hidden="true"></div>
+    <div class="hero-inner">
+      <div class="hero-badge reveal">
+        <span class="dot" aria-hidden="true"></span>
+        <span>Engineering &amp; Trust Proofs · SPEC D1–D22 · Go 1.27.5 · Apache Kafka 4.4</span>
+      </div>
+
+      <h1 class="reveal">
+        Don’t trust a data-plane proxy on promises.
+        <span class="hero-accent">Verify every crash point, signature, and byte.</span>
+      </h1>
+
+      <p class="hero-sub reveal">
+        Putting Kafka in front of Tier-1 HTTP APIs only works if mid-call crashes never double-charge, topic writers cannot forge business events, RAM stays bounded over 24-hour dedup windows, and multi-replica Kubernetes rollouts drop zero in-flight replies. Here is the exact engineering proof.
+      </p>
+
+      <div class="hero-cta reveal">
+        <a class="btn btn-ink" href="#protocol">
+          <span>Inspect crash-point proofs</span>
+          <span class="btn-icon" aria-hidden="true"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M8 3v10m0 0 4-4m-4 4-4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+        </a>
+        <a class="btn btn-ghost" href="#kubernetes">
+          <span>Multi-instance Kubernetes HA</span>
+          <span class="btn-icon" aria-hidden="true"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M8 3v10m0 0 4-4m-4 4-4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+        </a>
+        <a class="btn btn-ghost" href="https://github.com/conduktor/http-over-kafka/blob/main/docs/SPEC.md">
+          <span>Read docs/SPEC.md</span>
+          <span class="btn-icon" aria-hidden="true"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M4 12 12 4M6 4h6v6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+        </a>
+      </div>
+    </div>
+
+    <div class="wrap">
+      <div class="scorecard reveal" aria-label="Verified engineering scorecard">
+        <article class="score-tile">
+          <span class="score-kicker">Side-Effect Safety</span>
+          <strong class="score-val score-mint">0</strong>
+          <span class="score-desc">duplicate debits across multi-wave <code>SIGKILL</code>, broker pauses &amp; live <code>observe → sync</code> cutovers</span>
+        </article>
+        <article class="score-tile">
+          <span class="score-kicker">Cryptographic Integrity</span>
+          <strong class="score-val score-indigo">7</strong>
+          <span class="score-desc">domain-separated <strong>Ed25519</strong> contexts covering wire records, state changelogs &amp; local disk WAL</span>
+        </article>
+        <article class="score-tile">
+          <span class="score-kicker">Observe Throughput</span>
+          <strong class="score-val score-mint">9,137<small>req/s</small></strong>
+          <span class="score-desc"><strong>1.02 ms P50</strong> (3.83 ms P95) inside <strong>41.3 MiB</strong> Gateway RSS (3,776 req/s/core)</span>
+        </article>
+        <article class="score-tile">
+          <span class="score-kicker">Transactional Sync</span>
+          <strong class="score-val score-orange">481<small>req/s</small></strong>
+          <span class="score-desc"><strong>16.3 ms P50</strong> with 2× Kafka TX, disk-offloaded 24h dedup &amp; CloudEvent derivation</span>
+        </article>
+        <article class="score-tile">
+          <span class="score-kicker">Static Binary &amp; Idle RAM</span>
+          <strong class="score-val score-sky">13.2<small>MiB</small></strong>
+          <span class="score-desc">bit-for-bit reproducible <code>CGO_ENABLED=0</code> distroless binary; <strong>~22 MiB</strong> idle RSS</span>
+        </article>
+        <article class="score-tile">
+          <span class="score-kicker">Static Verification Gate</span>
+          <strong class="score-val score-indigo">33 · 0</strong>
+          <span class="score-desc">strict static linters enforced in CI · <strong>0</strong> <code>govulncheck</code> CVEs · <strong>0</strong> infrastructure mocks</span>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <!-- 1. TWO-PHASE TRANSACTIONAL PROTOCOL & CRASH-POINT EXPLORER -->
+  <section class="band band-white" id="protocol">
+    <div class="wrap">
+      <div class="section-head reveal">
+        <span class="tag tag-indigo">Distributed-Systems Protocol · SPEC D3, D4, D9, D13, D14</span>
+        <h2>Kafka exactly-once is not HTTP side-effect exactly-once.</h2>
+        <p>An HTTP microservice (<code>POST /charges</code>) executes outside Kafka’s transaction coordinator. If a worker calls your payment service and crashes one microsecond before committing its Kafka offset, naive consumers replay the message and charge the customer twice. <code>http-over-kafka</code> eliminates silent double effects with a <strong>two-phase transactional state protocol</strong>.</p>
+      </div>
+
+      <div class="modes-wrap reveal" data-tab-scope>
+        <div class="mode-tabs crash-tabs" role="tablist" aria-label="Bridge crash and failure windows">
+          <button class="mode-tab is-active" type="button" role="tab" aria-selected="true" aria-controls="crash-before-tx1" id="tab-before-tx1" data-mode-tab="before-tx1">
+            <span class="mode-stage">Window 01 · Pre-Execution</span>
+            <span class="mode-name">Crash before TX&nbsp;1 (<code>started</code>)</span>
+            <span class="mode-desc">Bridge dies or loses leadership before writing the pre-flight claim.</span>
+          </button>
+          <button class="mode-tab" type="button" role="tab" aria-selected="false" aria-controls="crash-mid-call" id="tab-mid-call" data-mode-tab="mid-call" tabindex="-1">
+            <span class="mode-stage">Window 02 · In-Flight HTTP</span>
+            <span class="mode-name"><code>kill -9</code> during Service&nbsp;B call</span>
+            <span class="mode-desc">TX&nbsp;1 committed, Service&nbsp;B may have mutated state, TX&nbsp;2 never ran.</span>
+          </button>
+          <button class="mode-tab" type="button" role="tab" aria-selected="false" aria-controls="crash-timeout-replay" id="tab-timeout-replay" data-mode-tab="timeout-replay" tabindex="-1">
+            <span class="mode-stage">Window 03 · Caller Retry</span>
+            <span class="mode-name"><code>504</code> timeout + <code>Idempotency-Key</code></span>
+            <span class="mode-desc">Client disconnects early, then retries seconds or hours later.</span>
+          </button>
+          <button class="mode-tab" type="button" role="tab" aria-selected="false" aria-controls="crash-state-tamper" id="tab-state-tamper" data-mode-tab="state-tamper" tabindex="-1">
+            <span class="mode-stage">Window 04 · Operator Fault</span>
+            <span class="mode-name">Topic purge or partition resize</span>
+            <span class="mode-desc">Compacted state tampered with, truncated, or repartitioned.</span>
+          </button>
+        </div>
+
+        <div class="bezel">
+          <!-- Panel 1 -->
+          <div class="bezel-core mode-core mode-panel" role="tabpanel" id="crash-before-tx1" aria-labelledby="tab-before-tx1" data-mode-panel="before-tx1">
+            <div class="mode-grid">
+              <div class="mode-info">
+                <div class="mode-pills">
+                  <span class="mpill mpill-mint">Service B calls: 1</span>
+                  <span class="mpill mpill-indigo">Caller receives: 201 Created</span>
+                  <span class="mpill mpill-sky">CloudEvents emitted: 1</span>
+                </div>
+                <h3>Clean failover to surviving bridge replica</h3>
+                <p>Before opening any TCP write to Service&nbsp;B for a non-replayable mutation, the owning bridge replica must commit <strong>Transaction&nbsp;1</strong> (<code>phase: "started"</code>) to the co-partitioned <code>http.bridge-state.&lt;svc&gt;</code> changelog and check that the command’s <code>expiresAt</code> deadline has not elapsed.</p>
+                <ul class="mode-points">
+                  <li><strong>Uncommitted TX 1 aborts automatically:</strong> When the new partition owner fences the producer epoch and reads <code>http.bridge-state.&lt;svc&gt;</code> in <code>read_committed</code> mode, no <code>started</code> claim exists.</li>
+                  <li><strong>Deterministic single execution:</strong> The surviving bridge replica writes its own <code>#fence</code>, commits TX&nbsp;1, invokes Service&nbsp;B once, and commits TX&nbsp;2 atomically.</li>
+                </ul>
+              </div>
+              <div class="code-card">
+                <div class="code-head"><span>Partition takeover invariant (D3, D14)</span></div>
+                <pre><code>1. gateway writes signed command.v1  ──▶ http.requests.payments[p]
+2. bridge-0 crashes BEFORE TX 1 commit
+3. bridge-1 wins partition p rebalance:
+   ├─ replays http.bridge-state.payments[p] to high-watermark
+   ├─ writes signed #fence {instance: "bridge-1"}
+   ├─ sees zero "started" marker for dedupKey
+   ├─ TX 1: commits phase="started"
+   ├─ HTTP: POST http://payments/charges (runs ONCE)
+   └─ TX 2: commits response.v1 + result.v1 + phase="done" + #offset</code></pre>
+              </div>
+            </div>
+          </div>
+
+          <!-- Panel 2 -->
+          <div class="bezel-core mode-core mode-panel" role="tabpanel" id="crash-mid-call" aria-labelledby="tab-mid-call" data-mode-panel="mid-call" hidden>
+            <div class="mode-grid">
+              <div class="mode-info">
+                <div class="mode-pills">
+                  <span class="mpill mpill-mint">Service B calls: at most 1 (never 2)</span>
+                  <span class="mpill mpill-peach">Caller receives: 502 outcome_unknown</span>
+                  <span class="mpill mpill-indigo">Bogus CloudEvents: 0</span>
+                </div>
+                <h3>Honest uncertainty beats a silent double debit</h3>
+                <p>If <code>bridge-0</code> commits TX&nbsp;1 (<code>started</code>), sends <code>POST /charges</code>, and suffers <code>SIGKILL</code> or power loss before TX&nbsp;2 commits, no distributed system without 2PC inside Service&nbsp;B can know whether B committed. Replaying would double-charge.</p>
+                <ul class="mode-points">
+                  <li><strong>Fail-safe claim reservation (D3):</strong> <code>bridge-1</code> recovers the committed <code>started</code> marker from another attempt ID and refuses to re-invoke Service&nbsp;B for non-replayable methods (<code>POST</code>, <code>PATCH</code>).</li>
+                  <li><strong>Explicit <code>502 outcome_unknown</code> (D13):</strong> TX&nbsp;2 records <code>OutcomeUnknown</code> and returns RFC&nbsp;9457 <code>application/problem+json</code> with <code>requestId</code>. The Deriver emits <strong>zero</strong> business CloudEvents; reconciliation consumers see the signed <code>OutcomeUnknown</code> Result.</li>
+                  <li><strong>Opt-in safe replay:</strong> Operations idempotent by HTTP contract (<code>PUT</code>, <code>DELETE</code>) or annotated <code>x-conduktor-retry-safe: true</code> replay automatically.</li>
+                </ul>
+              </div>
+              <div class="code-card">
+                <div class="code-head"><span>RFC 9457 response on mid-call crash</span></div>
+                <pre><code>HTTP/1.1 502 Bad Gateway
+Content-Type: application/problem+json
+
+{
+  "type": "https://conduktor.io/problems/outcome-unknown",
+  "title": "Upstream execution outcome is unknown",
+  "status": 502,
+  "code": "outcome_unknown",
+  "requestId": "01K7Q2M9Z8R4V3N6P1X0Y2W4T6",
+  "detail": "Bridge crashed after starting non-replayable operation; key reserved to prevent duplicate execution."
+}</code></pre>
+              </div>
+            </div>
+          </div>
+
+          <!-- Panel 3 -->
+          <div class="bezel-core mode-core mode-panel" role="tabpanel" id="crash-timeout-replay" aria-labelledby="tab-timeout-replay" data-mode-panel="timeout-replay" hidden>
+            <div class="mode-grid">
+              <div class="mode-info">
+                <div class="mode-pills">
+                  <span class="mpill mpill-mint">Service B calls: 1 total</span>
+                  <span class="mpill mpill-sky">Retry returns: original 201 + Idempotent-Replayed: true</span>
+                  <span class="mpill mpill-peach">Mutated body: 422 Rejected</span>
+                </div>
+                <h3>24-hour Stripe-grade idempotency for unmodified services</h3>
+                <p>Client HTTP timeout is not command cancellation (<code>D4</code>). Even if the caller gives up at 10s while Service&nbsp;B finishes at 11s, TX&nbsp;2 persists the signed outcome and zstd-compressed response.</p>
+                <ul class="mode-points">
+                  <li><strong>Scoped dedup key:</strong> Bound to <code>(service, caller.application, operationId, Idempotency-Key)</code> so two tenants or two endpoints can never collide.</li>
+                  <li><strong>Zero-copy SHA-256 fingerprint:</strong> Reusing the same key with a different method, path, query, or JSON payload immediately returns <code>422 idempotency_key_reused</code> without calling Service&nbsp;B.</li>
+                  <li><strong>No duplicate business events (D9):</strong> Replays emit a signed <code>Response</code> to the waiting Gateway replica, never a second <code>Result</code> — so downstream CloudEvent consumers never see duplicates.</li>
+                </ul>
+              </div>
+              <div class="code-card">
+                <div class="code-head"><span>Atomic TX 2 commit &amp; replay behavior</span></div>
+                <pre><code>First execution (TX 2 atomic batch):
+  ├─ http.responses.gateway-0   ◀── response.v1 (Ed25519 RoleBridge)
+  ├─ http.results.payments      ◀── result.v1   (triggers 1 CloudEvent)
+  ├─ http.bridge-state.payments ◀── phase="done" + zstd(response)
+  └─ __consumer_offsets         ◀── command offset committed in TX
+
+Retry 6 hours later (same Idempotency-Key + SHA-256 fingerprint):
+  ├─ ReadAt(responses.dat)      ◀── 0 upstream HTTP calls to Service B
+  ├─ http.responses.gateway-1   ◀── response.v1 + Idempotent-Replayed: true
+  └─ http.results.payments      ◀── (nothing written: 0 duplicate events)</code></pre>
+              </div>
+            </div>
+          </div>
+
+          <!-- Panel 4 -->
+          <div class="bezel-core mode-core mode-panel" role="tabpanel" id="crash-state-tamper" aria-labelledby="tab-state-tamper" data-mode-panel="state-tamper" hidden>
+            <div class="mode-grid">
+              <div class="mode-info">
+                <div class="mode-pills">
+                  <span class="mpill mpill-peach">Tampered state: Fail-Closed Refusal</span>
+                  <span class="mpill mpill-indigo">Truncated history: 24h Blind-Window Guard</span>
+                  <span class="mpill mpill-mint">Double charges: 0</span>
+                </div>
+                <h3>Verified dedup state identity (<code>D14</code>)</h3>
+                <p>Early adversarial testing uncovered five operator-induced ways a naive Kafka stateful service can double-charge: adding partitions (remapping key hashes), deleting &amp; recreating state topics, enabling <code>delete</code> cleanup on compacted changelogs, unclean leader election, or injecting unsigned state tombstones.</p>
+                <ul class="mode-points">
+                  <li><strong>Layout &amp; broker durability audit on boot:</strong> Bridge pins partition count, Kafka topic UUIDs, <code>cleanup.policy=compact</code>, <code>min.insync.replicas</code>, and <code>unclean.leader.election.enable=false</code> in <code>http.bridge-layout.&lt;svc&gt;</code>. Any mismatch refuses readiness with explicit remediation steps.</li>
+                  <li><strong>24-hour blind-window guard:</strong> If command history is older than a freshly reset state memory, unseen keys within the retention horizon receive safe <code>502 outcome_unknown</code> rather than risking replay of an forgotten debit.</li>
+                </ul>
+              </div>
+              <div class="code-card">
+                <div class="code-head"><span>Boot &amp; rebalance state verification checks</span></div>
+                <pre><code>✔ Command &amp; state partition counts match layout genesis
+✔ Kafka TopicID (UUID) matches signed #genesis record
+✔ State topic enforces cleanup.policy=compact (never delete)
+✔ RF &gt;= 3 &amp; min.insync.replicas &gt;= 2 when HOK_REQUIRE_DURABLE_KAFKA=true
+✔ Every state record &amp; tombstone verifies under RoleBridge Ed25519
+  over canonical (topic || 0x00 || partition || 0x00 || key || 0x00 || value)</code></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="arch-subhead reveal">
+        <h3>Full wire sequence: transactional <code>sync</code> execution</h3>
+        <p>Every arrow below corresponds to an authenticated HTTP hop or an Ed25519-signed Kafka record verified in end-to-end integration tests.</p>
+      </div>
+      <figure class="bezel arch-bezel reveal">
+        <div class="bezel-core diagram-core">
+          <img class="diagram" src="sequence.svg" alt="Sequence diagram showing Caller, Gateway, Kafka topics, Provider Bridge, Service B, and Deriver across TX 1 started, plain HTTP call, TX 2 atomic commit of Response, Result, and State, and CloudEvent derivation." loading="lazy">
+        </div>
+      </figure>
+    </div>
+  </section>
+
+  <!-- 2. CRYPTOGRAPHIC ROLE SEPARATION, SECRET STRIPPING & SAFE CUTOVER -->
+  <section class="band band-lavender" id="security">
+    <div class="wrap">
+      <div class="section-head reveal">
+        <span class="tag tag-indigo">Zero-Trust Cryptography · SPEC D5, D10, D12, D16, D17, D21</span>
+        <h2>Every record is signed. Roles are isolated. Secrets never touch Kafka.</h2>
+        <p>Kafka ACLs protect cluster boundaries, but a shared event backbone needs cryptographic non-repudiation. In <code>http-over-kafka</code>, holding the Gateway private key cannot forge a Bridge execution result, and holding a Bridge key for <code>orders</code> cannot sign outcomes for <code>payments</code>.</p>
+      </div>
+
+      <div class="bezel reveal">
+        <div class="bezel-core table-core">
+          <table class="outcomes sig-table">
+            <thead>
+              <tr>
+                <th scope="col">Artifact / Record Type</th>
+                <th scope="col">Ed25519 Domain Separation String</th>
+                <th scope="col">Signing Role</th>
+                <th scope="col">Verifiers &amp; Security Property</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>command.v1</code></td>
+                <td><code>http-over-kafka/command/v1</code></td>
+                <td><span class="role-pill role-gw">RoleGateway</span></td>
+                <td>Verified by <strong>Bridge</strong> &amp; <strong>Audit</strong>. Binds authenticated caller identity, stripped headers, method, path, and SHA-256 fingerprint.</td>
+              </tr>
+              <tr>
+                <td><code>response.v1</code></td>
+                <td><code>http-over-kafka/response/v1</code></td>
+                <td><span class="role-pill role-br">RoleBridge</span></td>
+                <td>Verified by waiting <strong>Gateway</strong> replica on <code>http.responses.&lt;pod&gt;</code>. Forged replies injected into Kafka are dropped &amp; audited.</td>
+              </tr>
+              <tr>
+                <td><code>result.v1</code></td>
+                <td><code>http-over-kafka/result/v1</code></td>
+                <td><span class="role-pill role-br">RoleBridge</span></td>
+                <td>Verified by <strong>Deriver</strong>, <strong>Gateway (async)</strong> &amp; <strong>Audit</strong>. Only source of truth allowed to derive <code>sync</code>/<code>async</code> CloudEvents.</td>
+              </tr>
+              <tr>
+                <td><code>observed-result.v1</code></td>
+                <td><code>http-over-kafka/observed-result/v1</code></td>
+                <td><span class="role-pill role-gw">RoleGateway</span></td>
+                <td>Accepted by <strong>Deriver</strong> <em>only</em> when OpenAPI explicitly declares <code>observe</code> mode — preventing a compromised Gateway from spoofing <code>sync</code> results (<code>D16</code>).</td>
+              </tr>
+              <tr>
+                <td><code>async-status.v1</code></td>
+                <td><code>http-over-kafka/async-status/v1</code></td>
+                <td><span class="role-pill role-gw">RoleGateway</span></td>
+                <td>Compacted 24h status changelog (<code>http.async-status</code>) so <code>GET /_hok/requests/{id}</code> works across any Gateway replica and survives pod restarts.</td>
+              </tr>
+              <tr>
+                <td>Compacted Dedup State</td>
+                <td><code>http-over-kafka/bridge-state/v1</code></td>
+                <td><span class="role-pill role-br">RoleBridge</span></td>
+                <td>Signs <code>topic ‖ partition ‖ key ‖ value</code> (including empty tombstones) so genuine records copied across partitions or topics fail verification.</td>
+              </tr>
+              <tr>
+                <td>Local Disk Snapshot &amp; WAL</td>
+                <td><code>http-over-kafka/bridge-disk/v1</code></td>
+                <td><span class="role-pill role-br">RoleBridge</span></td>
+                <td>Binds <code>snapshot.dat</code>, chained <code>wal.dat</code> frames, topic UUIDs, <code>#ops</code>, and cumulative <code>responses.dat</code> SHA-256 digests (<code>D19</code>).</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="trust-duo" id="cutover">
+        <article class="trust-card reveal">
+          <span class="cell-eyebrow">Contract-Driven Credential Hygiene · D5 &amp; D12</span>
+          <h3>Zero caller secrets ever enter a Kafka topic</h3>
+          <p>Guessing secret headers from a static blocklist leaks custom tokens like <code>X-Partner-Token</code> or <code>?api_key=</code>. At startup and on every live hot-reload, <code>http-over-kafka</code> parses your OpenAPI <code>securitySchemes</code> and strips:</p>
+          <ul class="mode-points">
+            <li><strong>Standard credentials:</strong> <code>Authorization</code>, <code>Proxy-Authorization</code>, <code>Cookie</code>, and <code>X-Api-Key</code>.</li>
+            <li><strong>Every declared OpenAPI scheme:</strong> All <code>apiKey</code> headers, query parameters, and cookies before command or observation serialization.</li>
+            <li><strong>Provider-side re-injection:</strong> Upstream credentials (<code>HOK_UPSTREAM_CREDENTIALS</code>) exist only inside isolated Bridge Secrets in the private VPC.</li>
+          </ul>
+        </article>
+
+        <article class="trust-card reveal">
+          <span class="cell-eyebrow">Safe Live Promotion · D21 Warm Cutover</span>
+          <h3>Zero-double-charge <code>observe → sync</code> promotion</h3>
+          <p>What happens when a caller sends a payment with <code>Idempotency-Key: k1</code> while an endpoint runs in Day-1 <code>observe</code> mode, and retries <code>k1</code> ten seconds later right after you promote the endpoint to transactional <code>sync</code>?</p>
+          <ul class="mode-points">
+            <li><strong>Mode-transition tracking (<code>#ops</code>):</strong> Bridge records the exact set of transported operations in signed partition state.</li>
+            <li><strong>Automatic observation seeding:</strong> On both cold genesis and live <code>ConfigMap</code> hot-reload (<code>observe → sync</code>/<code>async</code>), Bridge scans authentic <code>observed-result.v1</code> records in <code>http.results.&lt;svc&gt;</code> and seeds 24h idempotency claims before processing new commands.</li>
+            <li><strong>Proven under fault injection:</strong> Retrying <code>k1</code> after cutover returns <code>Idempotent-Replayed: true</code> with <strong>zero</strong> second debit.</li>
+          </ul>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <!-- 3. ADVERSARIAL CHAOS & FAULT-INJECTION EVIDENCE -->
+  <section class="band band-peach" id="chaos">
+    <div class="wrap">
+      <div class="section-head reveal">
+        <span class="tag tag-peach">Adversarial QA · Real Kafka 4.4 · Zero Mocks</span>
+        <h2>Tested against adversarial failure campaigns, not happy-path mocks.</h2>
+        <p>Every package runs against real Apache Kafka 4.4 brokers via Testcontainers under Go’s race detector (<code>go test -race ./...</code>), backed by multi-minute fault-injection campaigns with an independent payment-ledger ground-truth oracle.</p>
+      </div>
+
+      <div class="bezel reveal">
+        <div class="bezel-core table-core">
+          <table class="outcomes chaos-table">
+            <thead>
+              <tr>
+                <th scope="col">Adversarial Scenario / Fault Injected</th>
+                <th scope="col">Workload &amp; Stress Conditions</th>
+                <th scope="col">Verified Invariant</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Random <code>SIGKILL</code> + broker pause/unpause</td>
+                <td>21,300+ sustained mixed HTTP mutations across random bridge, gateway, and Kafka container freezes</td>
+                <td><span class="runs runs-1">0 duplicate debits · 100% 201 → CloudEvent parity</span></td>
+              </tr>
+              <tr>
+                <td>High-contention <code>Idempotency-Key</code> storm</td>
+                <td>7,592 concurrent <code>sync</code> &amp; <code>async</code> retries hammering 48 hot idempotency keys simultaneously</td>
+                <td><span class="runs runs-1">Exactly 1 execution per key · 0 data races</span></td>
+              </tr>
+              <tr>
+                <td>Warm <code>observe → sync</code> live cutover</td>
+                <td>Live OpenAPI mode switch on active bridge while callers retry previously observed payment keys</td>
+                <td><span class="runs runs-1">Observation seeded via #ops · 0 second debits</span></td>
+              </tr>
+              <tr>
+                <td>Multi-replica HA failover + live <code>SIGHUP</code></td>
+                <td>3 Gateways × 2 Bridges × 1 Deriver × 1 Auditor; hot-reload new route + kill active bridge mid-batch</td>
+                <td><span class="runs runs-1">Surviving bridge recovers tail WAL · 0 lost replies</span></td>
+              </tr>
+              <tr>
+                <td><code>async</code> cache eviction + full gateway restart</td>
+                <td>16,401+ <code>202 Accepted</code> mutations exceeding local LRU capacity followed by cold gateway restart</td>
+                <td><span class="runs runs-1">100% status lookups served via http.async-status</span></td>
+              </tr>
+              <tr>
+                <td>Queued command past <code>expiresAt</code> TTL</td>
+                <td>Bridge paused until command deadline elapses, then resumed with queued payment commands</td>
+                <td><span class="runs runs-1">Pre-HTTP deadline check rejects · 0 late debits</span></td>
+              </tr>
+              <tr>
+                <td>Truncated upstream HTTP body in <code>observe</code></td>
+                <td>Upstream service drops TCP connection mid-chunk after sending <code>HTTP/1.1 201 Created</code> headers</td>
+                <td><span class="runs runs-1">EOF detected · 0 bogus 201 observations emitted</span></td>
+              </tr>
+              <tr>
+                <td>Deleted &amp; recreated read-model topic</td>
+                <td><code>x-conduktor-read-model</code> source topic deleted and recreated with fewer records under load</td>
+                <td><span class="runs runs-1">Kafka TopicID mismatch purges stale projection</span></td>
+              </tr>
+              <tr>
+                <td>Forged Kafka records &amp; cross-partition replay</td>
+                <td>Direct producer injects unsigned/wrong-role records into <code>results</code>, <code>responses</code>, and <code>bridge-state</code></td>
+                <td><span class="runs runs-1">100% rejected by verifier · flagged authentic:false</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 4. MEASURED PERFORMANCE & MEMORY FOOTPRINT -->
+  <section class="band band-white" id="performance">
+    <div class="wrap">
+      <div class="section-head reveal">
+        <span class="tag tag-mint">Measured Footprint &amp; Latency · Go 1.27.5 · Kafka 4.4.0</span>
+        <h2>41 MiB RAM at 9,137 req/s. Pure Go, zero CGO, disk-bounded state.</h2>
+        <p>Measured end-to-end over 15-second sustained runs on an Apple M4 Max against real Apache Kafka 4.4.0 containers (no mocked brokers, full Ed25519 signing, secret stripping, and CloudEvent derivation active).</p>
+      </div>
+
+      <div class="perf-grid reveal">
+        <div class="bezel">
+          <div class="bezel-core perf-core">
+            <h3>Throughput &amp; tail latency by delivery mode</h3>
+            <div class="perf-rows">
+              <div class="perf-row">
+                <div class="perf-meta">
+                  <strong>Materialized <code>GET</code> (<code>x-conduktor-read-model</code>)</strong>
+                  <span>In-gateway memory projection + <code>ETag</code> <code>304</code> · 0 upstream DB hits</span>
+                </div>
+                <div class="perf-stats">
+                  <code>&lt;0.15 ms P50</code>
+                  <strong>Sub-ms RAM</strong>
+                </div>
+                <div class="perf-bar"><i class="bar-mint" style="width: 100%"></i></div>
+              </div>
+
+              <div class="perf-row">
+                <div class="perf-meta">
+                  <strong><code>observe</code> mode (<code>c=16</code>, out-of-band tap)</strong>
+                  <span>Direct HTTP proxy + signed async observation + CloudEvent derivation</span>
+                </div>
+                <div class="perf-stats">
+                  <code>1.02 ms P50 · 3.83 ms P95 · 7.69 ms P99</code>
+                  <strong>9,137 req/s</strong>
+                </div>
+                <div class="perf-bar"><i class="bar-indigo" style="width: 92%"></i></div>
+              </div>
+
+              <div class="perf-row">
+                <div class="perf-meta">
+                  <strong><code>async</code> mode (<code>202 Accepted</code> shock absorber)</strong>
+                  <span><code>acks=all</code> signed command commit + replicated <code>http.async-status</code></span>
+                </div>
+                <div class="perf-stats">
+                  <code>Single Kafka write</code>
+                  <strong>Spike buffer</strong>
+                </div>
+                <div class="perf-bar"><i class="bar-sky" style="width: 74%"></i></div>
+              </div>
+
+              <div class="perf-row">
+                <div class="perf-meta">
+                  <strong>Transactional <code>sync</code> mode (<code>c=12</code>, full 2-phase TX)</strong>
+                  <span>Command WAL + TX&nbsp;1 <code>started</code> + HTTP + TX&nbsp;2 atomic commit + disk dedup</span>
+                </div>
+                <div class="perf-stats">
+                  <code>16.29 ms P50 · 50.43 ms P95 · 83.77 ms P99</code>
+                  <strong>481 req/s</strong>
+                </div>
+                <div class="perf-bar"><i class="bar-orange" style="width: 48%"></i></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="bezel">
+          <div class="bezel-core perf-core">
+            <h3>Process RSS memory &amp; hot-path allocations</h3>
+            <ul class="footprint-list">
+              <li>
+                <div>
+                  <strong>Static binary size (<code>gateway</code>)</strong>
+                  <span><code>CGO_ENABLED=0</code> stripped distroless image</span>
+                </div>
+                <code>13.2 MiB</code>
+              </li>
+              <li>
+                <div>
+                  <strong>Idle container RSS</strong>
+                  <span><code>gateway</code> 22.2 MiB · <code>deriver</code> 22.2 MiB · <code>bridge</code> 25.5 MiB</span>
+                </div>
+                <code>~22 MiB</code>
+              </li>
+              <li>
+                <div>
+                  <strong>Gateway RSS at 9,137 req/s</strong>
+                  <span>Includes bounded 64 MiB max observe queue guard</span>
+                </div>
+                <code>41.3 MiB</code>
+              </li>
+              <li>
+                <div>
+                  <strong>Bridge RSS under sustained <code>sync</code> TX load</strong>
+                  <span>24h response payloads offloaded to <code>responses.dat</code> (<code>D19</code>)</span>
+                </div>
+                <code>64.1 MiB</code>
+              </li>
+              <li>
+                <div>
+                  <strong>256 KiB payload SHA-256 <code>Fingerprint</code></strong>
+                  <span>Pooled streaming hasher over raw wire slice (zero copy)</span>
+                </div>
+                <code>64 B · 1 alloc</code>
+              </li>
+              <li>
+                <div>
+                  <strong>Prometheus labeled metric hot path</strong>
+                  <span>Stack-sorted label tuple + prebuilt immutable replacers</span>
+                </div>
+                <code>114 ns · 32 B</code>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 5. DETERMINISTIC ENGINEERING & STATIC VERIFICATION GATE -->
+  <section class="band band-mint" id="determinism">
+    <div class="wrap">
+      <div class="section-head reveal">
+        <span class="tag tag-mint">Deterministic Builds &amp; Static Gate · SPEC D1, D22</span>
+        <h2>Bit-for-bit reproducible binaries. 33 static linters. Zero CVEs.</h2>
+        <p>Data-plane infrastructure should be effortless for enterprise security teams to audit. Every binary is pure Go 1.27.5 (<code>twmb/franz-go</code>, zero <code>librdkafka</code> CGO bindings) and must clear a strict deterministic verification gate on every commit.</p>
+      </div>
+
+      <div class="gate-grid reveal">
+        <article class="gate-card">
+          <span class="cell-eyebrow">Reproducible Supply Chain</span>
+          <h3>Bit-for-bit identical SHA-256</h3>
+          <p><code>make verify-reproducible</code> compiles <code>gateway</code>, <code>bridge</code>, <code>deriver</code>, <code>audit</code>, and <code>hok</code> twice across independent build directories with <code>-trimpath -buildvcs=false -ldflags="-s -w -buildid="</code> and asserts byte-for-byte equality via <code>cmp -s</code> before packaging onto <code>gcr.io/distroless/static-debian12:nonroot</code>.</p>
+        </article>
+
+        <article class="gate-card">
+          <span class="cell-eyebrow">Architectural Lint Enforcement</span>
+          <h3>33 linters + runtime vendor neutrality</h3>
+          <p><code>.golangci.yml</code> (v2) enforces 30+ linters (<code>gosec</code>, <code>depguard</code>, <code>forbidigo</code>, <code>exhaustive</code>, <code>errorlint</code>, <code>noctx</code>, <code>bodyclose</code>, <code>nilerr</code>, <code>fatcontext</code>) plus <code>staticcheck</code>, <code>govulncheck</code>, <code>shellcheck</code>, <code>helm lint --strict</code>, and <code>actionlint</code>. <code>depguard</code> forbids <code>math/rand</code> (forcing <code>crypto/rand</code>) and blocks vendor packages from runtime binaries.</p>
+        </article>
+
+        <article class="gate-card">
+          <span class="cell-eyebrow">Signed Disk Recovery · D19</span>
+          <h3>Incremental tail restore in milliseconds</h3>
+          <p>When <code>HOK_STATE_DIR</code> is mounted, Bridge persists Ed25519-signed <code>snapshot.dat</code> and chained <code>wal.dat</code> frames bound to cumulative <code>responses.dat</code> SHA-256 digests. Pod restarts replay only the Kafka changelog tail <code>(lastStateOffset+1)..fence</code> — falling back safely to a full Kafka rebuild on any checksum mismatch.</p>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <!-- 6. CLOUD-NATIVE MULTI-INSTANCE KUBERNETES HA -->
+  <section class="band band-sky" id="kubernetes">
+    <div class="wrap">
+      <div class="section-head reveal">
+        <span class="tag tag-sky">Cloud-Native Production Topology · Helm Chart v0.2</span>
+        <h2>Built for multi-instance Kubernetes clusters from day one.</h2>
+        <p>Production proxies never run as a single pod. The official Helm chart deploys horizontally scalable Gateways and Bridges with deterministic reply routing, Kafka-lag autoscaling, zero-downtime live contract &amp; certificate hot-reload, and strict least-privilege security contexts.</p>
+      </div>
+
+      <figure class="bezel mp-bezel reveal" aria-label="Multi-instance Kubernetes HA topology diagram showing StatefulSet Gateways with Pod-scoped reply topics, Apache Kafka RF=3 cluster, KEDA-autoscaled Bridge consumer group with local SSD state, Deriver with transactional zombie fencing, and live ConfigMap / cert-manager hot-reload.">
+        <div class="bezel-core mp-diagram-core">
+          <svg viewBox="0 0 1120 390" role="img" aria-label="Ingress load-balances across StatefulSet gateway-0 and gateway-1 pods (HPA + PDB), each owning http.responses.gateway-N on a 3-broker Kafka cluster. Consumer-group bridge-0..M pods scale via KEDA on Kafka lag with disk-backed HOK_STATE_DIR before calling upstream HTTP services. Deriver runs with transactional fencing while ConfigMap OpenAPI specs and cert-manager mTLS Secrets hot-reload live.">
+            <defs>
+              <marker id="k8s-a1" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#4f46e5"/></marker>
+              <marker id="k8s-a2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#059669"/></marker>
+              <marker id="k8s-a3" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#0284c7"/></marker>
+            </defs>
+            <rect width="1120" height="390" fill="#ffffff"/>
+
+            <!-- Zone 1: Edge / Ingress + Gateway StatefulSet -->
+            <rect x="20" y="22" width="320" height="274" rx="16" fill="#f8fafc" stroke="#cbd5e1"/>
+            <text x="38" y="46" font-size="10.5" font-weight="700" fill="#4f46e5" font-family="Geist Mono, monospace">STATEFULSET · HPA · PDB · NETWORKPOLICY</text>
+            <text x="38" y="66" font-size="14" font-weight="700" fill="#0f172a" font-family="Geist, system-ui, sans-serif">Multi-Instance Edge Gateways</text>
+
+            <rect x="38" y="84" width="284" height="58" rx="11" fill="#eef2ff" stroke="#4f46e5" stroke-width="1.8"/>
+            <text x="54" y="106" font-size="12.5" font-weight="700" fill="#312e81" font-family="Geist Mono, monospace">hok-gateway-0</text>
+            <text x="54" y="125" font-size="10.5" fill="#4338ca" font-family="Geist Mono, monospace">reply: http.responses.hok-gateway-0</text>
+
+            <rect x="38" y="154" width="284" height="58" rx="11" fill="#eef2ff" stroke="#4f46e5" stroke-width="1.8"/>
+            <text x="54" y="176" font-size="12.5" font-weight="700" fill="#312e81" font-family="Geist Mono, monospace">hok-gateway-1 .. N</text>
+            <text x="54" y="195" font-size="10.5" fill="#4338ca" font-family="Geist Mono, monospace">reply: http.responses.hok-gateway-1</text>
+
+            <rect x="38" y="226" width="284" height="52" rx="10" fill="#ffffff" stroke="#cbd5e1"/>
+            <text x="54" y="247" font-size="11.5" font-weight="600" fill="#0f172a" font-family="Geist, system-ui, sans-serif">Shared Read Models &amp; Async Status</text>
+            <text x="54" y="264" font-size="10" fill="#64748b" font-family="Geist Mono, monospace">x-conduktor-read-model · http.async-status</text>
+
+            <!-- Zone 2: Apache Kafka RF=3 -->
+            <rect x="384" y="22" width="320" height="274" rx="16" fill="#fff7ed" stroke="#fdba74" stroke-width="1.8"/>
+            <text x="402" y="46" font-size="10.5" font-weight="700" fill="#c2410c" font-family="Geist Mono, monospace">APACHE KAFKA 3.x / 4.x · RF=3 · ISR&gt;=2</text>
+            <text x="402" y="66" font-size="14" font-weight="700" fill="#0f172a" font-family="Geist, system-ui, sans-serif">mTLS / SASL / OIDC Backbone</text>
+
+            <rect x="402" y="84" width="284" height="44" rx="9" fill="#ffffff" stroke="#fed7aa"/>
+            <text x="418" y="104" font-size="11.5" font-weight="700" fill="#9a3412" font-family="Geist Mono, monospace">http.requests.&lt;svc&gt; (P partitions)</text>
+            <text x="418" y="119" font-size="10" fill="#64748b" font-family="Geist, system-ui, sans-serif">Keyed by Idempotency-Key or entity key</text>
+
+            <rect x="402" y="138" width="284" height="44" rx="9" fill="#ffffff" stroke="#fed7aa"/>
+            <text x="418" y="158" font-size="11.5" font-weight="700" fill="#9a3412" font-family="Geist Mono, monospace">http.bridge-state.&lt;svc&gt; (compact)</text>
+            <text x="418" y="173" font-size="10" fill="#64748b" font-family="Geist, system-ui, sans-serif">Co-partitioned 24h dedup + #fence + #ops</text>
+
+            <rect x="402" y="192" width="284" height="44" rx="9" fill="#ffffff" stroke="#fed7aa"/>
+            <text x="418" y="212" font-size="11.5" font-weight="700" fill="#9a3412" font-family="Geist Mono, monospace">http.results.&lt;svc&gt; + responses.*</text>
+            <text x="418" y="227" font-size="10" fill="#64748b" font-family="Geist, system-ui, sans-serif">Atomic TX 2 outputs (Ed25519 RoleBridge)</text>
+
+            <rect x="402" y="246" width="284" height="34" rx="9" fill="#ecfdf5" stroke="#6ee7b7"/>
+            <text x="544" y="268" text-anchor="middle" font-size="11.5" font-weight="700" fill="#065f46" font-family="Geist Mono, monospace">orders.events · payments.events (CE)</text>
+
+            <!-- Zone 3: Bridge Consumer Group + Deriver -->
+            <rect x="748" y="22" width="352" height="274" rx="16" fill="#f0fdf4" stroke="#86efac"/>
+            <text x="766" y="46" font-size="10.5" font-weight="700" fill="#047857" font-family="Geist Mono, monospace">KEDA KAFKA-LAG AUTOSCALER · PDB</text>
+            <text x="766" y="66" font-size="14" font-weight="700" fill="#0f172a" font-family="Geist, system-ui, sans-serif">Private VPC Bridges &amp; Derivers</text>
+
+            <rect x="766" y="84" width="316" height="68" rx="11" fill="#ffffff" stroke="#34d399" stroke-width="1.8"/>
+            <text x="782" y="106" font-size="12.5" font-weight="700" fill="#065f46" font-family="Geist Mono, monospace">bridge-&lt;svc&gt; (2 .. P replicas)</text>
+            <text x="782" y="124" font-size="10.5" fill="#334155" font-family="Geist, system-ui, sans-serif">Consumer group + transactional producer per partition</text>
+            <text x="782" y="140" font-size="10" fill="#059669" font-family="Geist Mono, monospace">HOK_STATE_DIR: snapshot.dat + wal.dat + responses.dat</text>
+
+            <rect x="766" y="164" width="316" height="54" rx="11" fill="#ffffff" stroke="#cbd5e1"/>
+            <text x="782" y="186" font-size="12" font-weight="700" fill="#0f172a" font-family="Geist Mono, monospace">deriver-&lt;svc&gt; (Recreate + TX fence)</text>
+            <text x="782" y="204" font-size="10.5" fill="#475569" font-family="Geist, system-ui, sans-serif">Stable transactional.id fences zombie pods instantly</text>
+
+            <rect x="766" y="230" width="316" height="48" rx="10" fill="#ffffff" stroke="#cbd5e1"/>
+            <text x="782" y="251" font-size="12" font-weight="700" fill="#0f172a" font-family="Geist, system-ui, sans-serif">Unmodified Upstream Services &amp; Audit</text>
+            <text x="782" y="267" font-size="10" fill="#64748b" font-family="Geist Mono, monospace">http://orders:8081 · http://payments:8082</text>
+
+            <!-- Arrows between zones -->
+            <line x1="340" y1="112" x2="378" y2="112" stroke="#4f46e5" stroke-width="2.2" marker-end="url(#k8s-a1)"/>
+            <line x1="384" y1="184" x2="346" y2="184" stroke="#4f46e5" stroke-width="2.2" marker-end="url(#k8s-a1)"/>
+            <line x1="704" y1="118" x2="742" y2="118" stroke="#059669" stroke-width="2.2" marker-end="url(#k8s-a2)"/>
+            <line x1="748" y1="202" x2="710" y2="202" stroke="#059669" stroke-width="2.2" marker-end="url(#k8s-a2)"/>
+
+            <!-- Bottom Control / Day-2 Operations Strip -->
+            <rect x="20" y="314" width="1080" height="56" rx="14" fill="#eff6ff" stroke="#93c5fd"/>
+            <text x="42" y="338" font-size="11.5" font-weight="700" fill="#075985" font-family="Geist, system-ui, sans-serif">ZERO-DOWNTIME DAY-2 OPERATIONS ACROSS ALL PODS</text>
+            <text x="42" y="356" font-size="11" fill="#334155" font-family="Geist Mono, monospace">ConfigMap OpenAPI symlink hot-reload + SIGHUP  ·  cert-manager mTLS auto-rotation  ·  JSON stderr logs  ·  /healthz /readyz /metrics PodMonitor + OTLP</text>
+          </svg>
+        </div>
+      </figure>
+
+      <div class="k8s-pillars reveal">
+        <article class="mp-card">
+          <span class="mpill mpill-indigo">StatefulSet Gateways · D11</span>
+          <h3>Zero lost replies across rolling updates</h3>
+          <p>Each Gateway pod gets a deterministic ordinal identity (<code>hok-gateway-0</code>, <code>hok-gateway-1</code>) and owns <code>http.responses.&lt;pod&gt;</code> — eliminating shared-topic rebalance blackholes and orphan reply topics during deployments.</p>
+        </article>
+
+        <article class="mp-card">
+          <span class="mpill mpill-mint">KEDA + Live Hot-Reload</span>
+          <h3>Zero-restart contract &amp; mTLS rotation</h3>
+          <p><strong>KEDA</strong> <code>ScaledObject</code>s autoscale Bridge replicas on Kafka partition lag. Updating an OpenAPI <code>ConfigMap</code> or rotating a <code>cert-manager</code> mTLS Secret reloads routes, read models, and TLS client certificates live with zero pod restarts.</p>
+        </article>
+
+        <article class="mp-card">
+          <span class="mpill mpill-sky">Hardened Pod Security</span>
+          <h3>Non-root, read-only FS, locked ingress</h3>
+          <p>All 4 images run as UID <code>65532</code> on <code>distroless/static:nonroot</code> with <code>readOnlyRootFilesystem: true</code>, <code>ALL</code> Linux capabilities dropped, <code>RuntimeDefault</code> seccomp, <code>PodDisruptionBudget</code>, <code>PodMonitor</code>, and optional <code>NetworkPolicy</code>.</p>
+        </article>
+      </div>
+
+      <div class="trust-cmds reveal">
+        <div class="term-block">
+          <div class="term-cmd">
+            <div class="term-bar">
+              <span class="term-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+              <span class="term-label">Deploy multi-instance HA chart &amp; run full verification suite</span>
+              <button class="copy" type="button">Copy</button>
+            </div>
+            <pre><code>helm upgrade --install hok ./charts/http-over-kafka \
+  --namespace hok --create-namespace \
+  --set kafka.brokers="kafka-0.kafka:9092,kafka-1.kafka:9092,kafka-2.kafka:9092" \
+  --set gateway.replicas=3 \
+  --set bridgeDefaults.keda.enabled=true \
+  --set bridgeDefaults.stateDir=/var/lib/hok/state \
+  --set serviceMonitor.enabled=true \
+  --set networkPolicy.enabled=true
+
+# Reproduce the entire 33-linter gate, reproducible build check, and -race integration suite locally:
+make check</code></pre>
+          </div>
+        </div>
+      </div>
+
+      <!-- HONEST KNOWN LIMITS -->
+      <div class="limits-box bezel reveal">
+        <div class="bezel-core limits-core">
+          <span class="cell-eyebrow">Explicit Scope &amp; Known Boundaries</span>
+          <h3>What <code>http-over-kafka</code> deliberately does <em>not</em> claim</h3>
+          <div class="limits-grid">
+            <div>
+              <strong>1 MiB max transported envelope</strong>
+              <p>Designed for JSON/REST business mutations (orders, payments, state changes, agent tool calls). WebSockets, SSE, multipart file uploads, and multi-megabyte streaming bodies stay on direct HTTP.</p>
+            </div>
+            <div>
+              <strong>24-hour idempotency horizon</strong>
+              <p>Cross-retry deduplication requires an <code>Idempotency-Key</code> header and holds within the configured retention window (24h default). Retrying after a <code>504</code> without a key is a distinct HTTP request (<code>D4</code>).</p>
+            </div>
+            <div>
+              <strong>Body PII governance via Protect</strong>
+              <p>Header, cookie, and query secrets from OpenAPI <code>securitySchemes</code> are stripped before Kafka (<code>D12</code>). Arbitrary JSON body PII encryption and per-consumer dynamic masking are enforced at the Kafka layer via <code>hok conduktor</code> + Conduktor Gateway Protect.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- CTA FOOTER BAND -->
+  <section class="band band-sunrise">
+    <div class="wrap about-grid">
+      <div class="about-col reveal">
+        <span class="tag tag-white">Verify It Yourself</span>
+        <h2>Every claim on this page is backed by runnable code.</h2>
+        <p>Clone the repository, inspect <a href="https://github.com/conduktor/http-over-kafka/blob/main/docs/SPEC.md"><code>docs/SPEC.md</code></a>, run <code>make check</code> against real Kafka containers on your laptop, or spin up the 3-broker <code>RF=3</code> chaos benchmark in <code>scripts/bench-rf3.sh</code>.</p>
+      </div>
+
+      <div class="community-card bezel reveal">
+        <div class="bezel-core community-core">
+          <h3>Continue exploring</h3>
+          <p>Jump straight into the 2-minute Docker quickstart or inspect the production artifacts on GitHub:</p>
+          <div class="community-cta">
+            <a class="btn btn-ink" href="index.html#quickstart">
+              <span>Run 2-min Quickstart</span>
+              <span class="btn-icon" aria-hidden="true"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M4 12 12 4M6 4h6v6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+            </a>
+            <a class="btn btn-ghost" href="https://github.com/conduktor/http-over-kafka">
+              <span>Inspect Source on GitHub</span>
+              <span class="btn-icon" aria-hidden="true"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M4 12 12 4M6 4h6v6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+            </a>
+          </div>
+          <p class="vuln">Found a security or protocol edge case? <a href="https://github.com/conduktor/http-over-kafka/security/advisories/new">Report it privately</a>.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<footer class="footer">
+  <div class="wrap footer-inner">
+    <div class="footer-brand">
+      <img src="favicon.svg" alt="" width="22" height="22">
+      <span>http-over-kafka</span>
+      <span class="footer-by">by <a href="https://www.conduktor.io" target="_blank" rel="noopener">Conduktor</a></span>
+    </div>
+    <p>Open source under the Apache License 2.0.</p>
+    <nav aria-label="Project links">
+      <a href="index.html">Overview</a>
+      <a href="trust.html" aria-current="page">Engineering &amp; Trust</a>
+      <a href="https://github.com/conduktor/http-over-kafka">GitHub</a>
+      <a href="https://github.com/conduktor/http-over-kafka/blob/main/docs/SPEC.md">SPEC.md</a>
+      <a href="https://conduktor.github.io/http-over-kafka/quickstart.yml">quickstart.yml</a>
+      <a href="https://github.com/conduktor/http-over-kafka/blob/main/CONTRIBUTING.md">Contributing</a>
+      <a href="https://www.conduktor.io" target="_blank" rel="noopener">Conduktor.io</a>
+    </nav>
+  </div>
+</footer>
+
+<script src="app.js" defer></script>
+</body>
+</html>
