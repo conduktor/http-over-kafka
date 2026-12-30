@@ -1,0 +1,550 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "http-over-kafka Helm Chart Values",
+  "description": "Configuration schema for deploying http-over-kafka on Kubernetes and Red Hat OpenShift (auto-renders the OpenShift Developer Catalog visual UI form).",
+  "type": "object",
+  "definitions": {
+    "stringMap": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
+    "envVar": {
+      "type": "object",
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "value": { "type": "string" },
+        "valueFrom": { "type": "object" }
+      }
+    },
+    "envFromSource": {
+      "type": "object",
+      "properties": {
+        "prefix": { "type": "string" },
+        "configMapRef": { "type": "object" },
+        "secretRef": { "type": "object" }
+      }
+    },
+    "toleration": {
+      "type": "object",
+      "properties": {
+        "key": { "type": "string" },
+        "operator": { "type": "string", "enum": ["Exists", "Equal"] },
+        "value": { "type": "string" },
+        "effect": { "type": "string", "enum": ["", "NoSchedule", "PreferNoSchedule", "NoExecute"] },
+        "tolerationSeconds": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "resourceQuantityMap": {
+      "type": "object",
+      "additionalProperties": {
+        "oneOf": [{ "type": "string" }, { "type": "number" }]
+      }
+    },
+    "resourceRequirements": {
+      "type": "object",
+      "properties": {
+        "requests": { "$ref": "#/definitions/resourceQuantityMap" },
+        "limits": { "$ref": "#/definitions/resourceQuantityMap" }
+      }
+    },
+    "pdbConfig": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "maxUnavailable": {
+          "oneOf": [
+            { "type": "integer", "minimum": 0 },
+            { "type": "string", "minLength": 1 }
+          ]
+        }
+      }
+    },
+    "kedaConfig": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "minReplicaCount": { "type": "integer", "minimum": 0 },
+        "maxReplicaCount": { "type": "integer", "minimum": 0 },
+        "lagThreshold": { "type": "integer", "minimum": 1 },
+        "pollingInterval": { "type": "integer", "minimum": 1 },
+        "cooldownPeriod": { "type": "integer", "minimum": 0 },
+        "authenticationRef": { "type": "string" }
+      }
+    },
+    "parentRef": {
+      "type": "object",
+      "required": ["name"],
+      "properties": {
+        "group": { "type": "string" },
+        "kind": { "type": "string" },
+        "namespace": { "type": "string" },
+        "name": { "type": "string", "minLength": 1 },
+        "sectionName": { "type": "string" },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+      }
+    },
+    "httpRouteRule": {
+      "type": "object",
+      "properties": {
+        "matches": { "type": "array", "items": { "type": "object" } },
+        "filters": { "type": "array", "items": { "type": "object" } },
+        "backendRefs": { "type": "array", "items": { "type": "object" } },
+        "timeouts": { "type": "object" }
+      }
+    },
+    "ingressHost": {
+      "type": "object",
+      "properties": {
+        "host": { "type": "string" },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": { "type": "string", "minLength": 1 },
+              "pathType": { "type": "string", "enum": ["Exact", "Prefix", "ImplementationSpecific"] }
+            }
+          }
+        }
+      }
+    },
+    "ingressTLS": {
+      "type": "object",
+      "properties": {
+        "secretName": { "type": "string" },
+        "hosts": { "type": "array", "items": { "type": "string" } }
+      }
+    }
+  },
+  "required": [
+    "image",
+    "kafka",
+    "identity",
+    "gateway",
+    "services"
+  ],
+  "properties": {
+    "nameOverride": {
+      "type": "string",
+      "title": "Chart Name Override"
+    },
+    "fullnameOverride": {
+      "type": "string",
+      "title": "Full Release Name Override"
+    },
+    "image": {
+      "type": "object",
+      "title": "Container Images",
+      "required": ["repositoryPrefix", "pullPolicy"],
+      "properties": {
+        "repositoryPrefix": {
+          "type": "string",
+          "minLength": 1,
+          "title": "Image Repository Prefix",
+          "description": "Base registry/repository prefix (e.g. ghcr.io/conduktor/http-over-kafka)."
+        },
+        "separator": {
+          "type": "string",
+          "enum": ["/", "-"],
+          "title": "Component Separator",
+          "description": "Separator between repositoryPrefix and component name ('/' for GHCR sub-packages, '-' for flat repos)."
+        },
+        "pullPolicy": {
+          "type": "string",
+          "enum": ["Always", "IfNotPresent", "Never"],
+          "title": "Image Pull Policy"
+        },
+        "tag": {
+          "type": "string",
+          "title": "Image Tag",
+          "description": "Container tag override (defaults to Chart.AppVersion when empty; use <version>-ubi9 on OpenShift)."
+        },
+        "pullSecrets": {
+          "type": "array",
+          "title": "Image Pull Secrets",
+          "items": {
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+              "name": { "type": "string", "minLength": 1 }
+            }
+          }
+        }
+      }
+    },
+    "openshift": {
+      "type": "object",
+      "title": "Red Hat OpenShift Compatibility",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "title": "Enable OpenShift restricted-v2 Profile",
+          "description": "Omits fixed runAsUser/runAsGroup/fsGroup fields from Pod and container specs so OpenShift restricted-v2 SCC injects namespace-scoped UIDs and GID 0."
+        }
+      }
+    },
+    "serviceAccount": {
+      "type": "object",
+      "title": "ServiceAccounts",
+      "properties": {
+        "create": { "type": "boolean", "title": "Create ServiceAccounts" },
+        "perComponent": {
+          "type": "boolean",
+          "title": "Isolate ServiceAccount per Component",
+          "description": "Create separate ServiceAccounts for gateway, bridge, deriver, and audit."
+        },
+        "automountServiceAccountToken": { "type": "boolean", "title": "Automount Kubernetes API Token" },
+        "name": { "type": "string", "title": "Base ServiceAccount Name" },
+        "annotations": { "$ref": "#/definitions/stringMap" }
+      }
+    },
+    "logging": {
+      "type": "object",
+      "title": "Structured Logging",
+      "properties": {
+        "format": { "type": "string", "enum": ["json", "text"], "title": "Log Format" },
+        "level": { "type": "string", "enum": ["debug", "info", "warn", "error"], "title": "Log Level" }
+      }
+    },
+    "specWatchInterval": {
+      "type": "string",
+      "minLength": 1,
+      "title": "OpenAPI Hot-Reload Poll Interval"
+    },
+    "kafka": {
+      "type": "object",
+      "title": "Apache Kafka Cluster",
+      "required": ["brokers", "partitions"],
+      "properties": {
+        "brokers": {
+          "type": "string",
+          "minLength": 1,
+          "title": "Kafka Bootstrap Servers",
+          "description": "Comma-separated host:port list of Kafka / Strimzi / Conduktor Gateway bootstrap servers."
+        },
+        "partitions": {
+          "type": "integer",
+          "minimum": 1,
+          "title": "Default Topic Partitions"
+        },
+        "tls": {
+          "type": "object",
+          "title": "Kafka TLS / Strimzi mTLS Secrets",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "caSecretName": { "type": "string" },
+            "caCertKey": { "type": "string", "minLength": 1 },
+            "clientSecretName": { "type": "string" },
+            "clientCertKey": { "type": "string", "minLength": 1 },
+            "clientKeyKey": { "type": "string", "minLength": 1 }
+          }
+        },
+        "extraEnv": { "type": "array", "items": { "$ref": "#/definitions/envVar" } },
+        "extraEnvFrom": { "type": "array", "items": { "$ref": "#/definitions/envFromSource" } }
+      }
+    },
+    "identity": {
+      "type": "object",
+      "title": "Ed25519 Cryptographic Role Keys (SPEC D10)",
+      "required": ["gatewaySigning", "bridgeSigning", "trustedKeys"],
+      "properties": {
+        "gatewaySigning": {
+          "type": "object",
+          "required": ["existingSecret", "secretKey"],
+          "properties": {
+            "existingSecret": { "type": "string", "minLength": 1 },
+            "secretKey": { "type": "string", "minLength": 1 }
+          }
+        },
+        "bridgeSigning": {
+          "type": "object",
+          "required": ["existingSecret", "secretKey"],
+          "properties": {
+            "existingSecret": { "type": "string", "minLength": 1 },
+            "secretKey": { "type": "string", "minLength": 1 }
+          }
+        },
+        "trustedKeys": {
+          "type": "object",
+          "properties": {
+            "existingSecret": { "type": "string" },
+            "gatewayPublicKeys": { "type": "string" },
+            "bridgePublicKeys": { "type": "string" }
+          }
+        }
+      }
+    },
+    "upstreamCredentials": {
+      "type": "object",
+      "properties": {
+        "existingSecret": { "type": "string" },
+        "secretKey": { "type": "string" }
+      }
+    },
+    "schemaRegistry": {
+      "type": "object",
+      "title": "Schema Registry",
+      "properties": {
+        "url": { "type": "string" },
+        "subjectStrategy": {
+          "type": "string",
+          "enum": ["auto", "topic", "topic-record", "record"]
+        },
+        "authSecret": {
+          "type": "object",
+          "properties": {
+            "existingSecret": { "type": "string" },
+            "userKey": { "type": "string" },
+            "passwordKey": { "type": "string" },
+            "bearerTokenKey": { "type": "string" }
+          }
+        }
+      }
+    },
+    "specsConfigMap": {
+      "type": "object",
+      "properties": {
+        "existingConfigMap": { "type": "string" },
+        "files": { "$ref": "#/definitions/stringMap" }
+      }
+    },
+    "gateway": {
+      "type": "object",
+      "title": "HTTP-over-Kafka Gateway",
+      "required": ["kind", "replicas", "service"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["StatefulSet", "Deployment"], "title": "Workload Kind" },
+        "replicas": {
+          "type": "integer",
+          "minimum": 0,
+          "title": "Gateway Replicas",
+          "description": "Set 0 during bridge-first initial bootstrap or for private-VPC bridge-only releases."
+        },
+        "imageRepository": { "type": "string" },
+        "serviceAccountAnnotations": { "$ref": "#/definitions/stringMap" },
+        "kafkaClientSecretName": { "type": "string" },
+        "instanceId": { "type": "string" },
+        "usePodNameAsInstance": { "type": "boolean" },
+        "terminationGracePeriodSeconds": { "type": "integer", "minimum": 0 },
+        "spreadAcrossNodes": { "type": "boolean" },
+        "requestTimeout": { "type": "string", "minLength": 1 },
+        "commandTTL": { "type": "string", "minLength": 1 },
+        "defaultMode": { "type": "string", "enum": ["", "sync", "observe", "async"] },
+        "passthroughUndeclared": { "type": "boolean" },
+        "auth": {
+          "type": "object",
+          "properties": {
+            "mode": { "type": "string", "enum": ["jwt", "trusted-header", "anonymous"] },
+            "trustedHeader": { "type": "string" },
+            "trustedInstanceHeader": { "type": "string" }
+          }
+        },
+        "jwt": {
+          "type": "object",
+          "properties": {
+            "issuer": { "type": "string" },
+            "audience": { "type": "string" },
+            "jwksUrl": { "type": "string" },
+            "appClaim": { "type": "string" },
+            "optionalInstance": { "type": "boolean" },
+            "keys": { "type": "string" },
+            "existingSecret": { "type": "string" },
+            "secretKey": { "type": "string" }
+          }
+        },
+        "service": {
+          "type": "object",
+          "required": ["type", "port", "adminPort"],
+          "properties": {
+            "type": { "type": "string", "enum": ["ClusterIP", "NodePort", "LoadBalancer"] },
+            "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+            "adminPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+            "annotations": { "$ref": "#/definitions/stringMap" }
+          }
+        },
+        "httpRoute": {
+          "type": "object",
+          "title": "Kubernetes Gateway API HTTPRoute",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "annotations": { "$ref": "#/definitions/stringMap" },
+            "parentRefs": { "type": "array", "items": { "$ref": "#/definitions/parentRef" } },
+            "hostnames": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+            "rules": { "type": "array", "items": { "$ref": "#/definitions/httpRouteRule" } }
+          }
+        },
+        "ingress": {
+          "type": "object",
+          "title": "Kubernetes Ingress",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "className": { "type": "string" },
+            "annotations": { "$ref": "#/definitions/stringMap" },
+            "hosts": { "type": "array", "items": { "$ref": "#/definitions/ingressHost" } },
+            "tls": { "type": "array", "items": { "$ref": "#/definitions/ingressTLS" } }
+          }
+        },
+        "openshiftRoute": {
+          "type": "object",
+          "title": "OpenShift Route",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "annotations": { "$ref": "#/definitions/stringMap" },
+            "host": { "type": "string" },
+            "path": { "type": "string" },
+            "tls": {
+              "type": "object",
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "termination": { "type": "string", "enum": ["edge"] },
+                "insecureEdgeTerminationPolicy": { "type": "string", "enum": ["Redirect", "Allow", "None"] },
+                "certificate": { "type": "string" },
+                "key": { "type": "string" },
+                "caCertificate": { "type": "string" }
+              }
+            }
+          }
+        },
+        "pdb": { "$ref": "#/definitions/pdbConfig" },
+        "autoscaling": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "minReplicas": { "type": "integer", "minimum": 1 },
+            "maxReplicas": { "type": "integer", "minimum": 1 },
+            "targetCPUUtilizationPercentage": { "type": "integer", "minimum": 0 },
+            "targetMemoryUtilizationPercentage": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "podAnnotations": { "$ref": "#/definitions/stringMap" },
+        "resources": { "$ref": "#/definitions/resourceRequirements" },
+        "nodeSelector": { "$ref": "#/definitions/stringMap" },
+        "tolerations": { "type": "array", "items": { "$ref": "#/definitions/toleration" } },
+        "affinity": { "type": "object" },
+        "extraEnv": { "type": "array", "items": { "$ref": "#/definitions/envVar" } }
+      }
+    },
+    "services": {
+      "type": "array",
+      "title": "Bridged Upstream HTTP Services",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["name"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,47}$"
+          },
+          "upstream": { "type": "string" },
+          "openapiSpec": { "type": "string" },
+          "bridge": {
+            "type": "object",
+            "properties": {
+              "enabled": { "type": "boolean" },
+              "replicas": { "type": "integer", "minimum": 1 },
+              "kafkaClientSecretName": { "type": "string" },
+              "upstreamTimeout": { "type": "string" },
+              "idempotencyRetention": { "type": "string" },
+              "sessionTimeout": { "type": "string" },
+              "stateDir": { "type": "string" },
+              "stateClaimName": { "type": "string" },
+              "allowSharedStateClaim": { "type": "boolean" },
+              "stateSizeLimit": { "type": "string" },
+              "resources": { "$ref": "#/definitions/resourceRequirements" },
+              "pdb": { "$ref": "#/definitions/pdbConfig" },
+              "keda": { "$ref": "#/definitions/kedaConfig" }
+            }
+          },
+          "deriver": {
+            "type": "object",
+            "properties": {
+              "enabled": { "type": "boolean" },
+              "replicas": { "type": "integer", "minimum": 1, "maximum": 1 },
+              "kafkaClientSecretName": { "type": "string" },
+              "instanceId": { "type": "string", "pattern": "^(|[a-zA-Z0-9._-]{1,64})$" },
+              "sessionTimeout": { "type": "string" },
+              "dedupWindow": { "type": "string" },
+              "resources": { "$ref": "#/definitions/resourceRequirements" }
+            }
+          }
+        }
+      }
+    },
+    "bridgeDefaults": {
+      "type": "object",
+      "properties": {
+        "imageRepository": { "type": "string" },
+        "serviceAccountAnnotations": { "$ref": "#/definitions/stringMap" },
+        "adminPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "terminationGracePeriodSeconds": { "type": "integer", "minimum": 0 },
+        "spreadAcrossNodes": { "type": "boolean" },
+        "stateDir": { "type": "string" },
+        "stateSizeLimit": { "type": "string" },
+        "pdb": { "$ref": "#/definitions/pdbConfig" },
+        "keda": { "$ref": "#/definitions/kedaConfig" },
+        "podAnnotations": { "$ref": "#/definitions/stringMap" },
+        "nodeSelector": { "$ref": "#/definitions/stringMap" },
+        "tolerations": { "type": "array", "items": { "$ref": "#/definitions/toleration" } },
+        "affinity": { "type": "object" },
+        "extraEnv": { "type": "array", "items": { "$ref": "#/definitions/envVar" } }
+      }
+    },
+    "deriverDefaults": {
+      "type": "object",
+      "properties": {
+        "imageRepository": { "type": "string" },
+        "serviceAccountAnnotations": { "$ref": "#/definitions/stringMap" },
+        "adminPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "terminationGracePeriodSeconds": { "type": "integer", "minimum": 0 },
+        "podAnnotations": { "$ref": "#/definitions/stringMap" },
+        "nodeSelector": { "$ref": "#/definitions/stringMap" },
+        "tolerations": { "type": "array", "items": { "$ref": "#/definitions/toleration" } },
+        "affinity": { "type": "object" },
+        "extraEnv": { "type": "array", "items": { "$ref": "#/definitions/envVar" } }
+      }
+    },
+    "audit": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "replicas": { "type": "integer", "minimum": 1 },
+        "imageRepository": { "type": "string" },
+        "serviceAccountAnnotations": { "$ref": "#/definitions/stringMap" },
+        "kafkaClientSecretName": { "type": "string" },
+        "adminPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "terminationGracePeriodSeconds": { "type": "integer", "minimum": 0 },
+        "consumerGroup": { "type": "string", "minLength": 1 },
+        "podAnnotations": { "$ref": "#/definitions/stringMap" },
+        "resources": { "$ref": "#/definitions/resourceRequirements" },
+        "nodeSelector": { "$ref": "#/definitions/stringMap" },
+        "tolerations": { "type": "array", "items": { "$ref": "#/definitions/toleration" } },
+        "affinity": { "type": "object" },
+        "extraEnv": { "type": "array", "items": { "$ref": "#/definitions/envVar" } }
+      }
+    },
+    "serviceMonitor": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "namespace": { "type": "string" },
+        "port": { "type": "string" },
+        "path": { "type": "string" },
+        "interval": { "type": "string" },
+        "scrapeTimeout": { "type": "string" },
+        "additionalLabels": { "$ref": "#/definitions/stringMap" }
+      }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "ingressNamespaceSelector": { "type": "object" },
+        "metricsNamespaceSelector": { "type": "object" }
+      }
+    },
+    "podSecurityContext": { "type": "object" },
+    "securityContext": { "type": "object" }
+  }
+}

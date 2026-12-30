@@ -1,0 +1,44 @@
+# Red Hat Universal Base Image (UBI 9 Micro) build for OpenShift & regulated FIPS-140-3 environments.
+# Build example:
+#   docker build -f Dockerfile.ubi --build-arg CMD=gateway -t ghcr.io/conduktor/http-over-kafka/gateway:ubi9 .
+# Optional compile-time FIPS 140-3 mode:
+#   docker build -f Dockerfile.ubi --build-arg CMD=gateway --build-arg GOFIPS140=v1.0.0 .
+FROM --platform=$BUILDPLATFORM golang:1.27.5 AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+ARG CMD
+ARG TARGETOS
+ARG TARGETARCH
+ARG GOFIPS140=""
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH GOFIPS140=${GOFIPS140} \
+    go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o /out/app ./cmd/${CMD} && \
+    mkdir -p /out/state && chmod 0770 /out/state
+
+FROM registry.access.redhat.com/ubi9/ubi-micro:9.5
+ARG CMD
+ARG VERSION="0.3.0"
+LABEL name="conduktor/http-over-kafka-${CMD}" \
+      vendor="Conduktor" \
+      version="${VERSION}" \
+      release="1" \
+      summary="http-over-kafka ${CMD} component for Kubernetes and Red Hat OpenShift" \
+      description="Cloud-native HTTP-over-Kafka ${CMD} binary built with pure Go (CGO_ENABLED=0) on Red Hat UBI 9 Micro." \
+      io.k8s.display-name="http-over-kafka ${CMD}" \
+      io.k8s.description="Transparent HTTP-over-Kafka data-plane component (${CMD})." \
+      io.openshift.tags="kafka,http,openapi,cloudevents,conduktor" \
+      org.opencontainers.image.source="https://github.com/conduktor/http-over-kafka" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
+# UBI9-micro omits CA certificates and licences by default: include root CAs for TLS/mTLS/JWKS/OTLP
+# and /licenses/LICENSE per Red Hat OpenShift Container Certification requirements.
+COPY --from=build --chown=0:0 --chmod=0444 /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt
+COPY --from=build --chown=0:0 --chmod=0444 /src/LICENSE /licenses/LICENSE
+COPY --from=build --chown=0:0 --chmod=0770 /out/state /var/lib/hok/state
+COPY --from=build --chown=0:0 --chmod=0555 /out/app /app
+
+ENV SSL_CERT_FILE=/etc/pki/tls/certs/ca-bundle.crt
+# Numeric non-root UID with GID 0 per OpenShift arbitrary-UID best practices.
+USER 1001:0
+ENTRYPOINT ["/app"]

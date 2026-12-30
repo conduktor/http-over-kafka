@@ -12,6 +12,7 @@
 //	HOK_UPSTREAM_CREDENTIALS   service.scheme=value,...: the service's own credential when its
 //	                          contract requires one for mutations (D12); checked at startup
 //	HOK_SPEC_DIR               optional: <dir>/<name>.openapi.yaml; else the embedded demo specs
+//	HOK_DEFAULT_MODE           optional: sync|observe|async default mode when x-conduktor-mode is unset
 //	HOK_BRIDGE_INSTANCE        instance id for logs (default: hostname)
 //	HOK_UPSTREAM_TIMEOUT       one call to the service; past it the outcome is unknown (default 15s)
 //	HOK_IDEMPOTENCY_RETENTION  how long a keyed outcome stays replayable (default 24h)
@@ -30,6 +31,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -54,7 +56,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	cfg, specPath, watchInterval, err := config(logger)
+	cfg, specPath, loadOpts, watchInterval, err := config(logger)
 	if err != nil {
 		return err
 	}
@@ -74,10 +76,11 @@ func run() error {
 		go func() {
 			defer signal.Stop(hupCh)
 			apispec.WatchFiles(wctx, apispec.WatchConfig{
-				Files:    map[string]string{cfg.Service: specPath},
-				Interval: watchInterval,
-				SignalCh: hupCh,
-				Logger:   logger,
+				Files:       map[string]string{cfg.Service: specPath},
+				LoadOptions: loadOpts,
+				Interval:    watchInterval,
+				SignalCh:    hupCh,
+				Logger:      logger,
 				Apply: func(_ string, newSpec *apispec.Service, _ []byte) error {
 					return b.UpdateSpec(wctx, newSpec)
 				},
@@ -147,7 +150,7 @@ func adminHandler(b *bridge.Bridge) http.Handler {
 	return mux
 }
 
-func config(logger *slog.Logger) (bridge.Config, string, time.Duration, error) {
+func config(logger *slog.Logger) (bridge.Config, string, apispec.LoadOptions, time.Duration, error) {
 	var errs []error
 	need := func(k string) string {
 		v := os.Getenv(k)
@@ -177,6 +180,15 @@ func config(logger *slog.Logger) (bridge.Config, string, time.Duration, error) {
 	if instance == "" {
 		instance, _ = os.Hostname()
 	}
+	var loadOpts apispec.LoadOptions
+	if v := strings.TrimSpace(os.Getenv("HOK_DEFAULT_MODE")); v != "" {
+		dm, dmErr := apispec.ParseMode(v)
+		if dmErr != nil {
+			errs = append(errs, fmt.Errorf("HOK_DEFAULT_MODE: %w", dmErr))
+		} else {
+			loadOpts.DefaultMode = dm
+		}
+	}
 	watchInterval, err := apispec.WatchIntervalFromEnv()
 	errs = append(errs, err)
 	name := need("HOK_SERVICE")
@@ -187,9 +199,9 @@ func config(logger *slog.Logger) (bridge.Config, string, time.Duration, error) {
 	if name != "" {
 		if dir := os.Getenv("HOK_SPEC_DIR"); dir != "" {
 			specPath = filepath.Join(dir, name+".openapi.yaml")
-			spec, err = apispec.LoadFile(name, specPath)
+			spec, err = apispec.LoadFileWithOptions(name, specPath, loadOpts)
 		} else if data, ok := embeddedSpecs[name]; ok {
-			spec, err = apispec.Load(name, data)
+			spec, err = apispec.LoadWithOptions(name, data, loadOpts)
 		} else {
 			err = fmt.Errorf("no embedded spec for %q; set HOK_SPEC_DIR", name)
 		}
@@ -214,5 +226,5 @@ func config(logger *slog.Logger) (bridge.Config, string, time.Duration, error) {
 		SessionTimeout:       dur("HOK_SESSION_TIMEOUT", 10*time.Second),
 		StateDir:             os.Getenv("HOK_STATE_DIR"),
 		Log:                  logger,
-	}, specPath, watchInterval, errors.Join(errs...)
+	}, specPath, loadOpts, watchInterval, errors.Join(errs...)
 }

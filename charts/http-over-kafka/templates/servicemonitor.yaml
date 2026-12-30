@@ -16,10 +16,15 @@ metadata:
     {{- toYaml . | nindent 4 }}
     {{- end }}
 spec:
+  namespaceSelector:
+    matchNames:
+      - {{ .Release.Namespace | quote }}
   selector:
     matchLabels:
       app.kubernetes.io/name: {{ $chartName }}-gateway
+      app.kubernetes.io/instance: {{ .Release.Name }}
       app.kubernetes.io/component: gateway
+      hok.conduktor.io/service-role: traffic
   endpoints:
     - port: {{ .Values.serviceMonitor.port }}
       path: {{ .Values.serviceMonitor.path }}
@@ -39,6 +44,9 @@ metadata:
     {{- toYaml . | nindent 4 }}
     {{- end }}
 spec:
+  namespaceSelector:
+    matchNames:
+      - {{ .Release.Namespace | quote }}
   podTargetLabels:
     - app.kubernetes.io/component
     - hok.conduktor.io/service

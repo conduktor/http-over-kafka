@@ -8,11 +8,24 @@
 {{- $bridgeAdminPort := .Values.bridgeDefaults.adminPort | default 9080 -}}
 {{- $deriverAdminPort := .Values.deriverDefaults.adminPort | default 9080 -}}
 
+{{- $emitted := false -}}
 {{- range $idx, $svc := .Values.services }}
-{{- if gt $idx 0 }}
----
+{{- if not (regexMatch "^[a-z][a-z0-9-]{0,47}$" ($svc.name | default "")) }}
+{{- fail (printf "services[%d].name %q must match ^[a-z][a-z0-9-]{0,47}$" $idx $svc.name) }}
 {{- end }}
 {{- $bridgeCfg := $svc.bridge | default dict }}
+{{- $bridgeEnabled := true }}
+{{- if hasKey $bridgeCfg "enabled" }}
+{{- $bridgeEnabled = $bridgeCfg.enabled }}
+{{- end }}
+{{- if $bridgeEnabled }}
+{{- if not $svc.upstream }}
+{{- fail (printf "services[%s].upstream is required when bridge.enabled is true" $svc.name) }}
+{{- end }}
+{{- if $emitted }}
+---
+{{- end }}
+{{- $emitted = true }}
 {{- $kedaCfg := $bridgeCfg.keda | default dict }}
 {{- $kedaEnabled := false }}
 {{- if hasKey $kedaCfg "enabled" }}
@@ -20,6 +33,13 @@
 {{- else }}
 {{- $kedaEnabled = $root.Values.bridgeDefaults.keda.enabled }}
 {{- end }}
+{{- $brReplicas := int ($bridgeCfg.replicas | default 2) }}
+{{- if and $bridgeCfg.stateClaimName (or $kedaEnabled (gt $brReplicas 1)) (not $bridgeCfg.allowSharedStateClaim) }}
+{{- fail (printf "services[%s].bridge.stateClaimName cannot be shared across multiple replicas unless allowSharedStateClaim=true (RWX storage); use emptyDir stateDir+stateSizeLimit for multi-replica Deployments" $svc.name) }}
+{{- end }}
+{{- $brTLSMounts := include "http-over-kafka.kafkaTLSVolumeMounts" (dict "root" $root "clientSecret" $bridgeCfg.kafkaClientSecretName) }}
+{{- $brTLSVolumes := include "http-over-kafka.kafkaTLSVolumes" (dict "root" $root "clientSecret" $bridgeCfg.kafkaClientSecretName) }}
+{{- $brTLSEnv := include "http-over-kafka.kafkaTLSEnv" (dict "root" $root "clientSecret" $bridgeCfg.kafkaClientSecretName) }}
 {{- $stateDir := $bridgeCfg.stateDir | default $root.Values.bridgeDefaults.stateDir }}
 {{- $stateSizeLimit := $bridgeCfg.stateSizeLimit | default $root.Values.bridgeDefaults.stateSizeLimit }}
 apiVersion: apps/v1
@@ -54,19 +74,21 @@ spec:
         app.kubernetes.io/component: bridge
         hok.conduktor.io/service: {{ $svc.name | quote }}
     spec:
+      serviceAccountName: {{ include "http-over-kafka.serviceAccountName" (dict "root" $root "component" "bridge") }}
+      automountServiceAccountToken: {{ $root.Values.serviceAccount.automountServiceAccountToken }}
       terminationGracePeriodSeconds: {{ $root.Values.bridgeDefaults.terminationGracePeriodSeconds | default 30 }}
       {{- with $root.Values.image.pullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       securityContext:
-        {{- toYaml $root.Values.podSecurityContext | nindent 8 }}
+        {{- include "http-over-kafka.podSecurityContext" $root | nindent 8 }}
       containers:
         - name: bridge
           image: {{ $bridgeImage | quote }}
           imagePullPolicy: {{ $root.Values.image.pullPolicy }}
           securityContext:
-            {{- toYaml $root.Values.securityContext | nindent 12 }}
+            {{- include "http-over-kafka.containerSecurityContext" $root | nindent 12 }}
           ports:
             - name: admin
               containerPort: {{ $bridgeAdminPort }}
@@ -123,9 +145,16 @@ spec:
                   name: {{ $root.Values.upstreamCredentials.existingSecret | quote }}
                   key: {{ $root.Values.upstreamCredentials.secretKey | quote }}
             {{- end }}
+            {{- if $root.Values.gateway.defaultMode }}
+            - name: HOK_DEFAULT_MODE
+              value: {{ $root.Values.gateway.defaultMode | quote }}
+            {{- end }}
             {{- if $specsCM }}
             - name: HOK_SPEC_DIR
               value: /etc/hok/specs
+            {{- end }}
+            {{- if $brTLSEnv }}
+            {{- $brTLSEnv | nindent 12 }}
             {{- end }}
             {{- with $root.Values.kafka.extraEnv }}
             {{- toYaml . | nindent 12 }}
@@ -153,7 +182,7 @@ spec:
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          {{- if or $specsCM $stateDir }}
+          {{- if or $specsCM $stateDir $brTLSMounts }}
           volumeMounts:
             {{- if $specsCM }}
             - name: openapi-specs
@@ -164,8 +193,11 @@ spec:
             - name: bridge-state
               mountPath: {{ $stateDir | quote }}
             {{- end }}
+            {{- if $brTLSMounts }}
+            {{- $brTLSMounts | nindent 12 }}
+            {{- end }}
           {{- end }}
-      {{- if or $specsCM $stateDir }}
+      {{- if or $specsCM $stateDir $brTLSVolumes }}
       volumes:
         {{- if $specsCM }}
         - name: openapi-specs
@@ -183,6 +215,9 @@ spec:
           {{- else }}
           emptyDir: {}
           {{- end }}
+        {{- end }}
+        {{- if $brTLSVolumes }}
+        {{- $brTLSVolumes | nindent 8 }}
         {{- end }}
       {{- end }}
       {{- with $root.Values.bridgeDefaults.nodeSelector }}
@@ -210,10 +245,21 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+{{- end }}
 
 {{- $deriverCfg := $svc.deriver | default dict }}
 {{- if $deriverCfg.enabled }}
+{{- $deriverInstance := ($deriverCfg.instanceId | default (printf "deriver-%s-1" $svc.name)) }}
+{{- if not (regexMatch "^[a-zA-Z0-9._-]{1,64}$" $deriverInstance) }}
+{{- fail (printf "services[%s].deriver.instanceId %q must match ^[a-zA-Z0-9._-]{1,64}$" $svc.name $deriverInstance) }}
+{{- end }}
+{{- $drvTLSMounts := include "http-over-kafka.kafkaTLSVolumeMounts" (dict "root" $root "clientSecret" $deriverCfg.kafkaClientSecretName) }}
+{{- $drvTLSVolumes := include "http-over-kafka.kafkaTLSVolumes" (dict "root" $root "clientSecret" $deriverCfg.kafkaClientSecretName) }}
+{{- $drvTLSEnv := include "http-over-kafka.kafkaTLSEnv" (dict "root" $root "clientSecret" $deriverCfg.kafkaClientSecretName) }}
+{{- if $emitted }}
 ---
+{{- end }}
+{{- $emitted = true }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -247,19 +293,21 @@ spec:
         app.kubernetes.io/component: deriver
         hok.conduktor.io/service: {{ $svc.name | quote }}
     spec:
+      serviceAccountName: {{ include "http-over-kafka.serviceAccountName" (dict "root" $root "component" "deriver") }}
+      automountServiceAccountToken: {{ $root.Values.serviceAccount.automountServiceAccountToken }}
       terminationGracePeriodSeconds: {{ $root.Values.deriverDefaults.terminationGracePeriodSeconds | default 30 }}
       {{- with $root.Values.image.pullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       securityContext:
-        {{- toYaml $root.Values.podSecurityContext | nindent 8 }}
+        {{- include "http-over-kafka.podSecurityContext" $root | nindent 8 }}
       containers:
         - name: deriver
           image: {{ $deriverImage | quote }}
           imagePullPolicy: {{ $root.Values.image.pullPolicy }}
           securityContext:
-            {{- toYaml $root.Values.securityContext | nindent 12 }}
+            {{- include "http-over-kafka.containerSecurityContext" $root | nindent 12 }}
           ports:
             - name: admin
               containerPort: {{ $deriverAdminPort }}
@@ -280,7 +328,7 @@ spec:
             - name: HOK_PARTITIONS
               value: {{ $root.Values.kafka.partitions | toString | quote }}
             - name: HOK_DERIVER_INSTANCE
-              value: {{ ($deriverCfg.instanceId | default (printf "deriver-%s-1" $svc.name)) | quote }}
+              value: {{ $deriverInstance | quote }}
             - name: HOK_SESSION_TIMEOUT
               value: {{ ($deriverCfg.sessionTimeout | default "10s") | quote }}
             - name: HOK_DEDUP_WINDOW
@@ -332,9 +380,16 @@ spec:
                   optional: true
             {{- end }}
             {{- end }}
+            {{- if $root.Values.gateway.defaultMode }}
+            - name: HOK_DEFAULT_MODE
+              value: {{ $root.Values.gateway.defaultMode | quote }}
+            {{- end }}
             {{- if $specsCM }}
             - name: HOK_SPEC_DIR
               value: /etc/hok/specs
+            {{- end }}
+            {{- if $drvTLSEnv }}
+            {{- $drvTLSEnv | nindent 12 }}
             {{- end }}
             {{- with $root.Values.kafka.extraEnv }}
             {{- toYaml . | nindent 12 }}
@@ -362,17 +417,27 @@ spec:
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          {{- if $specsCM }}
+          {{- if or $specsCM $drvTLSMounts }}
           volumeMounts:
+            {{- if $specsCM }}
             - name: openapi-specs
               mountPath: /etc/hok/specs
               readOnly: true
+            {{- end }}
+            {{- if $drvTLSMounts }}
+            {{- $drvTLSMounts | nindent 12 }}
+            {{- end }}
           {{- end }}
-      {{- if $specsCM }}
+      {{- if or $specsCM $drvTLSVolumes }}
       volumes:
+        {{- if $specsCM }}
         - name: openapi-specs
           configMap:
             name: {{ $specsCM | quote }}
+        {{- end }}
+        {{- if $drvTLSVolumes }}
+        {{- $drvTLSVolumes | nindent 8 }}
+        {{- end }}
       {{- end }}
       {{- with $root.Values.deriverDefaults.nodeSelector }}
       nodeSelector:

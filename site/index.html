@@ -838,13 +838,13 @@ hok conduktor orders.openapi.yaml -out orders.conduktor.yaml</code></pre>
               <h3>Enterprise-ready from laptop to Kubernetes</h3>
             </div>
             <ul class="ent-chips">
-              <li><strong>Go 1.27 · 13.2 MiB</strong> distroless binary</li>
+              <li><strong>Go 1.27 · 13.2 MiB</strong> binary (distroless &amp; <strong>UBI 9</strong> images)</li>
+              <li><strong>OpenShift <code>restricted-v2</code></strong> &amp; <strong>FIPS 140-3</strong></li>
               <li><strong>Kafka TLS / mTLS hot-reload</strong> &amp; SASL / OIDC</li>
-              <li><strong>Caller OIDC / JWKS</strong> verification</li>
-              <li><strong>Disk-backed dedup</strong> (<code>HOK_STATE_DIR</code>)</li>
-              <li><strong>KEDA, HPA, PDB</strong> &amp; <code>NetworkPolicy</code> Helm chart</li>
+              <li><strong><code>hok strimzi</code></strong>, <strong><code>hok gateway-api</code></strong> &amp; <strong><code>hok conduktor</code></strong></li>
+              <li><strong>OCI Helm</strong> · KEDA, HPA, PDB &amp; <code>values.schema.json</code></li>
               <li><strong>Prometheus</strong> <code>/metrics</code>, JSON logs &amp; <strong>OTLP</strong></li>
-              <li><strong>33 static linters</strong> · <strong>0</strong> CVEs · <code>hok conduktor</code></li>
+              <li><strong>33 static linters</strong> · <strong>0</strong> CVEs</li>
             </ul>
           </div>
         </article>
@@ -1090,9 +1090,9 @@ hok conduktor orders.openapi.yaml -out orders.conduktor.yaml</code></pre>
           <p>Apache&nbsp;2.0 licensed, built in Go against real Kafka with zero mocks. Try the quickstart, inspect the architecture spec, or shape what ships next:</p>
           <div class="roadmap">
             <a href="trust.html">Engineering &amp; Trust proofs</a>
+            <a href="https://github.com/conduktor/http-over-kafka/blob/main/docs/KUBERNETES_OPENSHIFT.md">Kubernetes &amp; OpenShift guide</a>
             <a href="https://github.com/conduktor/http-over-kafka/blob/main/docs/SPEC.md">Read SPEC.md (D1–D22)</a>
             <a href="https://github.com/conduktor/http-over-kafka/blob/main/scripts/bench-rf3.sh">3-broker RF=3 chaos bench</a>
-            <a href="https://github.com/conduktor/http-over-kafka/tree/main/charts/http-over-kafka">Multi-instance Helm chart</a>
           </div>
           <div class="community-cta">
             <a class="btn btn-ink" href="https://github.com/conduktor/http-over-kafka">

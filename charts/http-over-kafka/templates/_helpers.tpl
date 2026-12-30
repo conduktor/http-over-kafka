@@ -39,32 +39,81 @@ app.kubernetes.io/version: {{ (.Values.image.tag | default .Chart.AppVersion) | 
 {{- end }}
 
 {{/*
-Resolve component container image (<override> or <repositoryPrefix>-<component>:<tag>).
-Usage: {{ include "http-over-kafka.image" (dict "root" . "component" "gateway" "override" .Values.gateway.imageRepository) }}
+Resolve component container image (<override> or <repositoryPrefix><separator><component>:<tag>).
 */}}
 {{- define "http-over-kafka.image" -}}
 {{- $tag := .root.Values.image.tag | default .root.Chart.AppVersion -}}
+{{- $sep := "/" -}}
+{{- if hasKey .root.Values.image "separator" -}}
+{{- $sep = .root.Values.image.separator -}}
+{{- end -}}
 {{- if .override -}}
 {{- printf "%s:%s" .override $tag -}}
 {{- else -}}
-{{- printf "%s-%s:%s" .root.Values.image.repositoryPrefix .component $tag -}}
+{{- printf "%s%s%s:%s" .root.Values.image.repositoryPrefix $sep .component $tag -}}
 {{- end -}}
 {{- end }}
 
 {{/*
-Build comma-separated HOK_SERVICES value ("orders=http://orders:8081,payments=http://payments:8082").
+Resolve component ServiceAccount name, reserving suffix room before truncating to 63 chars
+so 63-character base names never collide across components.
+*/}}
+{{- define "http-over-kafka.serviceAccountName" -}}
+{{- $sa := .root.Values.serviceAccount | default dict -}}
+{{- $maxBase := int (sub 62 (len .component)) -}}
+{{- if $sa.create -}}
+  {{- if $sa.name -}}
+    {{- if $sa.perComponent -}}
+      {{- printf "%s-%s" ($sa.name | trunc $maxBase | trimSuffix "-") .component -}}
+    {{- else -}}
+      {{- $sa.name | trunc 63 | trimSuffix "-" -}}
+    {{- end -}}
+  {{- else if $sa.perComponent -}}
+    {{- printf "%s-%s" ((include "http-over-kafka.fullname" .root) | trunc $maxBase | trimSuffix "-") .component -}}
+  {{- else -}}
+    {{- include "http-over-kafka.fullname" .root -}}
+  {{- end -}}
+{{- else -}}
+  {{- default "default" $sa.name -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Render Pod-level securityContext, omitting fixed UID/GID/fsGroup when openshift.enabled=true.
+*/}}
+{{- define "http-over-kafka.podSecurityContext" -}}
+{{- if and .Values.openshift .Values.openshift.enabled -}}
+{{- toYaml (omit .Values.podSecurityContext "runAsUser" "runAsGroup" "fsGroup") -}}
+{{- else -}}
+{{- toYaml .Values.podSecurityContext -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Render Container-level securityContext, omitting fixed UID/GID overrides when openshift.enabled=true.
+*/}}
+{{- define "http-over-kafka.containerSecurityContext" -}}
+{{- if and .Values.openshift .Values.openshift.enabled -}}
+{{- toYaml (omit .Values.securityContext "runAsUser" "runAsGroup") -}}
+{{- else -}}
+{{- toYaml .Values.securityContext -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Build comma-separated HOK_SERVICES value ("orders=http://orders:8081,payments=").
+Note: cmd/gateway always requires "name=url" syntax (empty url after '=' is valid for async/read-model-only services).
 */}}
 {{- define "http-over-kafka.servicesEnv" -}}
 {{- $entries := list -}}
 {{- range .Values.services -}}
-{{- $entries = append $entries (printf "%s=%s" .name .upstream) -}}
+{{- $entries = append $entries (printf "%s=%s" .name (.upstream | default "")) -}}
 {{- end -}}
 {{- join "," $entries -}}
 {{- end }}
 
 {{/*
-Determine whether an OpenAPI specs ConfigMap is active (either existingConfigMap, specsConfigMap.files, or per-service openapiSpec).
-Returns the ConfigMap name when active, or empty string when using embedded specs.
+Determine whether an OpenAPI specs ConfigMap is active.
 */}}
 {{- define "http-over-kafka.specsConfigMapName" -}}
 {{- if .Values.specsConfigMap.existingConfigMap -}}
@@ -79,5 +128,64 @@ Returns the ConfigMap name when active, or empty string when using embedded spec
 {{- if $hasSpecs -}}
 {{- printf "%s-specs" (include "http-over-kafka.fullname" .) -}}
 {{- end -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Kafka TLS / mTLS environment variables for a workload.
+Usage: {{ include "http-over-kafka.kafkaTLSEnv" (dict "root" . "clientSecret" .Values.gateway.kafkaClientSecretName) }}
+*/}}
+{{- define "http-over-kafka.kafkaTLSEnv" -}}
+{{- $tls := .root.Values.kafka.tls | default dict -}}
+{{- $clientSecret := .clientSecret | default ($tls.clientSecretName | default "") -}}
+{{- if or $tls.enabled $tls.caSecretName $clientSecret -}}
+- name: HOK_KAFKA_TLS
+  value: "true"
+{{- if $tls.caSecretName }}
+- name: HOK_KAFKA_TLS_CA_FILE
+  value: {{ printf "/etc/hok/kafka-ca/%s" ($tls.caCertKey | default "ca.crt") | quote }}
+{{- end }}
+{{- if $clientSecret }}
+- name: HOK_KAFKA_TLS_CERT_FILE
+  value: {{ printf "/etc/hok/kafka-client/%s" ($tls.clientCertKey | default "user.crt") | quote }}
+- name: HOK_KAFKA_TLS_KEY_FILE
+  value: {{ printf "/etc/hok/kafka-client/%s" ($tls.clientKeyKey | default "user.key") | quote }}
+{{- end }}
+{{- end -}}
+{{- end }}
+
+{{/*
+Kafka TLS / mTLS volumeMounts for a workload.
+*/}}
+{{- define "http-over-kafka.kafkaTLSVolumeMounts" -}}
+{{- $tls := .root.Values.kafka.tls | default dict -}}
+{{- $clientSecret := .clientSecret | default ($tls.clientSecretName | default "") -}}
+{{- if $tls.caSecretName }}
+- name: kafka-ca
+  mountPath: /etc/hok/kafka-ca
+  readOnly: true
+{{- end }}
+{{- if $clientSecret }}
+- name: kafka-client
+  mountPath: /etc/hok/kafka-client
+  readOnly: true
+{{- end -}}
+{{- end }}
+
+{{/*
+Kafka TLS / mTLS Secret volumes for a workload.
+*/}}
+{{- define "http-over-kafka.kafkaTLSVolumes" -}}
+{{- $tls := .root.Values.kafka.tls | default dict -}}
+{{- $clientSecret := .clientSecret | default ($tls.clientSecretName | default "") -}}
+{{- if $tls.caSecretName }}
+- name: kafka-ca
+  secret:
+    secretName: {{ $tls.caSecretName | quote }}
+{{- end }}
+{{- if $clientSecret }}
+- name: kafka-client
+  secret:
+    secretName: {{ $clientSecret | quote }}
 {{- end -}}
 {{- end }}

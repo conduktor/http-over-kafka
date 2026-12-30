@@ -42,6 +42,11 @@ jobs:
           done
       - name: reproducible binary build
         run: make verify-reproducible
+      - name: verify Dockerfile & Red Hat UBI9 image build
+        run: |
+          docker build -q --build-arg CMD=hok -f Dockerfile -t hok-ci:distroless .
+          docker build -q --build-arg CMD=hok -f Dockerfile.ubi -t hok-ci:ubi9 .
+          docker run --rm --user 1000680001:0 --read-only -e GODEBUG=fips140=on hok-ci:ubi9 keygen -role gateway >/dev/null
 
   test:
     runs-on: ubuntu-latest

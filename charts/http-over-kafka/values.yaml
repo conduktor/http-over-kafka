@@ -3,16 +3,32 @@ nameOverride: ""
 fullnameOverride: ""
 
 image:
-  # Images built from the repository Dockerfile with --build-arg CMD=<component>:
-  # <repositoryPrefix>-gateway, <repositoryPrefix>-bridge, <repositoryPrefix>-deriver, <repositoryPrefix>-audit
+  # Images built from the repository Dockerfile (or Dockerfile.ubi) with --build-arg CMD=<component>:
+  # <repositoryPrefix><separator>gateway, <repositoryPrefix><separator>bridge, <repositoryPrefix><separator>deriver, <repositoryPrefix><separator>audit
   repositoryPrefix: ghcr.io/conduktor/http-over-kafka
+  separator: "/"
   pullPolicy: IfNotPresent
   tag: "" # Defaults to Chart.AppVersion
   pullSecrets: []
 
+# Red Hat OpenShift compatibility profile.
+# Setting openshift.enabled=true omits hardcoded runAsUser/runAsGroup/fsGroup from Pod specs so
+# OpenShift 4.x `restricted-v2` SecurityContextConstraints assign namespace-scoped UIDs + GID 0 cleanly.
+openshift:
+  enabled: false
+
+# Dedicated Kubernetes ServiceAccounts (least-privilege, automountServiceAccountToken=false by default).
+# Add cloud IAM / Workload Identity annotations (AWS IRSA, GCP Workload Identity, Azure WI) per component when needed.
+serviceAccount:
+  create: true
+  perComponent: true
+  automountServiceAccountToken: false
+  name: ""
+  annotations: {}
+
 # Uniform structured logging across all runtime containers (stderr).
 logging:
-  format: "json" # "json" (recommended for Kubernetes log collectors) or "text"
+  format: "json" # "json" (recommended for Kubernetes/OpenShift log collectors) or "text"
   level: "info"  # "debug", "info", "warn", or "error"
 
 # Live hot-reload polling interval for mounted OpenAPI ConfigMaps ("0" or "off" disables timer polling; SIGHUP always reloads).
@@ -23,7 +39,17 @@ kafka:
   brokers: "kafka:9092"
   # Default partition count for newly provisioned service and event topics.
   partitions: 6
-  # Additional Kafka environment variables (e.g. HOK_KAFKA_TLS_*, HOK_KAFKA_SASL_*, OTEL_EXPORTER_OTLP_ENDPOINT).
+  # First-class Kafka TLS / Strimzi mTLS Secret mounts (supports per-workload / per-service KafkaUser isolation).
+  tls:
+    enabled: false
+    # Optional Secret holding the Kafka cluster CA certificate (e.g. Strimzi `<cluster>-cluster-ca-cert`).
+    caSecretName: ""
+    caCertKey: "ca.crt"
+    # Optional default mTLS client Secret when per-component kafkaClientSecretName is unset.
+    clientSecretName: ""
+    clientCertKey: "user.crt"
+    clientKeyKey: "user.key"
+  # Additional Kafka environment variables (e.g. HOK_KAFKA_SASL_*, GODEBUG=fips140=on, OTEL_EXPORTER_OTLP_ENDPOINT).
   extraEnv: []
   extraEnvFrom: []
 
@@ -55,7 +81,7 @@ upstreamCredentials:
   existingSecret: ""
   secretKey: "HOK_UPSTREAM_CREDENTIALS"
 
-# Optional Confluent / Conduktor Schema Registry configuration for event derivers.
+# Optional Confluent / Conduktor / Apicurio Schema Registry configuration for event derivers.
 schemaRegistry:
   url: ""
   subjectStrategy: "auto"
@@ -77,7 +103,10 @@ gateway:
   # are deterministic and never leak orphan topics across rolling updates (SPEC.md D11).
   kind: "StatefulSet"
   replicas: 2
-  imageRepository: "" # Overrides <image.repositoryPrefix>-gateway
+  imageRepository: "" # Overrides <image.repositoryPrefix><separator>gateway
+  serviceAccountAnnotations: {}
+  # Optional dedicated Strimzi KafkaUser TLS Secret for gateway pods (e.g. `hok-gateway`).
+  kafkaClientSecretName: ""
   # Used only when kind="Deployment" and usePodNameAsInstance=false (single-replica mode).
   instanceId: "gateway-1"
   usePodNameAsInstance: true
@@ -85,9 +114,22 @@ gateway:
   spreadAcrossNodes: true
   requestTimeout: "10s"
   commandTTL: "5m"
+  defaultMode: "" # Optional default mode ("sync", "observe", or "async") when x-conduktor-mode is unset
+  passthroughUndeclared: false
+  auth:
+    # Caller authentication mode:
+    # - "jwt": verify OIDC/JWT bearer tokens via inline keys or JWKS URL
+    # - "trusted-header": extract caller identity verified upstream by Istio / OpenShift Service Mesh / Linkerd / Envoy (requires trustedHeader)
+    # - "anonymous": local evaluation / PoC only
+    mode: "jwt"
+    trustedHeader: ""         # Required when mode="trusted-header" (HOK_AUTH_HEADER, e.g. X-Authenticated-Caller)
+    trustedInstanceHeader: "" # Optional caller instance header (HOK_AUTH_INSTANCE_HEADER)
   jwt:
     issuer: "https://idp.example.com"
     audience: "http-over-kafka"
+    jwksUrl: "" # Optional OIDC JWKS endpoint (HOK_JWT_JWKS_URL)
+    appClaim: "" # Optional comma-separated claim priority for Caller.Application (HOK_JWT_APP_CLAIM)
+    optionalInstance: false
     # Public Ed25519/RSA/ECDSA keyring ("<kid>:<base64>,...") or reference an existing Secret.
     keys: ""
     existingSecret: ""
@@ -97,6 +139,36 @@ gateway:
     port: 8080
     adminPort: 9080
     annotations: {}
+  # Kubernetes Gateway API HTTPRoute (gateway.networking.k8s.io/v1) — supported by Envoy Gateway, Istio, OpenShift Service Mesh 3, Cilium.
+  httpRoute:
+    enabled: false
+    annotations: {}
+    parentRefs: []
+    hostnames: []
+    # Optional custom HTTPRoute rules (use `hok gateway-api` for granular per-OpenAPI operation rules).
+    # Defaults to a PathPrefix "/" rule forwarding to <fullname>-gateway:8080 when empty.
+    rules: []
+  # Standard Kubernetes Ingress (networking.k8s.io/v1).
+  ingress:
+    enabled: false
+    className: ""
+    annotations: {}
+    hosts: []
+    tls: []
+  # Red Hat OpenShift Route (route.openshift.io/v1).
+  # Note: gateway serves HTTP on :8080, so OpenShift Router terminates TLS at the edge ("edge").
+  openshiftRoute:
+    enabled: false
+    annotations: {}
+    host: ""
+    path: ""
+    tls:
+      enabled: true
+      termination: "edge"
+      insecureEdgeTerminationPolicy: "Redirect"
+      certificate: ""
+      key: ""
+      caCertificate: ""
   pdb:
     enabled: true
     maxUnavailable: 1
@@ -120,20 +192,24 @@ gateway:
   extraEnv: []
 
 # Upstream HTTP services mediated through Kafka.
-# For each entry, templates/bridges.yaml deploys `bridge-<name>` and optionally `deriver-<name>`.
+# For each entry, templates/bridges.yaml deploys `bridge-<name>` (when bridge.enabled != false) and optionally `deriver-<name>`.
 services:
   - name: orders
     upstream: "http://orders:8081"
     # Optional inline OpenAPI YAML (added to specsConfigMap as <name>.openapi.yaml).
     openapiSpec: ""
     bridge:
+      enabled: true
       replicas: 2
+      # Optional dedicated Strimzi KafkaUser TLS Secret for this service's bridge (e.g. `hok-bridge-orders`).
+      kafkaClientSecretName: ""
       upstreamTimeout: "15s"
       idempotencyRetention: "24h"
       sessionTimeout: "10s"
       # Optional local path for disk-backed dedup responses and signed incremental checkpoints.
       stateDir: ""
       stateClaimName: ""
+      allowSharedStateClaim: false
       stateSizeLimit: ""
       resources:
         requests:
@@ -146,6 +222,8 @@ services:
       enabled: true
       # Keep replicas: 1 with a stable instanceId so restarted pods fence any open Kafka transaction immediately.
       replicas: 1
+      # Optional dedicated Strimzi KafkaUser TLS Secret for this service's deriver (e.g. `hok-deriver-orders`).
+      kafkaClientSecretName: ""
       instanceId: "" # Defaults to deriver-<name>-1
       sessionTimeout: "10s"
       dedupWindow: "168h"
@@ -160,13 +238,16 @@ services:
     upstream: "http://payments:8082"
     openapiSpec: ""
     bridge:
+      enabled: true
       replicas: 2
+      kafkaClientSecretName: ""
       upstreamTimeout: "15s"
       idempotencyRetention: "24h"
       sessionTimeout: "10s"
       # Optional local path for disk-backed dedup responses and signed incremental checkpoints.
       stateDir: ""
       stateClaimName: ""
+      allowSharedStateClaim: false
       stateSizeLimit: ""
       resources:
         requests:
@@ -179,7 +260,8 @@ services:
       enabled: false
 
 bridgeDefaults:
-  imageRepository: "" # Overrides <image.repositoryPrefix>-bridge
+  imageRepository: "" # Overrides <image.repositoryPrefix><separator>bridge
+  serviceAccountAnnotations: {}
   adminPort: 9080
   terminationGracePeriodSeconds: 30
   spreadAcrossNodes: true
@@ -204,7 +286,8 @@ bridgeDefaults:
   extraEnv: []
 
 deriverDefaults:
-  imageRepository: "" # Overrides <image.repositoryPrefix>-deriver
+  imageRepository: "" # Overrides <image.repositoryPrefix><separator>deriver
+  serviceAccountAnnotations: {}
   adminPort: 9080
   terminationGracePeriodSeconds: 30
   podAnnotations: {}
@@ -216,7 +299,10 @@ deriverDefaults:
 audit:
   enabled: false
   replicas: 1
-  imageRepository: "" # Overrides <image.repositoryPrefix>-audit
+  imageRepository: "" # Overrides <image.repositoryPrefix><separator>audit
+  serviceAccountAnnotations: {}
+  # Optional dedicated Strimzi KafkaUser TLS Secret for audit pods (e.g. `hok-audit`).
+  kafkaClientSecretName: ""
   adminPort: 9080
   terminationGracePeriodSeconds: 20
   consumerGroup: "hok-audit"
@@ -254,6 +340,7 @@ podSecurityContext:
   runAsNonRoot: true
   runAsUser: 65532
   runAsGroup: 65532
+  fsGroup: 65532
   seccompProfile:
     type: RuntimeDefault
 

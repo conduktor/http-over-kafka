@@ -1,15 +1,19 @@
 apiVersion: v2
 name: http-over-kafka
-description: Cloud-native multi-instance HTTP-over-Kafka gateway, provider bridges, domain event derivers, and mutation stream auditor.
+description: Cloud-native multi-instance HTTP-over-Kafka gateway, provider bridges, domain event derivers, and mutation stream auditor for Kubernetes and Red Hat OpenShift.
 type: application
-version: 0.2.0
-appVersion: "0.2.0"
+version: 0.3.0
+appVersion: "0.3.0"
+kubeVersion: ">=1.26.0-0"
 icon: https://raw.githubusercontent.com/conduktor/http-over-kafka/main/site/favicon.svg
-home: https://github.com/conduktor/http-over-kafka
+home: https://conduktor.github.io/http-over-kafka/
 sources:
   - https://github.com/conduktor/http-over-kafka
 keywords:
   - kafka
+  - openshift
+  - strimzi
+  - gateway-api
   - http
   - openapi
   - asyncapi
@@ -18,3 +22,17 @@ keywords:
 maintainers:
   - name: Conduktor
     url: https://conduktor.io
+annotations:
+  artifacthub.io/license: Apache-2.0
+  artifacthub.io/category: streaming-messaging
+  artifacthub.io/operator: "false"
+  charts.openshift.io/name: http-over-kafka
+  artifacthub.io/images: |
+    - name: gateway
+      image: ghcr.io/conduktor/http-over-kafka/gateway:0.3.0
+    - name: bridge
+      image: ghcr.io/conduktor/http-over-kafka/bridge:0.3.0
+    - name: deriver
+      image: ghcr.io/conduktor/http-over-kafka/deriver:0.3.0
+    - name: audit
+      image: ghcr.io/conduktor/http-over-kafka/audit:0.3.0

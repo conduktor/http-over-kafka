@@ -8,7 +8,9 @@ metadata:
   labels:
     {{- include "http-over-kafka.labels" . | nindent 4 }}
     app.kubernetes.io/name: {{ $gwName }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
     app.kubernetes.io/component: gateway
+    hok.conduktor.io/service-role: traffic
   {{- with .Values.gateway.service.annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
@@ -37,7 +39,9 @@ metadata:
   labels:
     {{- include "http-over-kafka.labels" . | nindent 4 }}
     app.kubernetes.io/name: {{ $gwName }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
     app.kubernetes.io/component: gateway
+    hok.conduktor.io/service-role: headless
 spec:
   clusterIP: None
   publishNotReadyAddresses: true

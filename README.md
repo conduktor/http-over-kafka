@@ -92,7 +92,7 @@ docker compose -p http-over-kafka-quickstart down -v
 | **`bridge`** | Transactional Kafka consumer per service (for `sync` and `async` modes). Calls upstream over plain HTTP at most once per request, maintains zstd-compressed 24h idempotency state (in-memory or disk-backed via `HOK_STATE_DIR` with signed incremental checkpoints), and commits `Response` + `Result` + state atomically. |
 | **`deriver`** | Consumes `http.results.<svc>` in `read_committed` transactions, optionally registers event JSON Schemas in Schema Registry, and emits binary-mode CloudEvents where `x-conduktor-event` matches. |
 | **`audit`** | Independent consumer of `http.requests.*` and `http.results.*`: verifies Ed25519 signatures and outputs who called what, with which outcome and authenticity verdict, without logging bodies or PII. |
-| **`hok`** | Unified developer CLI: `validate`, `suggest` (`--ai`), `asyncapi`, `schemas` (`--register`), `conduktor` (GitOps manifests), `keygen`, and `devtoken`. |
+| **`hok`** | Unified developer & GitOps CLI: `validate`, `suggest` (`--ai`), `asyncapi`, `schemas` (`--register`), `conduktor` (Console & Gateway Protect manifests), `strimzi` (Strimzi / Red Hat AMQ Streams `KafkaTopic` & least-privilege `KafkaUser` CRDs), `gateway-api` (Kubernetes Gateway API `HTTPRoute` rules), `keygen`, and `devtoken`. |
 
 ![Sequence](docs/sequence.svg)
 
@@ -126,12 +126,14 @@ paths:
           items: $.request.body.items
 ```
 
-2. **Generate downstream AsyncAPI 3.0 contracts, register JSON Schemas & emit Conduktor GitOps manifests:**
+2. **Generate downstream AsyncAPI 3.0 contracts, register JSON Schemas & emit Conduktor / Strimzi / Gateway API GitOps manifests:**
 
 ```sh
 go run ./cmd/hok asyncapi api/orders.openapi.yaml > orders.asyncapi.yaml
 go run ./cmd/hok schemas --register http://localhost:8081 api/orders.openapi.yaml
 go run ./cmd/hok conduktor --mask-fields customerId,email --mask-vcluster ai-agents api/orders.openapi.yaml > orders.conduktor.yaml
+go run ./cmd/hok strimzi -cluster amq-prod -namespace kafka api/orders.openapi.yaml > orders.strimzi.yaml
+go run ./cmd/hok gateway-api -parent istio-gateway -hostnames orders.example.com -direct-reads -upstream-service orders:8081 api/orders.openapi.yaml > orders.httproute.yaml
 ```
 
 3. **Generate production signing keys (including per-service bridge keys):**
@@ -141,8 +143,8 @@ go run ./cmd/hok keygen -role gateway -kid gw-prod-1
 go run ./cmd/hok keygen -role bridge -service orders -kid ord-br-1
 ```
 
-4. **Deploy via Docker or Kubernetes Helm chart:**
-   See [`charts/http-over-kafka`](charts/http-over-kafka/README.md) for Kubernetes values, Kafka TLS/SASL/OIDC configuration, and Prometheus `ServiceMonitor` support.
+4. **Deploy on Kubernetes or Red Hat OpenShift (`restricted-v2`, UBI 9, FIPS 140-3, OCI Helm):**
+   Read **[`docs/KUBERNETES_OPENSHIFT.md`](docs/KUBERNETES_OPENSHIFT.md)** and [`charts/http-over-kafka`](charts/http-over-kafka/README.md) for multi-instance HA topologies, `127.0.0.1` localhost sidecar bridges, OpenShift `restricted-v2` SCC + `Route` + `values.schema.json` visual catalog setup, Red Hat AMQ Streams / Strimzi ACL automation, and Service Mesh integration.
 
 ---
 

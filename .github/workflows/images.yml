@@ -1,11 +1,20 @@
 name: images
 
-# Container images for every binary on GitHub Container Registry, so the
-# quickstart only needs Docker. Publishes with the built-in GITHUB_TOKEN.
+# Publishes multi-arch container images (Distroless + Red Hat UBI 9 Micro) and
+# the OCI Helm chart to GitHub Container Registry with the built-in GITHUB_TOKEN.
 on:
   push:
     branches: [main]
-    paths: ["cmd/**", "internal/**", "api/**", "go.mod", "go.sum", "Dockerfile", ".github/workflows/images.yml"]
+    paths:
+      - "cmd/**"
+      - "internal/**"
+      - "api/**"
+      - "go.mod"
+      - "go.sum"
+      - "Dockerfile"
+      - "Dockerfile.ubi"
+      - "charts/http-over-kafka/**"
+      - ".github/workflows/images.yml"
   workflow_dispatch:
 
 permissions:
@@ -13,7 +22,29 @@ permissions:
   packages: write
 
 jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      app_version: ${{ steps.ver.outputs.app_version }}
+      publish_release: ${{ steps.ver.outputs.publish_release }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Determine chart version and whether release tag already exists
+        id: ver
+        env:
+          HELM_PASS: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ver=$(awk -F'"' '/^appVersion:/ {print $2}' charts/http-over-kafka/Chart.yaml)
+          echo "app_version=${ver}" >> "$GITHUB_OUTPUT"
+          echo "${HELM_PASS}" | helm registry login ghcr.io --username "${{ github.actor }}" --password-stdin
+          if helm show chart oci://ghcr.io/conduktor/charts/http-over-kafka --version "${ver}" >/dev/null 2>&1; then
+            echo "publish_release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish_release=true" >> "$GITHUB_OUTPUT"
+          fi
+
   image:
+    needs: [meta]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -27,14 +58,68 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v7
+      - name: Compute image tags
+        id: tags
+        run: |
+          base="ghcr.io/conduktor/http-over-kafka/${{ matrix.cmd }}"
+          ver="${{ needs.meta.outputs.app_version }}"
+          {
+            echo "distroless<<EOF"
+            echo "${base}:latest"
+            echo "${base}:${GITHUB_SHA}"
+            if [ "${{ needs.meta.outputs.publish_release }}" = "true" ]; then
+              echo "${base}:${ver}"
+            fi
+            echo "EOF"
+            echo "ubi9<<EOF"
+            echo "${base}:ubi9"
+            echo "${base}:${GITHUB_SHA}-ubi9"
+            if [ "${{ needs.meta.outputs.publish_release }}" = "true" ]; then
+              echo "${base}:${ver}-ubi9"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+      - name: Build and push distroless image
+        uses: docker/build-push-action@v7
         with:
           context: .
+          file: Dockerfile
           build-args: CMD=${{ matrix.cmd }}
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: |
-            ghcr.io/conduktor/http-over-kafka/${{ matrix.cmd }}:latest
-            ghcr.io/conduktor/http-over-kafka/${{ matrix.cmd }}:${{ github.sha }}
+          tags: ${{ steps.tags.outputs.distroless }}
           cache-from: type=gha,scope=${{ matrix.cmd }}
           cache-to: type=gha,mode=max,scope=${{ matrix.cmd }}
+      - name: Build and push Red Hat UBI 9 Micro image (runtime & CLI)
+        if: contains(fromJSON('["gateway","bridge","deriver","audit","hok"]'), matrix.cmd)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile.ubi
+          build-args: |
+            CMD=${{ matrix.cmd }}
+            VERSION=${{ needs.meta.outputs.app_version }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.tags.outputs.ubi9 }}
+          cache-from: type=gha,scope=${{ matrix.cmd }}-ubi9
+          cache-to: type=gha,mode=max,scope=${{ matrix.cmd }}-ubi9
+
+  helm-oci:
+    needs: [meta, image]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Lint and package OCI Helm chart
+        run: |
+          helm lint --strict charts/http-over-kafka
+          helm package charts/http-over-kafka --destination /tmp/charts
+      - name: Push OCI Helm chart to GHCR (new version only)
+        if: needs.meta.outputs.publish_release == 'true'
+        env:
+          HELM_PASS: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "${HELM_PASS}" | helm registry login ghcr.io --username "${{ github.actor }}" --password-stdin
+          for pkg in /tmp/charts/http-over-kafka-*.tgz; do
+            helm push "$pkg" oci://ghcr.io/conduktor/charts
+          done

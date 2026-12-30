@@ -65,6 +65,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return cmdDevtoken(args[1:], stdout, stderr)
 	case "conduktor":
 		return cmdConduktor(args[1:], stdout, stderr)
+	case "strimzi":
+		return cmdStrimzi(args[1:], stdout, stderr)
+	case "gateway-api":
+		return cmdGatewayAPI(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "hok: unknown command %q\n\n", args[0])
 		printUsage(stderr)
@@ -81,8 +85,10 @@ Commands:
   asyncapi   Generate an AsyncAPI 3.0.0 contract from one or more OpenAPI specs
   schemas    Print or register derived event JSON Schemas with a Schema Registry
   keygen     Generate an Ed25519 signing/verification key pair for gateway or bridge
-  devtoken   Mint a local development caller JWT
-  conduktor  Generate Conduktor Self-Service GitOps and Gateway Interceptor manifests
+  devtoken     Mint a local development caller JWT
+  conduktor    Generate Conduktor Self-Service GitOps and Gateway Interceptor manifests
+  strimzi      Generate Strimzi / Red Hat AMQ Streams KafkaTopic and least-privilege KafkaUser CRDs
+  gateway-api  Generate Kubernetes Gateway API HTTPRoute manifests from OpenAPI contracts
 
 Run "hok <command> --help" for command-specific flags.
 `)

@@ -1,0 +1,50 @@
+{{- if .Values.gateway.openshiftRoute.enabled }}
+{{- $fullname := include "http-over-kafka.fullname" . -}}
+{{- $gwName := printf "%s-gateway" (include "http-over-kafka.name" .) -}}
+{{- if .Values.gateway.openshiftRoute.tls.enabled }}
+{{- $term := .Values.gateway.openshiftRoute.tls.termination | default "edge" -}}
+{{- if ne $term "edge" }}
+{{- fail (printf "gateway.openshiftRoute.tls.termination=%q is unsupported because gateway serves plaintext HTTP on :8080; use 'edge'" $term) }}
+{{- end }}
+{{- end }}
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: {{ $fullname }}-gateway
+  labels:
+    {{- include "http-over-kafka.labels" . | nindent 4 }}
+    app.kubernetes.io/name: {{ $gwName }}
+    app.kubernetes.io/component: gateway
+  {{- with .Values.gateway.openshiftRoute.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- if .Values.gateway.openshiftRoute.host }}
+  host: {{ .Values.gateway.openshiftRoute.host | quote }}
+  {{- end }}
+  {{- if .Values.gateway.openshiftRoute.path }}
+  path: {{ .Values.gateway.openshiftRoute.path | quote }}
+  {{- end }}
+  to:
+    kind: Service
+    name: {{ $fullname }}-gateway
+    weight: 100
+  port:
+    targetPort: http
+  {{- if .Values.gateway.openshiftRoute.tls.enabled }}
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: {{ .Values.gateway.openshiftRoute.tls.insecureEdgeTerminationPolicy | default "Redirect" }}
+    {{- if .Values.gateway.openshiftRoute.tls.certificate }}
+    certificate: {{ .Values.gateway.openshiftRoute.tls.certificate | quote }}
+    {{- end }}
+    {{- if .Values.gateway.openshiftRoute.tls.key }}
+    key: {{ .Values.gateway.openshiftRoute.tls.key | quote }}
+    {{- end }}
+    {{- if .Values.gateway.openshiftRoute.tls.caCertificate }}
+    caCertificate: {{ .Values.gateway.openshiftRoute.tls.caCertificate | quote }}
+    {{- end }}
+  {{- end }}
+  wildcardPolicy: None
+{{- end }}

@@ -4,15 +4,42 @@
 {{- $commonLabels := include "http-over-kafka.labels" . -}}
 {{- range $svc := .Values.services }}
 {{- $bridgeCfg := $svc.bridge | default dict }}
+{{- $bridgeEnabled := true }}
+{{- if hasKey $bridgeCfg "enabled" }}
+{{- $bridgeEnabled = $bridgeCfg.enabled }}
+{{- end }}
 {{- $kedaCfg := $bridgeCfg.keda | default dict }}
 {{- $kedaEnabled := $root.Values.bridgeDefaults.keda.enabled }}
 {{- if hasKey $kedaCfg "enabled" }}
 {{- $kedaEnabled = $kedaCfg.enabled }}
 {{- end }}
-{{- if $kedaEnabled }}
-{{- $minReplicas := $kedaCfg.minReplicaCount | default ($root.Values.bridgeDefaults.keda.minReplicaCount | default 2) }}
-{{- $rawMax := int ($kedaCfg.maxReplicaCount | default ($root.Values.bridgeDefaults.keda.maxReplicaCount | default 0)) }}
+{{- if and $bridgeEnabled $kedaEnabled }}
+{{- $rawMax := int $root.Values.bridgeDefaults.keda.maxReplicaCount }}
+{{- if hasKey $kedaCfg "maxReplicaCount" }}
+{{- $rawMax = int $kedaCfg.maxReplicaCount }}
+{{- end }}
 {{- $maxReplicas := ternary $rawMax (int $root.Values.kafka.partitions) (gt $rawMax 0) }}
+{{- $minReplicas := 2 }}
+{{- $explicitMin := false }}
+{{- if hasKey $kedaCfg "minReplicaCount" }}
+{{- $minReplicas = int $kedaCfg.minReplicaCount }}
+{{- $explicitMin = true }}
+{{- else if hasKey $root.Values.bridgeDefaults.keda "minReplicaCount" }}
+{{- $minReplicas = int $root.Values.bridgeDefaults.keda.minReplicaCount }}
+{{- end }}
+{{- if and (not $explicitMin) (gt $minReplicas $maxReplicas) }}
+{{- $minReplicas = $maxReplicas }}
+{{- end }}
+{{- if gt $minReplicas $maxReplicas }}
+{{- fail (printf "services[%s].bridge.keda.minReplicaCount (%d) cannot exceed maxReplicaCount (%d)" $svc.name $minReplicas $maxReplicas) }}
+{{- end }}
+{{- $cooldown := 60 }}
+{{- if hasKey $kedaCfg "cooldownPeriod" }}
+{{- $cooldown = int $kedaCfg.cooldownPeriod }}
+{{- else if hasKey $root.Values.bridgeDefaults.keda "cooldownPeriod" }}
+{{- $cooldown = int $root.Values.bridgeDefaults.keda.cooldownPeriod }}
+{{- end }}
+{{- $polling := int ($kedaCfg.pollingInterval | default ($root.Values.bridgeDefaults.keda.pollingInterval | default 15)) }}
 {{- $lagThreshold := $kedaCfg.lagThreshold | default ($root.Values.bridgeDefaults.keda.lagThreshold | default 50) }}
 {{- $authRef := $kedaCfg.authenticationRef | default $root.Values.bridgeDefaults.keda.authenticationRef }}
 ---
@@ -30,8 +57,8 @@ spec:
     apiVersion: apps/v1
     kind: Deployment
     name: {{ $fullname }}-bridge-{{ $svc.name }}
-  pollingInterval: {{ $kedaCfg.pollingInterval | default ($root.Values.bridgeDefaults.keda.pollingInterval | default 15) }}
-  cooldownPeriod: {{ $kedaCfg.cooldownPeriod | default ($root.Values.bridgeDefaults.keda.cooldownPeriod | default 60) }}
+  pollingInterval: {{ $polling }}
+  cooldownPeriod: {{ $cooldown }}
   minReplicaCount: {{ $minReplicas }}
   maxReplicaCount: {{ $maxReplicas }}
   triggers:

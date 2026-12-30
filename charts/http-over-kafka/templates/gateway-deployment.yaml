@@ -2,6 +2,28 @@
 {{- $fullname := include "http-over-kafka.fullname" . -}}
 {{- $gwName := printf "%s-gateway" (include "http-over-kafka.name" .) -}}
 {{- $isStateful := eq (.Values.gateway.kind | default "StatefulSet") "StatefulSet" -}}
+{{- $gwReplicas := int .Values.gateway.replicas -}}
+{{- if and .Values.gateway.autoscaling.enabled (eq $gwReplicas 0) -}}
+{{- fail "gateway.replicas cannot be 0 when gateway.autoscaling.enabled is true" -}}
+{{- end -}}
+{{- if and .Values.gateway.auth (eq (.Values.gateway.auth.mode | default "jwt") "trusted-header") (not .Values.gateway.auth.trustedHeader) -}}
+{{- fail "gateway.auth.trustedHeader is required when gateway.auth.mode is 'trusted-header'" -}}
+{{- end -}}
+{{- if or $isStateful .Values.gateway.usePodNameAsInstance -}}
+{{- $maxCount := ternary (int (.Values.gateway.autoscaling.maxReplicas | default 10)) $gwReplicas .Values.gateway.autoscaling.enabled -}}
+{{- $maxOrd := max 0 (sub $maxCount 1) -}}
+{{- $worstInst := printf "%s-gateway-%d" $fullname $maxOrd -}}
+{{- if not (regexMatch "^[a-z][a-z0-9-]{0,47}$" $worstInst) -}}
+{{- fail (printf "rendered gateway instance %q violates wire identifier limit ^[a-z][a-z0-9-]{0,47}$; set fullnameOverride to a shorter lowercase name" $worstInst) -}}
+{{- end -}}
+{{- else -}}
+{{- if not (regexMatch "^[a-z][a-z0-9-]{0,47}$" (.Values.gateway.instanceId | default "")) -}}
+{{- fail (printf "gateway.instanceId %q must match ^[a-z][a-z0-9-]{0,47}$" .Values.gateway.instanceId) -}}
+{{- end -}}
+{{- end -}}
+{{- $tlsMounts := include "http-over-kafka.kafkaTLSVolumeMounts" (dict "root" . "clientSecret" .Values.gateway.kafkaClientSecretName) -}}
+{{- $tlsVolumes := include "http-over-kafka.kafkaTLSVolumes" (dict "root" . "clientSecret" .Values.gateway.kafkaClientSecretName) -}}
+{{- $tlsEnv := include "http-over-kafka.kafkaTLSEnv" (dict "root" . "clientSecret" .Values.gateway.kafkaClientSecretName) -}}
 apiVersion: apps/v1
 kind: {{ if $isStateful }}StatefulSet{{ else }}Deployment{{ end }}
 metadata:
@@ -37,19 +59,21 @@ spec:
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/component: gateway
     spec:
+      serviceAccountName: {{ include "http-over-kafka.serviceAccountName" (dict "root" . "component" "gateway") }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
       terminationGracePeriodSeconds: {{ .Values.gateway.terminationGracePeriodSeconds | default 30 }}
       {{- with .Values.image.pullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       securityContext:
-        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+        {{- include "http-over-kafka.podSecurityContext" . | nindent 8 }}
       containers:
         - name: gateway
           image: {{ include "http-over-kafka.image" (dict "root" . "component" "gateway" "override" .Values.gateway.imageRepository) | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           securityContext:
-            {{- toYaml .Values.securityContext | nindent 12 }}
+            {{- include "http-over-kafka.containerSecurityContext" . | nindent 12 }}
           ports:
             - name: http
               containerPort: 8080
@@ -87,6 +111,28 @@ spec:
               value: {{ .Values.gateway.requestTimeout | quote }}
             - name: HOK_COMMAND_TTL
               value: {{ .Values.gateway.commandTTL | quote }}
+            {{- if .Values.gateway.defaultMode }}
+            - name: HOK_DEFAULT_MODE
+              value: {{ .Values.gateway.defaultMode | quote }}
+            {{- end }}
+            {{- if .Values.gateway.passthroughUndeclared }}
+            - name: HOK_PASSTHROUGH_UNDECLARED
+              value: "true"
+            {{- end }}
+            {{- if .Values.gateway.auth }}
+            {{- if .Values.gateway.auth.mode }}
+            - name: HOK_AUTH_MODE
+              value: {{ .Values.gateway.auth.mode | quote }}
+            {{- end }}
+            {{- if .Values.gateway.auth.trustedHeader }}
+            - name: HOK_AUTH_HEADER
+              value: {{ .Values.gateway.auth.trustedHeader | quote }}
+            {{- end }}
+            {{- if .Values.gateway.auth.trustedInstanceHeader }}
+            - name: HOK_AUTH_INSTANCE_HEADER
+              value: {{ .Values.gateway.auth.trustedInstanceHeader | quote }}
+            {{- end }}
+            {{- end }}
             # D10 role isolation: gateway receives ONLY its own private key, peer gateway public keys (for HA async status), and bridge public keys.
             - name: HOK_GATEWAY_SIGNING_KEY
               valueFrom:
@@ -117,6 +163,18 @@ spec:
               value: {{ .Values.gateway.jwt.issuer | quote }}
             - name: HOK_JWT_AUDIENCE
               value: {{ .Values.gateway.jwt.audience | quote }}
+            {{- if .Values.gateway.jwt.jwksUrl }}
+            - name: HOK_JWT_JWKS_URL
+              value: {{ .Values.gateway.jwt.jwksUrl | quote }}
+            {{- end }}
+            {{- if .Values.gateway.jwt.appClaim }}
+            - name: HOK_JWT_APP_CLAIM
+              value: {{ .Values.gateway.jwt.appClaim | quote }}
+            {{- end }}
+            {{- if .Values.gateway.jwt.optionalInstance }}
+            - name: HOK_JWT_OPTIONAL_INSTANCE
+              value: "true"
+            {{- end }}
             {{- if .Values.gateway.jwt.existingSecret }}
             - name: HOK_JWT_KEYS
               valueFrom:
@@ -137,6 +195,9 @@ spec:
             {{- if $specsCM }}
             - name: HOK_SPEC_DIR
               value: /etc/hok/specs
+            {{- end }}
+            {{- if $tlsEnv }}
+            {{- $tlsEnv | nindent 12 }}
             {{- end }}
             {{- with .Values.kafka.extraEnv }}
             {{- toYaml . | nindent 12 }}
@@ -162,17 +223,27 @@ spec:
             periodSeconds: 5
           resources:
             {{- toYaml .Values.gateway.resources | nindent 12 }}
-          {{- if $specsCM }}
+          {{- if or $specsCM $tlsMounts }}
           volumeMounts:
+            {{- if $specsCM }}
             - name: openapi-specs
               mountPath: /etc/hok/specs
               readOnly: true
+            {{- end }}
+            {{- if $tlsMounts }}
+            {{- $tlsMounts | nindent 12 }}
+            {{- end }}
           {{- end }}
-      {{- if $specsCM }}
+      {{- if or $specsCM $tlsVolumes }}
       volumes:
+        {{- if $specsCM }}
         - name: openapi-specs
           configMap:
             name: {{ $specsCM | quote }}
+        {{- end }}
+        {{- if $tlsVolumes }}
+        {{- $tlsVolumes | nindent 8 }}
+        {{- end }}
       {{- end }}
       {{- with .Values.gateway.nodeSelector }}
       nodeSelector:

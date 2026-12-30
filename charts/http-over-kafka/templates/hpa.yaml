@@ -2,6 +2,11 @@
 {{- $fullname := include "http-over-kafka.fullname" . -}}
 {{- $gwName := printf "%s-gateway" (include "http-over-kafka.name" .) -}}
 {{- $isStateful := eq (.Values.gateway.kind | default "StatefulSet") "StatefulSet" -}}
+{{- $minR := int (.Values.gateway.autoscaling.minReplicas | default 2) -}}
+{{- $maxR := int (.Values.gateway.autoscaling.maxReplicas | default 10) -}}
+{{- if gt $minR $maxR -}}
+{{- fail (printf "gateway.autoscaling.minReplicas (%d) cannot exceed maxReplicas (%d)" $minR $maxR) -}}
+{{- end -}}
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
@@ -15,8 +20,8 @@ spec:
     apiVersion: apps/v1
     kind: {{ if $isStateful }}StatefulSet{{ else }}Deployment{{ end }}
     name: {{ $fullname }}-gateway
-  minReplicas: {{ .Values.gateway.autoscaling.minReplicas | default 2 }}
-  maxReplicas: {{ .Values.gateway.autoscaling.maxReplicas | default 10 }}
+  minReplicas: {{ $minR }}
+  maxReplicas: {{ $maxR }}
   metrics:
     {{- if .Values.gateway.autoscaling.targetCPUUtilizationPercentage }}
     - type: Resource

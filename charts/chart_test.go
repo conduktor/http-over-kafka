@@ -19,10 +19,15 @@ func TestHelmChartStructure(t *testing.T) {
 	requiredFiles := []string{
 		"Chart.yaml",
 		"values.yaml",
+		"values.schema.json",
 		"README.md",
 		"templates/_helpers.tpl",
+		"templates/serviceaccount.yaml",
 		"templates/gateway-deployment.yaml",
 		"templates/gateway-service.yaml",
+		"templates/httproute.yaml",
+		"templates/ingress.yaml",
+		"templates/route.yaml",
 		"templates/bridges.yaml",
 		"templates/audit-deployment.yaml",
 		"templates/specs-configmap.yaml",
@@ -69,7 +74,7 @@ func TestHelmChartStructure(t *testing.T) {
 	if err := yaml.Unmarshal(rawValues, &values); err != nil {
 		t.Fatalf("values.yaml invalid YAML: %v", err)
 	}
-	for _, key := range []string{"image", "logging", "specWatchInterval", "kafka", "identity", "gateway", "services", "audit", "serviceMonitor", "networkPolicy"} {
+	for _, key := range []string{"image", "openshift", "serviceAccount", "logging", "specWatchInterval", "kafka", "identity", "gateway", "services", "audit", "serviceMonitor", "networkPolicy"} {
 		if _, ok := values[key]; !ok {
 			t.Errorf("values.yaml missing top-level section %q", key)
 		}
@@ -88,11 +93,16 @@ type k8sDoc struct {
 		MaxReplicas int    `yaml:"maxReplicaCount"`
 		Template    struct {
 			Spec struct {
-				Containers []struct {
-					Name           string         `yaml:"name"`
-					LivenessProbe  map[string]any `yaml:"livenessProbe"`
-					ReadinessProbe map[string]any `yaml:"readinessProbe"`
-					Env            []struct {
+				ServiceAccountName           string         `yaml:"serviceAccountName"`
+				AutomountServiceAccountToken *bool          `yaml:"automountServiceAccountToken"`
+				SecurityContext              map[string]any `yaml:"securityContext"`
+				Containers                   []struct {
+					Name            string         `yaml:"name"`
+					Image           string         `yaml:"image"`
+					SecurityContext map[string]any `yaml:"securityContext"`
+					LivenessProbe   map[string]any `yaml:"livenessProbe"`
+					ReadinessProbe  map[string]any `yaml:"readinessProbe"`
+					Env             []struct {
 						Name      string         `yaml:"name"`
 						Value     string         `yaml:"value"`
 						ValueFrom map[string]any `yaml:"valueFrom"`
@@ -151,6 +161,10 @@ func TestHelmLintAndCloudNativeMultiInstanceRendering(t *testing.T) {
 	docs := decodeDocs(t, rendered)
 
 	wantResources := []string{
+		"ServiceAccount/hok-prod-http-over-kafka-gateway",
+		"ServiceAccount/hok-prod-http-over-kafka-bridge",
+		"ServiceAccount/hok-prod-http-over-kafka-deriver",
+		"ServiceAccount/hok-prod-http-over-kafka-audit",
 		"ConfigMap/hok-prod-http-over-kafka-specs",
 		"Service/hok-prod-http-over-kafka-gateway",
 		"Service/hok-prod-http-over-kafka-gateway-headless",
@@ -204,6 +218,14 @@ func TestHelmLintAndCloudNativeMultiInstanceRendering(t *testing.T) {
 	}
 	if gw.Spec.ServiceName != "hok-prod-http-over-kafka-gateway-headless" {
 		t.Errorf("gateway StatefulSet serviceName = %q", gw.Spec.ServiceName)
+	}
+	if got := gw.Spec.Template.Spec.Containers[0].Image; got != "ghcr.io/conduktor/http-over-kafka/gateway:0.3.0" {
+		t.Errorf("gateway default image = %q, want ghcr.io/conduktor/http-over-kafka/gateway:0.3.0", got)
+	}
+	if gw.Spec.Template.Spec.ServiceAccountName != "hok-prod-http-over-kafka-gateway" ||
+		gw.Spec.Template.Spec.AutomountServiceAccountToken == nil ||
+		*gw.Spec.Template.Spec.AutomountServiceAccountToken {
+		t.Errorf("gateway ServiceAccount isolation/automount mismatch: %+v", gw.Spec.Template.Spec)
 	}
 	br := docs["Deployment/hok-prod-http-over-kafka-bridge-orders"]
 	if br.Spec.Replicas == nil || *br.Spec.Replicas != 2 {
@@ -278,6 +300,7 @@ services:
     upstream: "http://payments:8082"
     bridge:
       stateClaimName: hok-payments-pvc
+      allowSharedStateClaim: true
     deriver:
       enabled: false
 `), 0o600); err != nil {
@@ -315,6 +338,215 @@ services:
 		!bytes.Contains(renderedScale, []byte("sizeLimit: \"2Gi\"")) ||
 		!bytes.Contains(renderedScale, []byte("claimName: \"hok-payments-pvc\"")) {
 		t.Errorf("expected HOK_STATE_DIR and bridge-state volume mount in:\n%s", renderedScale)
+	}
+}
+
+func TestHelmOpenShiftRestrictedV2AndRoutingAndSchemaValidation(t *testing.T) {
+	helmBin, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm binary not installed; skipping OpenShift and schema validation tests")
+	}
+
+	// 1. OpenShift restricted-v2 profile + OpenShift Route + Gateway API HTTPRoute + Ingress + Sidecar bridge disable + per-role mTLS Secrets.
+	longSA := strings.Repeat("s", 63)
+	ocpVals := filepath.Join(t.TempDir(), "openshift-values.yaml")
+	if err := os.WriteFile(ocpVals, []byte(`
+openshift:
+  enabled: true
+serviceAccount:
+  create: true
+  perComponent: true
+  name: `+longSA+`
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  runAsUser: 1234
+  runAsGroup: 1234
+  capabilities:
+    drop: [ALL]
+kafka:
+  partitions: 1
+  tls:
+    enabled: true
+    caSecretName: amq-cluster-ca
+audit:
+  enabled: true
+  kafkaClientSecretName: hok-audit
+gateway:
+  defaultMode: observe
+  kafkaClientSecretName: hok-gateway
+  pdb:
+    enabled: true
+    maxUnavailable: 0
+  auth:
+    mode: trusted-header
+    trustedHeader: X-Forwarded-User
+  httpRoute:
+    enabled: true
+    parentRefs:
+      - name: openshift-default
+        namespace: openshift-ingress
+    hostnames:
+      - orders.apps.ocp.example.com
+  ingress:
+    enabled: true
+    className: nginx
+  openshiftRoute:
+    enabled: true
+    host: orders.apps.ocp.example.com
+    tls:
+      enabled: true
+      termination: edge
+      insecureEdgeTerminationPolicy: Redirect
+bridgeDefaults:
+  keda:
+    enabled: true
+    cooldownPeriod: 0
+serviceMonitor:
+  enabled: true
+  namespace: openshift-user-workload-monitoring
+networkPolicy:
+  enabled: true
+services:
+  - name: orders
+    upstream: "http://orders:8081"
+    bridge:
+      enabled: true
+      kafkaClientSecretName: hok-bridge-orders
+    deriver:
+      enabled: true
+      kafkaClientSecretName: hok-deriver-orders
+  - name: payments
+    upstream: ""
+    # Serverless / sidecar bridge runs outside central release; disable central bridge Deployment/PDB/KEDA.
+    bridge:
+      enabled: false
+    deriver:
+      enabled: true
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	renderedOCP, err := exec.Command(helmBin, "template", "hok-ocp", chartDir, "--namespace", "hok-ns", "-f", ocpVals).CombinedOutput()
+	if err != nil {
+		t.Fatalf("helm template for OpenShift failed: %v\n%s", err, renderedOCP)
+	}
+	docs := decodeDocs(t, renderedOCP)
+
+	for _, want := range []string{
+		"Route/hok-ocp-http-over-kafka-gateway",
+		"HTTPRoute/hok-ocp-http-over-kafka-gateway",
+		"Ingress/hok-ocp-http-over-kafka-gateway",
+		"Deployment/hok-ocp-http-over-kafka-bridge-orders",
+		"ScaledObject/hok-ocp-http-over-kafka-bridge-orders",
+		"Deployment/hok-ocp-http-over-kafka-deriver-orders",
+		"Deployment/hok-ocp-http-over-kafka-deriver-payments",
+	} {
+		if _, ok := docs[want]; !ok {
+			t.Errorf("OpenShift/routing render missing %s (have: %v)", want, keysOf(docs))
+		}
+	}
+	if _, exists := docs["Deployment/hok-ocp-http-over-kafka-bridge-payments"]; exists {
+		t.Errorf("central bridge-payments Deployment should be omitted when bridge.enabled=false (sidecar mode)")
+	}
+	if _, exists := docs["PodDisruptionBudget/hok-ocp-http-over-kafka-bridge-payments"]; exists {
+		t.Errorf("central bridge-payments PDB should be omitted when bridge.enabled=false")
+	}
+	if _, exists := docs["ScaledObject/hok-ocp-http-over-kafka-bridge-payments"]; exists {
+		t.Errorf("central bridge-payments KEDA ScaledObject should be omitted when bridge.enabled=false")
+	}
+
+	// Verify 63-char serviceAccount.name produced 4 distinct non-colliding ServiceAccounts.
+	saCount := 0
+	for k := range docs {
+		if strings.HasPrefix(k, "ServiceAccount/") {
+			saCount++
+		}
+	}
+	if saCount != 4 {
+		t.Errorf("expected 4 distinct ServiceAccounts for 63-char base name, got %d (%s)", saCount, keysOf(docs))
+	}
+
+	// Verify H1 (empty upstream renders "payments="), H2 (per-role Kafka TLS mounts), H10 (HOK_DEFAULT_MODE propagated),
+	// zero-value preservation (maxUnavailable: 0, cooldownPeriod: 0), 1-partition KEDA min clamping, and ServiceMonitor namespaceSelector.
+	if !bytes.Contains(renderedOCP, []byte(`value: "orders=http://orders:8081,payments="`)) {
+		t.Errorf("expected HOK_SERVICES with trailing 'payments=' in:\n%s", renderedOCP)
+	}
+	for _, secretName := range []string{"amq-cluster-ca", "hok-gateway", "hok-bridge-orders", "hok-deriver-orders", "hok-audit"} {
+		if !bytes.Contains(renderedOCP, []byte(`secretName: "`+secretName+`"`)) {
+			t.Errorf("missing expected Kafka TLS Secret mount %q", secretName)
+		}
+	}
+	if bytes.Count(renderedOCP, []byte("name: HOK_DEFAULT_MODE")) != 4 {
+		t.Errorf("expected HOK_DEFAULT_MODE propagated to gateway + bridge-orders + 2 derivers, got %d occurrences",
+			bytes.Count(renderedOCP, []byte("name: HOK_DEFAULT_MODE")))
+	}
+	if bytes.Count(renderedOCP, []byte("name: HOK_KAFKA_TLS_CERT_FILE")) != 4 {
+		t.Errorf("expected HOK_KAFKA_TLS_CERT_FILE on gateway + bridge-orders + deriver-orders + audit, got %d",
+			bytes.Count(renderedOCP, []byte("name: HOK_KAFKA_TLS_CERT_FILE")))
+	}
+	if !bytes.Contains(renderedOCP, []byte("maxUnavailable: 0")) || !bytes.Contains(renderedOCP, []byte("cooldownPeriod: 0")) {
+		t.Errorf("explicit 0 values lost in PDB or KEDA")
+	}
+	if !bytes.Contains(renderedOCP, []byte("defaultBackend:")) {
+		t.Errorf("expected empty-hosts Ingress to emit defaultBackend")
+	}
+	if !bytes.Contains(renderedOCP, []byte("hok.conduktor.io/service-role: traffic")) || !bytes.Contains(renderedOCP, []byte(`- "hok-ns"`)) {
+		t.Errorf("expected ServiceMonitor service-role: traffic and namespaceSelector hok-ns")
+	}
+
+	// Verify OpenShift restricted-v2 compliance across every workload PodSpec AND Container securityContext:
+	// no runAsUser, no runAsGroup, no fsGroup, while runAsNonRoot=true remains enforced.
+	for _, workload := range []string{
+		"StatefulSet/hok-ocp-http-over-kafka-gateway",
+		"Deployment/hok-ocp-http-over-kafka-bridge-orders",
+		"Deployment/hok-ocp-http-over-kafka-deriver-orders",
+		"Deployment/hok-ocp-http-over-kafka-deriver-payments",
+		"Deployment/hok-ocp-http-over-kafka-audit",
+	} {
+		psc := docs[workload].Spec.Template.Spec.SecurityContext
+		for _, forbidden := range []string{"runAsUser", "runAsGroup", "fsGroup"} {
+			if _, present := psc[forbidden]; present {
+				t.Errorf("%s podSecurityContext sets %s under openshift.enabled=true: %+v", workload, forbidden, psc)
+			}
+		}
+		if runNonRoot, _ := psc["runAsNonRoot"].(bool); !runNonRoot {
+			t.Errorf("%s podSecurityContext must keep runAsNonRoot=true under openshift.enabled=true: %+v", workload, psc)
+		}
+		csc := docs[workload].Spec.Template.Spec.Containers[0].SecurityContext
+		for _, forbidden := range []string{"runAsUser", "runAsGroup"} {
+			if _, present := csc[forbidden]; present {
+				t.Errorf("%s container securityContext leaked %s under openshift.enabled=true: %+v", workload, forbidden, csc)
+			}
+		}
+	}
+
+	// Verify bridge-first bootstrap (gateway.replicas=0) renders cleanly and omits gateway PDB.
+	renderedZeroGW, err := exec.Command(helmBin, "template", "hok-boot", chartDir, "--set", "gateway.replicas=0").CombinedOutput()
+	if err != nil {
+		t.Fatalf("gateway.replicas=0 failed: %v\n%s", err, renderedZeroGW)
+	}
+	bootDocs := decodeDocs(t, renderedZeroGW)
+	if _, hasGWPDB := bootDocs["PodDisruptionBudget/hok-boot-http-over-kafka-gateway"]; hasGWPDB {
+		t.Errorf("gateway PDB should be omitted when gateway.replicas=0")
+	}
+
+	// 2. Schema and template fail-fast checks must reject invalid values.
+	for _, badOverride := range []string{
+		"gateway.kind=DaemonSet",
+		"kafka.partitions=0",
+		"gateway.auth.mode=kerberos",
+		"gateway.auth.mode=trusted-header",
+		"gateway.openshiftRoute.enabled=true,gateway.openshiftRoute.tls.termination=passthrough",
+		"gateway.autoscaling.enabled=true,gateway.autoscaling.minReplicas=9,gateway.autoscaling.maxReplicas=2",
+		"services[0].name=9invalid",
+		"services[0].name=orders,services[0].upstream=,services[0].bridge.enabled=true",
+		"services[0].name=orders,services[0].upstream=http://orders:8081,services[0].bridge.stateDir=/state,services[0].bridge.stateClaimName=pvc1",
+		"kafka.extraEnv[0]=broken",
+	} {
+		if out, err := exec.Command(helmBin, "template", "hok-bad", chartDir, "--set", badOverride).CombinedOutput(); err == nil {
+			t.Errorf("expected chart to reject %s, but helm template succeeded:\n%s", badOverride, out)
+		}
 	}
 }
 

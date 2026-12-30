@@ -37,7 +37,7 @@
       <a href="#chaos">Chaos Proofs</a>
       <a href="#performance">Footprint &amp; Speed</a>
       <a href="#determinism">Determinism</a>
-      <a href="#kubernetes">Kubernetes HA</a>
+      <a href="#kubernetes">K8s &amp; OpenShift</a>
     </div>
 
     <div class="nav-actions">
@@ -79,7 +79,7 @@
           <span class="btn-icon" aria-hidden="true"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M8 3v10m0 0 4-4m-4 4-4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
         </a>
         <a class="btn btn-ghost" href="#kubernetes">
-          <span>Multi-instance Kubernetes HA</span>
+          <span>Kubernetes &amp; OpenShift HA</span>
           <span class="btn-icon" aria-hidden="true"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M8 3v10m0 0 4-4m-4 4-4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
         </a>
         <a class="btn btn-ghost" href="https://github.com/conduktor/http-over-kafka/blob/main/docs/SPEC.md">
@@ -278,7 +278,7 @@ Retry 6 hours later (same Idempotency-Key + SHA-256 fingerprint):
                 <pre><code>✔ Command &amp; state partition counts match layout genesis
 ✔ Kafka TopicID (UUID) matches signed #genesis record
 ✔ State topic enforces cleanup.policy=compact (never delete)
-✔ RF &gt;= 3 &amp; min.insync.replicas &gt;= 2 when HOK_REQUIRE_DURABLE_KAFKA=true
+✔ RF &gt;= 2 &amp; min.insync.replicas &gt;= 2 enforced automatically on multi-broker clusters
 ✔ Every state record &amp; tombstone verifies under RoleBridge Ed25519
   over canonical (topic || 0x00 || partition || 0x00 || key || 0x00 || value)</code></pre>
               </div>
@@ -375,7 +375,7 @@ Retry 6 hours later (same Idempotency-Key + SHA-256 fingerprint):
           <ul class="mode-points">
             <li><strong>Standard credentials:</strong> <code>Authorization</code>, <code>Proxy-Authorization</code>, <code>Cookie</code>, and <code>X-Api-Key</code>.</li>
             <li><strong>Every declared OpenAPI scheme:</strong> All <code>apiKey</code> headers, query parameters, and cookies before command or observation serialization.</li>
-            <li><strong>Provider-side re-injection:</strong> Upstream credentials (<code>HOK_UPSTREAM_CREDENTIALS</code>) exist only inside isolated Bridge Secrets in the private VPC.</li>
+            <li><strong>Provider-side re-injection:</strong> Upstream credentials (<code>HOK_UPSTREAM_CREDENTIALS</code>) are injected only on outbound HTTP hops (by Bridge for <code>sync</code>/<code>async</code> and Gateway for passthrough/<code>observe</code>) — never written to Kafka.</li>
           </ul>
         </article>
 
@@ -614,13 +614,13 @@ Retry 6 hours later (same Idempotency-Key + SHA-256 fingerprint):
     </div>
   </section>
 
-  <!-- 6. CLOUD-NATIVE MULTI-INSTANCE KUBERNETES HA -->
+  <!-- 6. CLOUD-NATIVE MULTI-INSTANCE KUBERNETES & RED HAT OPENSHIFT HA -->
   <section class="band band-sky" id="kubernetes">
     <div class="wrap">
       <div class="section-head reveal">
-        <span class="tag tag-sky">Cloud-Native Production Topology · Helm Chart v0.2</span>
-        <h2>Built for multi-instance Kubernetes clusters from day one.</h2>
-        <p>Production proxies never run as a single pod. The official Helm chart deploys horizontally scalable Gateways and Bridges with deterministic reply routing, Kafka-lag autoscaling, zero-downtime live contract &amp; certificate hot-reload, and strict least-privilege security contexts.</p>
+        <span class="tag tag-sky">Kubernetes &amp; Red Hat OpenShift · OCI Helm Chart v0.3</span>
+        <h2>First-class on Kubernetes, OpenShift, Strimzi &amp; Service Mesh.</h2>
+        <p>Built for multi-instance production clusters — including locked-down Red Hat OpenShift 4.x (<code>restricted-v2</code> SCC without <code>anyuid</code>, UBI&nbsp;9 Micro images, Go native <strong>FIPS&nbsp;140-3</strong>), Red Hat AMQ Streams / Strimzi GitOps, and Kubernetes Gateway API. Read the full <a href="https://github.com/conduktor/http-over-kafka/blob/main/docs/KUBERNETES_OPENSHIFT.md">Kubernetes &amp; OpenShift Deployment Guide</a>.</p>
       </div>
 
       <figure class="bezel mp-bezel reveal" aria-label="Multi-instance Kubernetes HA topology diagram showing StatefulSet Gateways with Pod-scoped reply topics, Apache Kafka RF=3 cluster, KEDA-autoscaled Bridge consumer group with local SSD state, Deriver with transactional zombie fencing, and live ConfigMap / cert-manager hot-reload.">
@@ -716,9 +716,9 @@ Retry 6 hours later (same Idempotency-Key + SHA-256 fingerprint):
         </article>
 
         <article class="mp-card">
-          <span class="mpill mpill-sky">Hardened Pod Security</span>
-          <h3>Non-root, read-only FS, locked ingress</h3>
-          <p>All 4 images run as UID <code>65532</code> on <code>distroless/static:nonroot</code> with <code>readOnlyRootFilesystem: true</code>, <code>ALL</code> Linux capabilities dropped, <code>RuntimeDefault</code> seccomp, <code>PodDisruptionBudget</code>, <code>PodMonitor</code>, and optional <code>NetworkPolicy</code>.</p>
+          <span class="mpill mpill-sky">OpenShift restricted-v2 &amp; FIPS</span>
+          <h3>Zero <code>anyuid</code>, UBI&nbsp;9 &amp; GitOps CRDs</h3>
+          <p>Runs natively under OpenShift <code>restricted-v2</code> arbitrary UIDs (<code>GID=0</code>) on <code>distroless</code> or <strong>Red Hat UBI&nbsp;9 Micro</strong> with <code>GODEBUG=fips140=on</code>, OpenShift Console visual schema (<code>values.schema.json</code>), <code>hok strimzi</code> AMQ Streams CRDs, and <code>hok gateway-api</code> <code>HTTPRoute</code>s.</p>
         </article>
       </div>
 
@@ -727,20 +727,26 @@ Retry 6 hours later (same Idempotency-Key + SHA-256 fingerprint):
           <div class="term-cmd">
             <div class="term-bar">
               <span class="term-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-              <span class="term-label">Deploy multi-instance HA chart &amp; run full verification suite</span>
+              <span class="term-label">Generate Strimzi / Gateway API GitOps &amp; deploy OCI Helm chart (K8s or OpenShift)</span>
               <button class="copy" type="button">Copy</button>
             </div>
-            <pre><code>helm upgrade --install hok ./charts/http-over-kafka \
-  --namespace hok --create-namespace \
-  --set kafka.brokers="kafka-0.kafka:9092,kafka-1.kafka:9092,kafka-2.kafka:9092" \
+            <pre><code># 1. Generate Strimzi / Red Hat AMQ Streams KafkaTopics + least-privilege KafkaUsers &amp; Gateway API HTTPRoutes
+hok strimzi -cluster amq-prod -namespace kafka -strict-observe-acl orders.openapi.yaml -out strimzi.yaml
+hok gateway-api -namespace hok -parent openshift-default -hostnames orders.apps.ocp.example.com \
+  -direct-reads -upstream-service orders:8081 orders.openapi.yaml -out httproute.yaml
+
+# 2. Deploy multi-instance HA OCI chart (add --set openshift.enabled=true --set image.tag=0.3.0-ubi9 on OpenShift)
+helm upgrade --install hok oci://ghcr.io/conduktor/charts/http-over-kafka \
+  --version 0.3.0 --namespace hok --create-namespace \
+  --set fullnameOverride=hok \
+  --set kafka.brokers="amq-prod-kafka-bootstrap.kafka.svc:9093" \
+  --set identity.trustedKeys.existingSecret="hok-trusted-keys" \
+  --set gateway.jwt.jwksUrl="https://idp.example.com/.well-known/jwks.json" \
   --set gateway.replicas=3 \
   --set bridgeDefaults.keda.enabled=true \
   --set bridgeDefaults.stateDir=/var/lib/hok/state \
   --set serviceMonitor.enabled=true \
-  --set networkPolicy.enabled=true
-
-# Reproduce the entire 33-linter gate, reproducible build check, and -race integration suite locally:
-make check</code></pre>
+  --set networkPolicy.enabled=true</code></pre>
           </div>
         </div>
       </div>

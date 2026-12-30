@@ -2,8 +2,12 @@
 {{- $fullname := include "http-over-kafka.fullname" . -}}
 {{- $chartName := include "http-over-kafka.name" . -}}
 {{- $commonLabels := include "http-over-kafka.labels" . -}}
-{{- $gwReplicas := int (.Values.gateway.replicas | default 2) -}}
+{{- $gwReplicas := int .Values.gateway.replicas -}}
 {{- if and .Values.gateway.pdb.enabled (or .Values.gateway.autoscaling.enabled (gt $gwReplicas 1)) }}
+{{- $gwMaxUnavail := 1 }}
+{{- if hasKey .Values.gateway.pdb "maxUnavailable" }}
+{{- $gwMaxUnavail = .Values.gateway.pdb.maxUnavailable }}
+{{- end }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -13,7 +17,7 @@ metadata:
     app.kubernetes.io/name: {{ $chartName }}-gateway
     app.kubernetes.io/component: gateway
 spec:
-  maxUnavailable: {{ .Values.gateway.pdb.maxUnavailable | default 1 }}
+  maxUnavailable: {{ $gwMaxUnavail }}
   selector:
     matchLabels:
       app.kubernetes.io/name: {{ $chartName }}-gateway
@@ -22,6 +26,10 @@ spec:
 {{- end }}
 {{- range $svc := .Values.services }}
 {{- $bridgeCfg := $svc.bridge | default dict }}
+{{- $bridgeEnabled := true }}
+{{- if hasKey $bridgeCfg "enabled" }}
+{{- $bridgeEnabled = $bridgeCfg.enabled }}
+{{- end }}
 {{- $pdbCfg := $bridgeCfg.pdb | default dict }}
 {{- $pdbEnabled := $root.Values.bridgeDefaults.pdb.enabled }}
 {{- if hasKey $pdbCfg "enabled" }}
@@ -33,7 +41,13 @@ spec:
 {{- $kedaEnabled = $kedaCfg.enabled }}
 {{- end }}
 {{- $brReplicas := int ($bridgeCfg.replicas | default 2) }}
-{{- if and $pdbEnabled (or $kedaEnabled (gt $brReplicas 1)) }}
+{{- if and $bridgeEnabled $pdbEnabled (or $kedaEnabled (gt $brReplicas 1)) }}
+{{- $brMaxUnavail := 1 }}
+{{- if hasKey $pdbCfg "maxUnavailable" }}
+{{- $brMaxUnavail = $pdbCfg.maxUnavailable }}
+{{- else if hasKey $root.Values.bridgeDefaults.pdb "maxUnavailable" }}
+{{- $brMaxUnavail = $root.Values.bridgeDefaults.pdb.maxUnavailable }}
+{{- end }}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
@@ -45,7 +59,7 @@ metadata:
     app.kubernetes.io/component: bridge
     hok.conduktor.io/service: {{ $svc.name | quote }}
 spec:
-  maxUnavailable: {{ $pdbCfg.maxUnavailable | default ($root.Values.bridgeDefaults.pdb.maxUnavailable | default 1) }}
+  maxUnavailable: {{ $brMaxUnavail }}
   selector:
     matchLabels:
       app.kubernetes.io/name: {{ $chartName }}-bridge

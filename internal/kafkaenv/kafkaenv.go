@@ -122,10 +122,33 @@ func EventTopic(name string, partitions int32) Topic {
 }
 
 // EnsureTopics creates missing topics and leaves existing ones untouched. It
-// does not reconcile partition counts or configs of existing topics.
+// checks ListTopics first so least-privilege Kafka principals on pre-provisioned
+// GitOps clusters (e.g. Strimzi / Red Hat AMQ Streams / Conduktor without
+// CreateTopics ACLs) do not fail with TopicAuthorizationFailed on boot.
 func EnsureTopics(ctx context.Context, adm *kadm.Client, topics ...Topic) error {
+	if len(topics) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(topics))
+	for _, t := range topics {
+		names = append(names, t.Name)
+	}
+	existing, err := adm.ListTopics(ctx, names...)
+	if err != nil {
+		return fmt.Errorf("describe topics: %w", err)
+	}
+
 	var errs []error
 	for _, t := range topics {
+		if d, ok := existing[t.Name]; ok {
+			if d.Err == nil {
+				continue
+			}
+			if !errors.Is(d.Err, kerr.UnknownTopicOrPartition) {
+				errs = append(errs, fmt.Errorf("describe topic %s: %w", t.Name, d.Err))
+				continue
+			}
+		}
 		// kadm.CreateTopic returns the per-topic error as err too.
 		_, err := adm.CreateTopic(ctx, t.Partitions, cmp.Or(t.ReplicationFactor, -1), t.Configs, t.Name)
 		if err != nil && !errors.Is(err, kerr.TopicAlreadyExists) {

@@ -21,20 +21,24 @@ spec:
   ingress:
     - ports:
         - protocol: TCP
-          port: 8080
-      {{- if .Values.networkPolicy.ingressNamespaceSelector }}
+          port: http
       from:
         - namespaceSelector:
+            {{- if .Values.networkPolicy.ingressNamespaceSelector }}
             {{- toYaml .Values.networkPolicy.ingressNamespaceSelector | nindent 12 }}
-      {{- end }}
+            {{- else }}
+            {}
+            {{- end }}
     - ports:
         - protocol: TCP
-          port: {{ .Values.gateway.service.adminPort | default 9080 }}
-      {{- if .Values.networkPolicy.metricsNamespaceSelector }}
+          port: admin
       from:
         - namespaceSelector:
+            {{- if .Values.networkPolicy.metricsNamespaceSelector }}
             {{- toYaml .Values.networkPolicy.metricsNamespaceSelector | nindent 12 }}
-      {{- end }}
+            {{- else }}
+            {}
+            {{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -59,10 +63,12 @@ spec:
   ingress:
     - ports:
         - protocol: TCP
-          port: {{ .Values.bridgeDefaults.adminPort | default 9080 }}
-      {{- if .Values.networkPolicy.metricsNamespaceSelector }}
+          port: admin
       from:
         - namespaceSelector:
+            {{- if .Values.networkPolicy.metricsNamespaceSelector }}
             {{- toYaml .Values.networkPolicy.metricsNamespaceSelector | nindent 12 }}
-      {{- end }}
+            {{- else }}
+            {}
+            {{- end }}
 {{- end }}

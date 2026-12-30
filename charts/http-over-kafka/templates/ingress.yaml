@@ -1,0 +1,50 @@
+{{- if .Values.gateway.ingress.enabled }}
+{{- $fullname := include "http-over-kafka.fullname" . -}}
+{{- $gwName := printf "%s-gateway" (include "http-over-kafka.name" .) -}}
+{{- $svcPort := .Values.gateway.service.port -}}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ $fullname }}-gateway
+  labels:
+    {{- include "http-over-kafka.labels" . | nindent 4 }}
+    app.kubernetes.io/name: {{ $gwName }}
+    app.kubernetes.io/component: gateway
+  {{- with .Values.gateway.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- if .Values.gateway.ingress.className }}
+  ingressClassName: {{ .Values.gateway.ingress.className | quote }}
+  {{- end }}
+  {{- with .Values.gateway.ingress.tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- if .Values.gateway.ingress.hosts }}
+  rules:
+    {{- range .Values.gateway.ingress.hosts }}
+    - {{- if .host }}
+      host: {{ .host | quote }}
+      {{- end }}
+      http:
+        paths:
+          {{- range (.paths | default (list (dict "path" "/" "pathType" "Prefix"))) }}
+          - path: {{ .path | default "/" }}
+            pathType: {{ .pathType | default "Prefix" }}
+            backend:
+              service:
+                name: {{ $fullname }}-gateway
+                port:
+                  number: {{ $svcPort }}
+          {{- end }}
+    {{- end }}
+  {{- else }}
+  defaultBackend:
+    service:
+      name: {{ $fullname }}-gateway
+      port:
+        number: {{ $svcPort }}
+  {{- end }}
+{{- end }}

@@ -1,5 +1,8 @@
 {{- if .Values.audit.enabled }}
 {{- $adminPort := .Values.audit.adminPort | default 9080 -}}
+{{- $audTLSMounts := include "http-over-kafka.kafkaTLSVolumeMounts" (dict "root" . "clientSecret" .Values.audit.kafkaClientSecretName) -}}
+{{- $audTLSVolumes := include "http-over-kafka.kafkaTLSVolumes" (dict "root" . "clientSecret" .Values.audit.kafkaClientSecretName) -}}
+{{- $audTLSEnv := include "http-over-kafka.kafkaTLSEnv" (dict "root" . "clientSecret" .Values.audit.kafkaClientSecretName) -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -27,19 +30,21 @@ spec:
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/component: audit
     spec:
+      serviceAccountName: {{ include "http-over-kafka.serviceAccountName" (dict "root" . "component" "audit") }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
       terminationGracePeriodSeconds: {{ .Values.audit.terminationGracePeriodSeconds | default 20 }}
       {{- with .Values.image.pullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       securityContext:
-        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+        {{- include "http-over-kafka.podSecurityContext" . | nindent 8 }}
       containers:
         - name: audit
           image: {{ include "http-over-kafka.image" (dict "root" . "component" "audit" "override" .Values.audit.imageRepository) | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           securityContext:
-            {{- toYaml .Values.securityContext | nindent 12 }}
+            {{- include "http-over-kafka.containerSecurityContext" . | nindent 12 }}
           ports:
             - name: admin
               containerPort: {{ $adminPort }}
@@ -73,6 +78,9 @@ spec:
             - name: HOK_TRUSTED_BRIDGE_KEYS
               value: {{ .Values.identity.trustedKeys.bridgePublicKeys | quote }}
             {{- end }}
+            {{- if $audTLSEnv }}
+            {{- $audTLSEnv | nindent 12 }}
+            {{- end }}
             {{- with .Values.kafka.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -97,6 +105,14 @@ spec:
             periodSeconds: 5
           resources:
             {{- toYaml .Values.audit.resources | nindent 12 }}
+          {{- if $audTLSMounts }}
+          volumeMounts:
+            {{- $audTLSMounts | nindent 12 }}
+          {{- end }}
+      {{- if $audTLSVolumes }}
+      volumes:
+        {{- $audTLSVolumes | nindent 8 }}
+      {{- end }}
       {{- with .Values.audit.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
