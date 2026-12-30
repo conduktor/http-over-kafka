@@ -261,7 +261,7 @@ Phase 2 — Atomic outcome commit (Kafka TX 2):
         </div>
 
         <p>
-          For platform teams running <strong>Kubernetes</strong> and <strong>Red Hat OpenShift 4.x</strong>, the <code>0.4.0</code> OCI Helm chart (<code>oci://ghcr.io/conduktor/charts/http-over-kafka</code>) runs multi-replica <code>StatefulSet</code> Gateways, KEDA lag-autoscaled Bridges, Red Hat <strong>UBI&nbsp;9 Micro</strong> images under <code>restricted-v2</code> arbitrary UIDs (zero <code>anyuid</code> exceptions) with native Go <strong>FIPS&nbsp;140-3</strong> (<code>GODEBUG=fips140=on</code>), <code>hok strimzi</code> CRDs for Red Hat AMQ Streams, <code>hok httproute</code> for Gateway API service meshes, and an optional self-service <strong><code>BridgedService</code> Kubernetes Operator</strong> with live zero-restart Gateway route onboarding.
+          For platform teams running <strong>Kubernetes</strong> and <strong>Red Hat OpenShift 4.x</strong>, the <code>0.5.0</code> OCI Helm chart (<code>oci://ghcr.io/conduktor/charts/http-over-kafka</code>) runs multi-replica <code>StatefulSet</code> Gateways, KEDA lag-autoscaled Bridges, Red Hat <strong>UBI&nbsp;9 Micro</strong> images under <code>restricted-v2</code> arbitrary UIDs (zero <code>anyuid</code> exceptions) with native Go <strong>FIPS&nbsp;140-3</strong> (<code>GODEBUG=fips140=on</code>), <code>hok strimzi</code> CRDs for Red Hat AMQ Streams, <code>hok httproute</code> for Gateway API service meshes, and an optional self-service <strong><code>BridgedService</code> Kubernetes Operator</strong> with live zero-restart Gateway route onboarding across single or multiple namespaces.
         </p>
       </section>
 

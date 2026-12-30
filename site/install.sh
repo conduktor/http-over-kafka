@@ -2,7 +2,7 @@
 # Install the `hok` CLI binary from official GitHub Releases with SHA-256 verification.
 # Usage:
 #   curl -fsSL https://conduktor.github.io/http-over-kafka/install.sh | sh
-#   HOK_VERSION=v0.4.0 HOK_INSTALL_DIR="$HOME/.local/bin" sh install.sh
+#   HOK_VERSION=v0.5.0 HOK_INSTALL_DIR="$HOME/.local/bin" sh install.sh
 set -eu
 
 REPO="conduktor/http-over-kafka"
@@ -33,7 +33,7 @@ if [ -z "$tag" ]; then
     | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
 fi
 if [ -z "$tag" ]; then
-  echo "hok install: unable to resolve latest release tag; set HOK_VERSION=v0.4.0" >&2
+  echo "hok install: unable to resolve latest release tag; set HOK_VERSION=v0.5.0" >&2
   exit 1
 fi
 case "$tag" in

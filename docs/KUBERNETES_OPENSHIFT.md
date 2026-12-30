@@ -102,7 +102,7 @@ kubectl -n hok create secret generic hok-trusted-keys \
 
 ```bash
 helm upgrade --install hok oci://ghcr.io/conduktor/charts/http-over-kafka \
-  --version 0.4.0 \
+  --version 0.5.0 \
   --namespace hok \
   --wait \
   --set fullnameOverride="hok" \
@@ -144,7 +144,7 @@ openshift:
 image:
   repositoryPrefix: ghcr.io/conduktor/http-over-kafka
   separator: "/"
-  tag: "0.4.0-ubi9"
+  tag: "0.5.0-ubi9"
 
 kafka:
   brokers: "amq-streams-kafka-bootstrap.kafka.svc:9093"
@@ -227,7 +227,7 @@ for cmd in gateway bridge deriver audit operator hok; do
   docker build -f Dockerfile.ubi \
     --build-arg CMD="$cmd" \
     --build-arg GOFIPS140=v1.0.0 \
-    -t "quay.io/my-org/http-over-kafka/${cmd}:0.4.0-ubi9-fips" .
+    -t "quay.io/my-org/http-over-kafka/${cmd}:0.5.0-ubi9-fips" .
 done
 ```
 

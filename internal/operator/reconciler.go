@@ -87,10 +87,10 @@ func (c Config) withDefaults() Config {
 		c.KafkaPartitions = 6
 	}
 	if strings.TrimSpace(c.BridgeImage) == "" {
-		c.BridgeImage = "ghcr.io/conduktor/http-over-kafka/bridge:0.4.0"
+		c.BridgeImage = "ghcr.io/conduktor/http-over-kafka/bridge:0.5.0"
 	}
 	if strings.TrimSpace(c.DeriverImage) == "" {
-		c.DeriverImage = "ghcr.io/conduktor/http-over-kafka/deriver:0.4.0"
+		c.DeriverImage = "ghcr.io/conduktor/http-over-kafka/deriver:0.5.0"
 	}
 	if strings.TrimSpace(c.BridgeSigningSecret) == "" {
 		c.BridgeSigningSecret = "hok-bridge-signing"

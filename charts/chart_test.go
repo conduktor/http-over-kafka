@@ -221,8 +221,8 @@ func TestHelmLintAndCloudNativeMultiInstanceRendering(t *testing.T) {
 	if gw.Spec.ServiceName != "hok-prod-http-over-kafka-gateway-headless" {
 		t.Errorf("gateway StatefulSet serviceName = %q", gw.Spec.ServiceName)
 	}
-	if got := gw.Spec.Template.Spec.Containers[0].Image; got != "ghcr.io/conduktor/http-over-kafka/gateway:0.4.0" {
-		t.Errorf("gateway default image = %q, want ghcr.io/conduktor/http-over-kafka/gateway:0.4.0", got)
+	if got := gw.Spec.Template.Spec.Containers[0].Image; got != "ghcr.io/conduktor/http-over-kafka/gateway:0.5.0" {
+		t.Errorf("gateway default image = %q, want ghcr.io/conduktor/http-over-kafka/gateway:0.5.0", got)
 	}
 	if gw.Spec.Template.Spec.ServiceAccountName != "hok-prod-http-over-kafka-gateway" ||
 		gw.Spec.Template.Spec.AutomountServiceAccountToken == nil ||

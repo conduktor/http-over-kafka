@@ -736,9 +736,9 @@ hok strimzi -cluster amq-prod -namespace kafka -strict-observe-acl orders.openap
 hok gateway-api -namespace hok -parent openshift-default -gateway-service hok-gateway \
   -hostnames orders.apps.ocp.example.com -direct-reads -upstream-service orders:8081 orders.openapi.yaml -out httproute.yaml
 
-# 2. Deploy multi-instance HA OCI chart (add --set openshift.enabled=true --set image.tag=0.4.0-ubi9 on OpenShift)
+# 2. Deploy multi-instance HA OCI chart (add --set openshift.enabled=true --set image.tag=0.5.0-ubi9 on OpenShift)
 helm upgrade --install hok oci://ghcr.io/conduktor/charts/http-over-kafka \
-  --version 0.4.0 --namespace hok --create-namespace \
+  --version 0.5.0 --namespace hok --create-namespace \
   --set fullnameOverride=hok \
   --set kafka.brokers="amq-prod-kafka-bootstrap.kafka.svc:9093" \
   --set kafka.tls.enabled=true --set kafka.tls.caSecretName="amq-prod-cluster-ca-cert" \

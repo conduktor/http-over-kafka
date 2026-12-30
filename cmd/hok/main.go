@@ -37,7 +37,7 @@ const (
 	exitUsage = 2
 )
 
-// version is stamped at release build time via -ldflags="-X main.version=v0.4.0".
+// version is stamped at release build time via -ldflags="-X main.version=v0.5.0".
 var version = "dev"
 
 func main() {
