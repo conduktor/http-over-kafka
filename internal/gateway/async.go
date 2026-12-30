@@ -62,17 +62,21 @@ type AsyncStatus struct {
 }
 
 type asyncStatusRecord struct {
-	V         int         `json:"v"`
-	CallerApp string      `json:"callerApp"`
-	Status    AsyncStatus `json:"status"`
-	UpdatedAt time.Time   `json:"updatedAt"`
-	Origin    string      `json:"origin,omitempty"`
+	V                 int         `json:"v"`
+	CallerApp         string      `json:"callerApp"`
+	Status            AsyncStatus `json:"status"`
+	CallbackURL       string      `json:"callbackUrl,omitempty"`
+	CallbackSecretRef string      `json:"callbackSecretRef,omitempty"`
+	UpdatedAt         time.Time   `json:"updatedAt"`
+	Origin            string      `json:"origin,omitempty"`
 }
 
 type asyncEntry struct {
-	callerApp string
-	status    AsyncStatus
-	evictAt   time.Time
+	callerApp         string
+	status            AsyncStatus
+	callbackURL       string
+	callbackSecretRef string
+	evictAt           time.Time
 }
 
 type asyncCache struct {
@@ -104,7 +108,7 @@ func newAsyncCache(maxSize int, ttl time.Duration) *asyncCache {
 	}
 }
 
-func (c *asyncCache) recordAccepted(callerApp string, st AsyncStatus, now time.Time) {
+func (c *asyncCache) recordAccepted(callerApp string, st AsyncStatus, cbURL, cbSecretRef string, now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.pruneExpiredLocked(now)
@@ -113,7 +117,13 @@ func (c *asyncCache) recordAccepted(callerApp string, st AsyncStatus, now time.T
 		if it.entry.status.Status == "completed" {
 			return
 		}
-		it.entry = asyncEntry{callerApp: callerApp, status: st, evictAt: now.Add(c.ttl)}
+		it.entry = asyncEntry{
+			callerApp:         callerApp,
+			status:            st,
+			callbackURL:       cbURL,
+			callbackSecretRef: cbSecretRef,
+			evictAt:           now.Add(c.ttl),
+		}
 		c.lru.MoveToFront(el)
 		return
 	}
@@ -121,8 +131,14 @@ func (c *asyncCache) recordAccepted(callerApp string, st AsyncStatus, now time.T
 		c.evictOneLocked(now)
 	}
 	el := c.lru.PushFront(&asyncItem{
-		id:    st.RequestID,
-		entry: asyncEntry{callerApp: callerApp, status: st, evictAt: now.Add(c.ttl)},
+		id: st.RequestID,
+		entry: asyncEntry{
+			callerApp:         callerApp,
+			status:            st,
+			callbackURL:       cbURL,
+			callbackSecretRef: cbSecretRef,
+			evictAt:           now.Add(c.ttl),
+		},
 	})
 	c.byID[st.RequestID] = el
 }
@@ -149,6 +165,12 @@ func (c *asyncCache) applyReplicated(ar asyncStatusRecord, now time.Time) {
 		}
 		it.entry.callerApp = ar.CallerApp
 		it.entry.status = ar.Status
+		if ar.CallbackURL != "" {
+			it.entry.callbackURL = ar.CallbackURL
+		}
+		if ar.CallbackSecretRef != "" {
+			it.entry.callbackSecretRef = ar.CallbackSecretRef
+		}
 		it.entry.evictAt = evictAt
 		c.lru.MoveToFront(el)
 		return
@@ -161,8 +183,14 @@ func (c *asyncCache) applyReplicated(ar asyncStatusRecord, now time.Time) {
 		c.evictOneLocked(now)
 	}
 	el := c.lru.PushFront(&asyncItem{
-		id:    ar.Status.RequestID,
-		entry: asyncEntry{callerApp: ar.CallerApp, status: ar.Status, evictAt: evictAt},
+		id: ar.Status.RequestID,
+		entry: asyncEntry{
+			callerApp:         ar.CallerApp,
+			status:            ar.Status,
+			callbackURL:       ar.CallbackURL,
+			callbackSecretRef: ar.CallbackSecretRef,
+			evictAt:           evictAt,
+		},
 	})
 	c.byID[ar.Status.RequestID] = el
 }
@@ -550,15 +578,18 @@ func (g *Gateway) scanReplyTopicForAsync(ctx context.Context, producer *kgo.Clie
 					continue
 				}
 				stRec, err := g.encodeAsyncStatus(asyncStatusRecord{
-					V:         1,
-					CallerApp: entry.callerApp,
-					Status:    entry.status,
-					UpdatedAt: now.UTC(),
-					Origin:    runID,
+					V:                 1,
+					CallerApp:         entry.callerApp,
+					Status:            entry.status,
+					CallbackURL:       entry.callbackURL,
+					CallbackSecretRef: entry.callbackSecretRef,
+					UpdatedAt:         now.UTC(),
+					Origin:            runID,
 				})
 				if err == nil {
 					completedRecs = append(completedRecs, stRec)
 				}
+				g.enqueueAsyncCallback(entry, now)
 			}
 		})
 	}
@@ -606,11 +637,13 @@ func (g *Gateway) consumeAsyncStatus(ctx context.Context, asyncConsumer *kgo.Cli
 
 func (g *Gateway) publishAsyncStatus(producer *kgo.Client, entry asyncEntry, now time.Time, runID string) {
 	rec, err := g.encodeAsyncStatus(asyncStatusRecord{
-		V:         1,
-		CallerApp: entry.callerApp,
-		Status:    entry.status,
-		UpdatedAt: now.UTC(),
-		Origin:    runID,
+		V:                 1,
+		CallerApp:         entry.callerApp,
+		Status:            entry.status,
+		CallbackURL:       entry.callbackURL,
+		CallbackSecretRef: entry.callbackSecretRef,
+		UpdatedAt:         now.UTC(),
+		Origin:            runID,
 	})
 	if err != nil {
 		g.log.Error("async status encode failed", "requestId", entry.status.RequestID, "err", err)
@@ -636,6 +669,11 @@ func (g *Gateway) mutateAsync(w http.ResponseWriter, r *http.Request, requestID 
 		return
 	}
 
+	cbURL, cbSecretRef, cbOK := g.resolveAsyncCallback(w, r, requestID, match.Operation)
+	if !cbOK {
+		return
+	}
+
 	cmd, cmdRec, ok := g.buildSignedCommand(w, r, requestID, svc, match, caller, start)
 	if !ok {
 		return
@@ -649,11 +687,13 @@ func (g *Gateway) mutateAsync(w http.ResponseWriter, r *http.Request, requestID 
 		ExpiresAt:   cmd.ExpiresAt.UTC().Format(time.RFC3339),
 	}
 	acceptedStatusRec, err := g.encodeAsyncStatus(asyncStatusRecord{
-		V:         1,
-		CallerApp: caller.Application,
-		Status:    st,
-		UpdatedAt: cmd.IssuedAt,
-		Origin:    g.currentRunID(),
+		V:                 1,
+		CallerApp:         caller.Application,
+		Status:            st,
+		CallbackURL:       cbURL,
+		CallbackSecretRef: cbSecretRef,
+		UpdatedAt:         cmd.IssuedAt,
+		Origin:            g.currentRunID(),
 	})
 	if err != nil {
 		log.Error("async status encode failed", "err", err)
@@ -664,7 +704,7 @@ func (g *Gateway) mutateAsync(w http.ResponseWriter, r *http.Request, requestID 
 
 	// Record before ProduceSync so a fast bridge reply on the reply topic
 	// cannot arrive before the status entry exists.
-	g.asyncStatuses.recordAccepted(caller.Application, st, start)
+	g.asyncStatuses.recordAccepted(caller.Application, st, cbURL, cbSecretRef, start)
 
 	type asyncProduceOutcome struct {
 		cmdErr    error

@@ -282,6 +282,16 @@ func config(logger *slog.Logger) (gateway.Config, map[string]string, apispec.Loa
 			rmMaxBytes = b
 		}
 	}
+	webhookSecrets, whErr := apispec.ParseWebhookSecrets(os.Getenv("HOK_WEBHOOK_SECRETS"))
+	errs = append(errs, whErr)
+	var callbackAllowlist []string
+	if v := strings.TrimSpace(os.Getenv("HOK_CALLBACK_ALLOWLIST")); v != "" {
+		for item := range strings.SplitSeq(v, ",") {
+			if s := strings.TrimSpace(item); s != "" {
+				callbackAllowlist = append(callbackAllowlist, s)
+			}
+		}
+	}
 	dynamicDir := strings.TrimSpace(os.Getenv("HOK_DYNAMIC_SPEC_DIR"))
 	cfg := gateway.Config{
 		Instance:             need("HOK_GATEWAY_INSTANCE"),
@@ -297,6 +307,8 @@ func config(logger *slog.Logger) (gateway.Config, map[string]string, apispec.Loa
 		AllowEmptyServices:   dynamicDir != "",
 		ReadModelMaxEntities: rmMaxEntities,
 		ReadModelMaxBytes:    rmMaxBytes,
+		WebhookSecrets:       webhookSecrets,
+		CallbackAllowlist:    callbackAllowlist,
 	}
 	watchInterval, err := apispec.WatchIntervalFromEnv()
 	errs = append(errs, err)

@@ -104,6 +104,12 @@ type Operation struct {
 	// ReadModel is the x-conduktor-read-model projection config on GET
 	// operations, nil when GET/HEAD should passthrough straight to B.
 	ReadModel *ReadModel
+	// Webhook is the x-conduktor-webhook inbound HMAC verification config on
+	// mutation operations, nil for normal authenticated API routes.
+	Webhook *WebhookConfig
+	// Callback is the x-conduktor-callback outbound completion webhook config
+	// on ModeAsync mutation operations.
+	Callback *CallbackConfig
 	// Policy holds the effective merged global -> service -> operation
 	// governance and upstream-protection policy.
 	Policy Policy
@@ -374,7 +380,9 @@ func buildOperation(service, method, tmpl string, segs []segment, o *openapi3.Op
 		}
 	}
 	for name := range o.Extensions {
-		if strings.HasPrefix(name, extPrefix) && name != ExtEvent && name != ExtRetrySafe && name != ExtMode && name != ExtReadModel && name != ExtPolicy {
+		if strings.HasPrefix(name, extPrefix) &&
+			name != ExtEvent && name != ExtRetrySafe && name != ExtMode &&
+			name != ExtReadModel && name != ExtPolicy && name != ExtWebhook && name != ExtCallback {
 			return nil, fmt.Errorf("unknown extension %q", name)
 		}
 	}
@@ -421,6 +429,26 @@ func buildOperation(service, method, tmpl string, segs []segment, o *openapi3.Op
 			return nil, fmt.Errorf("%s: %w", ExtReadModel, err)
 		}
 		op.ReadModel = rm
+	}
+	if v, ok := o.Extensions[ExtWebhook]; ok {
+		if !op.Transported() {
+			return nil, fmt.Errorf("%s on %s: only mutations can declare inbound webhooks", ExtWebhook, method)
+		}
+		wh, err := parseWebhookExt(v)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", ExtWebhook, err)
+		}
+		op.Webhook = wh
+	}
+	if v, ok := o.Extensions[ExtCallback]; ok {
+		if !op.Transported() || op.Mode != ModeAsync {
+			return nil, fmt.Errorf("%s on %s: completion callbacks are only supported on async mutations", ExtCallback, method)
+		}
+		cb, err := parseCallbackExt(v)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", ExtCallback, err)
+		}
+		op.Callback = cb
 	}
 	return op, nil
 }

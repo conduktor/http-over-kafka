@@ -165,6 +165,12 @@ type Config struct {
 	// ReadModelMaxBytes sets a global default compressed memory cap per x-conduktor-read-model
 	// topic projector when the OpenAPI operation leaves maxBytes unset (0 = unbounded).
 	ReadModelMaxBytes int64
+	// WebhookSecrets maps secretRef names declared in x-conduktor-webhook or
+	// x-conduktor-callback to active (and optionally rotated) HMAC secrets.
+	WebhookSecrets map[string][]string
+	// CallbackAllowlist lists permitted host[:port] or *.domain patterns for
+	// caller-supplied X-Callback-Url headers on ModeAsync operations.
+	CallbackAllowlist []string
 }
 
 // Timing splits a mutation's time in the gateway.
@@ -190,6 +196,9 @@ type Gateway struct {
 	rateLimiter            *callerRateLimiter
 	replies                *replies
 	asyncStatuses          *asyncCache
+	callbackClient         *http.Client
+	callbackSem            chan struct{}
+	callbackWG             sync.WaitGroup
 	observeClient          *http.Client
 	observedCh             chan queuedObserved
 	obsMaxQueueBytes       int64
@@ -282,6 +291,8 @@ func New(cfg Config) (*Gateway, error) {
 		rateLimiter:    newCallerRateLimiter(),
 		replies:        newReplies(),
 		asyncStatuses:  newAsyncCache(cfg.AsyncCacheSize, cfg.AsyncCacheTTL),
+		callbackClient: &http.Client{Timeout: callbackHTTPTimeout, Transport: cfg.Transport},
+		callbackSem:    make(chan struct{}, 32),
 		observeClient: &http.Client{
 			Transport:     cfg.Transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -769,6 +780,7 @@ func (g *Gateway) Run(ctx context.Context) error {
 			ac.Close()
 		}
 		g.asyncWG.Wait()
+		g.callbackWG.Wait()
 	}()
 	if asyncConsumer != nil {
 		g.asyncRuntimeMu.Lock()
@@ -878,6 +890,7 @@ func (g *Gateway) Run(ctx context.Context) error {
 				if entry, transitioned, matched := g.asyncStatuses.complete(resp, now); matched {
 					if transitioned {
 						g.publishAsyncStatus(producer, entry, now, runID)
+						g.enqueueAsyncCallback(entry, now)
 					}
 					return
 				}
@@ -1070,23 +1083,35 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		span.End()
 	}()
 
-	caller, err := g.cfg.Auth.Authenticate(r)
-	if err != nil {
-		var ae *authError
-		errors.As(err, &ae)
-		w.Header().Set("WWW-Authenticate", ae.challenge())
-		writeProblem(w, requestID, http.StatusUnauthorized, ProblemUnauthorized, "Unauthorized", ae.detail)
-		return
-	}
-	match, err := st.Spec.Resolve(r.Method, r.URL.EscapedPath())
-	if err != nil && r.Method == http.MethodHead {
+	match, resolveErr := st.Spec.Resolve(r.Method, r.URL.EscapedPath())
+	if resolveErr != nil && r.Method == http.MethodHead {
 		var mna *apispec.MethodNotAllowedError
-		if errors.As(err, &mna) {
+		if errors.As(resolveErr, &mna) {
 			// Serve HEAD via the GET operation only when no explicit HEAD route exists.
-			match, err = st.Spec.Resolve(http.MethodGet, r.URL.EscapedPath())
+			match, resolveErr = st.Spec.Resolve(http.MethodGet, r.URL.EscapedPath())
 		}
 	}
-	if err != nil {
+
+	var caller wire.Caller
+	if resolveErr == nil && match.Operation.Webhook != nil {
+		var ok bool
+		caller, ok = g.authenticateWebhook(w, r, requestID, svcName, match.Operation.Webhook, start)
+		if !ok {
+			return
+		}
+	} else {
+		var err error
+		caller, err = g.cfg.Auth.Authenticate(r)
+		if err != nil {
+			var ae *authError
+			errors.As(err, &ae)
+			w.Header().Set("WWW-Authenticate", ae.challenge())
+			writeProblem(w, requestID, http.StatusUnauthorized, ProblemUnauthorized, "Unauthorized", ae.detail)
+			return
+		}
+	}
+	if resolveErr != nil {
+		err := resolveErr
 		if svc.PassthroughUndeclared && (errors.Is(err, apispec.ErrNoOperation) || errors.Is(err, apispec.ErrMethodNotAllowed)) {
 			if !g.enforcePolicy(w, r, requestID, svcName, "_undeclared", wire.IsMutation(r.Method), st.Spec.Policy(), caller, start) {
 				return
