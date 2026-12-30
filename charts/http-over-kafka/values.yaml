@@ -353,6 +353,17 @@ serviceMonitor:
   scrapeTimeout: 10s
   additionalLabels: {}
 
+prometheusRule:
+  enabled: false
+  namespace: ""
+  maxQueueAgeSeconds: 5
+  additionalLabels: {}
+
+grafanaDashboard:
+  enabled: false
+  namespace: ""
+  additionalLabels: {}
+
 networkPolicy:
   # Optional Kubernetes NetworkPolicies locking down ingress to gateway HTTP and Prometheus admin ports.
   enabled: false

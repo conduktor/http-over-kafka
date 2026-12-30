@@ -15,6 +15,7 @@ import (
 	"github.com/conduktor/http-over-kafka/internal/apispec"
 	"github.com/conduktor/http-over-kafka/internal/telemetry"
 	"github.com/conduktor/http-over-kafka/internal/wire"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
@@ -24,8 +25,9 @@ const (
 )
 
 type queuedObserved struct {
-	rec   *kgo.Record
-	bytes int64
+	rec      *kgo.Record
+	fallback func() (*kgo.Record, bool)
+	bytes    int64
 }
 
 func recordApproxBytes(rec *kgo.Record) int64 {
@@ -254,10 +256,39 @@ func (g *Gateway) recordObserved(
 		g.dropObserved("observed result encode failed, dropped", "requestId", requestID, "err", err)
 		return
 	}
-	g.enqueueObserved(rec, requestID, svcName, match.Operation.ID)
+	fallback := func() (*kgo.Record, bool) {
+		degResp := wireResp
+		if degResp.Fault == "" {
+			degResp = wire.FaultResponse(requestID, wire.FaultResponseTooLarge, "observed response omitted to fit broker max.message.bytes")
+			degResp.UpstreamStatus = wireResp.Status
+		}
+		degRes, nerr := wire.NewResult(cmd, degResp, completedAt)
+		if nerr != nil {
+			return nil, false
+		}
+		degRec, eerr := wire.EncodeObservedResult(degRes, g.cfg.Signer)
+		if eerr != nil {
+			return nil, false
+		}
+		if len(degRec.Value) >= len(rec.Value) {
+			degCmd := cmd
+			degCmd.Body = wire.NewBody(nil)
+			degRes2, nerr2 := wire.NewResult(degCmd, degResp, completedAt)
+			if nerr2 != nil {
+				return nil, false
+			}
+			degRec2, eerr2 := wire.EncodeObservedResult(degRes2, g.cfg.Signer)
+			if eerr2 != nil {
+				return nil, false
+			}
+			return degRec2, true
+		}
+		return degRec, true
+	}
+	g.enqueueObserved(rec, fallback, requestID, svcName, match.Operation.ID)
 }
 
-func (g *Gateway) enqueueObserved(rec *kgo.Record, requestID, service, operation string) {
+func (g *Gateway) enqueueObserved(rec *kgo.Record, fallback func() (*kgo.Record, bool), requestID, service, operation string) {
 	recBytes := recordApproxBytes(rec)
 	g.obsMu.Lock()
 	if !g.obsAccepting || !g.KafkaConnected() {
@@ -273,7 +304,7 @@ func (g *Gateway) enqueueObserved(rec *kgo.Record, requestID, service, operation
 		return
 	}
 	select {
-	case g.observedCh <- queuedObserved{rec: rec, bytes: recBytes}:
+	case g.observedCh <- queuedObserved{rec: rec, fallback: fallback, bytes: recBytes}:
 		g.obsQueuedBytes.Add(recBytes)
 		g.obsMu.Unlock()
 	default:
@@ -321,12 +352,22 @@ func (g *Gateway) drainObserved(ctx context.Context, producer *kgo.Client, inFli
 				return
 			}
 			inFlight.Add(1)
+			fb := item.fallback
 			producer.Produce(ctx, rec, func(r *kgo.Record, err error) {
 				defer inFlight.Done()
-				<-sem
-				if err != nil {
-					g.dropObserved("observed result produce failed", "topic", r.Topic, "err", err)
+				defer func() { <-sem }()
+				if err == nil {
+					return
 				}
+				if errors.Is(err, kerr.MessageTooLarge) && fb != nil {
+					if degRec, ok := fb(); ok {
+						if ferr := producer.ProduceSync(ctx, degRec).FirstErr(); ferr == nil {
+							g.log.Warn("observed result degraded to fit broker max.message.bytes", "topic", r.Topic)
+							return
+						}
+					}
+				}
+				g.dropObserved("observed result produce failed", "topic", r.Topic, "err", err)
 			})
 		}
 	}

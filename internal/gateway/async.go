@@ -18,6 +18,7 @@ import (
 	"github.com/conduktor/http-over-kafka/internal/kafkaenv"
 	"github.com/conduktor/http-over-kafka/internal/wire"
 	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
@@ -702,6 +703,13 @@ func (g *Gateway) mutateAsync(w http.ResponseWriter, r *http.Request, requestID 
 	select {
 	case out := <-produced:
 		if out.cmdErr != nil {
+			if errors.Is(out.cmdErr, kerr.MessageTooLarge) {
+				log.Warn("async command rejected by broker max.message.bytes", "err", out.cmdErr)
+				writeProblem(w, requestID, http.StatusRequestEntityTooLarge, ProblemPayloadTooLarge,
+					"Payload too large: the operation was not applied",
+					"the signed command record exceeds the Kafka topic max.message.bytes limit")
+				return
+			}
 			log.Warn("async command produce failed", "err", out.cmdErr)
 			writeProblem(w, requestID, http.StatusServiceUnavailable, ProblemTransportUnavailable,
 				"Transport unavailable: the operation was not applied", "the command could not be published; it is safe to retry")

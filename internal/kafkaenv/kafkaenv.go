@@ -157,3 +157,31 @@ func EnsureTopics(ctx context.Context, adm *kadm.Client, topics ...Topic) error 
 	}
 	return errors.Join(errs...)
 }
+
+// TopicMaxMessageBytes queries effective max.message.bytes for topics on a
+// best-effort basis. Topics that cannot be described (for example when
+// least-privilege ACLs omit DescribeConfigs) are omitted from the returned map.
+func TopicMaxMessageBytes(ctx context.Context, adm *kadm.Client, topics ...string) map[string]int {
+	if adm == nil || len(topics) == 0 {
+		return nil
+	}
+	rcs, err := adm.DescribeTopicConfigs(ctx, topics...)
+	if err != nil {
+		return nil
+	}
+	out := make(map[string]int, len(topics))
+	for _, t := range topics {
+		rc, err := rcs.On(t, nil)
+		if err != nil || rc.Err != nil {
+			continue
+		}
+		for _, c := range rc.Configs {
+			if c.Key == "max.message.bytes" && c.Value != nil {
+				if n, perr := strconv.Atoi(*c.Value); perr == nil && n > 0 {
+					out[t] = n
+				}
+			}
+		}
+	}
+	return out
+}

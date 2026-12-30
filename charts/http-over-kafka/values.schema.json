@@ -555,6 +555,23 @@
         "additionalLabels": { "$ref": "#/definitions/stringMap" }
       }
     },
+    "prometheusRule": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "namespace": { "type": "string" },
+        "maxQueueAgeSeconds": { "type": "number", "minimum": 0.1 },
+        "additionalLabels": { "$ref": "#/definitions/stringMap" }
+      }
+    },
+    "grafanaDashboard": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "namespace": { "type": "string" },
+        "additionalLabels": { "$ref": "#/definitions/stringMap" }
+      }
+    },
     "networkPolicy": {
       "type": "object",
       "properties": {

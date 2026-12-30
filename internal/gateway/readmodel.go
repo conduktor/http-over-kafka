@@ -3,12 +3,14 @@ package gateway
 import (
 	"bytes"
 	"cmp"
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"net/http"
@@ -38,6 +40,18 @@ var (
 	gwReadModelEntities = telemetry.RegisterGauge(
 		"hok_gateway_readmodel_entities",
 		"Active entities currently materialized per Kafka event topic.",
+	)
+	gwReadModelBytes = telemetry.RegisterGauge(
+		"hok_gateway_readmodel_bytes",
+		"Approximate compressed RAM bytes held per read-model projector topic.",
+	)
+	gwReadModelEvictionsTotal = telemetry.RegisterCounter(
+		"hok_gateway_readmodel_evictions_total",
+		"Projected read-model entities evicted due to maxEntities or maxBytes memory bounds.",
+	)
+	gwReadModelSSEClients = telemetry.RegisterGauge(
+		"hok_gateway_readmodel_sse_clients",
+		"Active real-time Server-Sent Events subscribers on materialized read-model routes.",
 	)
 )
 
@@ -135,6 +149,28 @@ func (pp *partitionProgress) updateLag(now time.Time) {
 	}
 }
 
+type lruMeta struct {
+	key         string
+	approxBytes int64
+	indexedVals map[string]string
+}
+
+type sseEvent struct {
+	id        string
+	eventType string // "update" or "delete"
+	key       string
+	ceType    string
+	rawJSON   []byte
+	fields    map[string]any
+}
+
+type sseSubscriber struct {
+	collection bool
+	targetKey  string
+	filters    map[string][]string
+	ch         chan sseEvent
+}
+
 type topicProjector struct {
 	key            string
 	topic          string
@@ -153,12 +189,34 @@ type topicProjector struct {
 	appliedOffsets  map[int32]int64
 	collectionETag  string
 	entries         map[string]projectedRecord
+	maxEntities     int
+	maxBytes        int64
+	approxBytes     int64
+	lru             *list.List
+	lruByKey        map[string]*list.Element
+	indexedFields   map[string]bool
+	secIndex        map[string]map[string]map[string]struct{} // field -> scalarVal -> set[key]
+	subsMu          sync.RWMutex
+	subs            map[*sseSubscriber]struct{}
+	activeSSE       atomic.Int64
 }
 
-func newTopicProjector(key string, rm *apispec.ReadModel, brokers []string, log *slog.Logger) *topicProjector {
+func newTopicProjector(key string, rm *apispec.ReadModel, brokers []string, log *slog.Logger, defMaxEntities int, defMaxBytes int64) *topicProjector {
 	tomb := map[string]bool{}
 	for _, t := range rm.TombstoneOn {
 		tomb[t] = true
+	}
+	maxEnt := defMaxEntities
+	if rm.MaxEntities > 0 {
+		maxEnt = rm.MaxEntities
+	}
+	maxB := defMaxBytes
+	if rm.MaxBytes > 0 {
+		maxB = rm.MaxBytes
+	}
+	idxFields := map[string]bool{}
+	for _, f := range rm.IndexFields {
+		idxFields[f] = true
 	}
 	return &topicProjector{
 		key:            key,
@@ -171,6 +229,13 @@ func newTopicProjector(key string, rm *apispec.ReadModel, brokers []string, log 
 		appliedOffsets: map[int32]int64{},
 		collectionETag: `"proj-col-0"`,
 		entries:        map[string]projectedRecord{},
+		maxEntities:    maxEnt,
+		maxBytes:       maxB,
+		lru:            list.New(),
+		lruByKey:       map[string]*list.Element{},
+		indexedFields:  idxFields,
+		secIndex:       map[string]map[string]map[string]struct{}{},
+		subs:           map[*sseSubscriber]struct{}{},
 	}
 }
 
@@ -178,6 +243,22 @@ func (p *topicProjector) registerOp(rm *apispec.ReadModel) {
 	p.mu.Lock()
 	if rm.MaxLag > 0 && (p.minMaxLag == 0 || rm.MaxLag < p.minMaxLag) {
 		p.minMaxLag = rm.MaxLag
+	}
+	if rm.MaxEntities > 0 && (p.maxEntities == 0 || rm.MaxEntities > p.maxEntities) {
+		p.maxEntities = rm.MaxEntities
+	}
+	if rm.MaxBytes > 0 && (p.maxBytes == 0 || rm.MaxBytes > p.maxBytes) {
+		p.maxBytes = rm.MaxBytes
+	}
+	newFields := false
+	for _, f := range rm.IndexFields {
+		if !p.indexedFields[f] {
+			p.indexedFields[f] = true
+			newFields = true
+		}
+	}
+	if newFields && len(p.entries) > 0 {
+		p.rebuildSecondaryIndexLocked()
 	}
 	p.mu.Unlock()
 }
@@ -193,6 +274,10 @@ func (p *topicProjector) invalidateForRebuild(reason string) {
 	p.appliedOffsets = map[int32]int64{}
 	p.collectionETag = `"proj-col-0"`
 	p.entries = map[string]projectedRecord{}
+	p.approxBytes = 0
+	p.lru.Init()
+	p.lruByKey = map[string]*list.Element{}
+	p.secIndex = map[string]map[string]map[string]struct{}{}
 	p.mu.Unlock()
 	if wasDiscovered {
 		p.log.Warn("projection source invalidated; clearing view and awaiting rebuild", "reason", reason)
@@ -203,6 +288,12 @@ func (p *topicProjector) entityCount() int {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return len(p.entries)
+}
+
+func (p *topicProjector) approxMemoryBytes() int64 {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.approxBytes
 }
 
 func (p *topicProjector) ready() bool {
@@ -549,10 +640,113 @@ func (p *topicProjector) updateWatermarks(committed, starts map[int32]kadm.Liste
 	return added, false
 }
 
-func (p *topicProjector) applyFetchPartition(fp kgo.FetchTopicPartition, now time.Time) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+func entryApproxBytes(key string, rec projectedRecord) int64 {
+	return int64(len(key) + len(rec.data) + len(rec.ceType) + 128)
+}
 
+func (p *topicProjector) removeIndexForKeyLocked(key string, prevVals map[string]string) {
+	for field, val := range prevVals {
+		byVal, ok := p.secIndex[field]
+		if !ok {
+			continue
+		}
+		set, ok := byVal[val]
+		if !ok {
+			continue
+		}
+		delete(set, key)
+		if len(set) == 0 {
+			delete(byVal, val)
+		}
+	}
+}
+
+func (p *topicProjector) extractIndexedScalarsLocked(raw []byte) (map[string]string, map[string]any) {
+	needSubs := p.activeSSE.Load() > 0
+	if len(p.indexedFields) == 0 && !needSubs {
+		return nil, nil
+	}
+	fields := decodeTopLevelJSONFields(raw)
+	if len(fields) == 0 || len(p.indexedFields) == 0 {
+		return nil, fields
+	}
+	out := make(map[string]string, len(p.indexedFields))
+	for f := range p.indexedFields {
+		if v, ok := fields[f]; ok {
+			if sv, scalar := stringifyJSONScalar(v); scalar {
+				out[f] = sv
+			}
+		}
+	}
+	return out, fields
+}
+
+func (p *topicProjector) rebuildSecondaryIndexLocked() {
+	p.secIndex = map[string]map[string]map[string]struct{}{}
+	for k, rec := range p.entries {
+		raw, err := rec.payload()
+		if err != nil {
+			continue
+		}
+		vals, _ := p.extractIndexedScalarsLocked(raw)
+		if el, ok := p.lruByKey[k]; ok {
+			el.Value.(*lruMeta).indexedVals = vals
+		}
+		for field, val := range vals {
+			byVal, ok := p.secIndex[field]
+			if !ok {
+				byVal = map[string]map[string]struct{}{}
+				p.secIndex[field] = byVal
+			}
+			set, ok := byVal[val]
+			if !ok {
+				set = map[string]struct{}{}
+				byVal[val] = set
+			}
+			set[k] = struct{}{}
+		}
+	}
+}
+
+func (p *topicProjector) deleteKeyLocked(key string) {
+	if el, ok := p.lruByKey[key]; ok {
+		meta := el.Value.(*lruMeta)
+		p.approxBytes -= meta.approxBytes
+		if p.approxBytes < 0 {
+			p.approxBytes = 0
+		}
+		p.removeIndexForKeyLocked(key, meta.indexedVals)
+		p.lru.Remove(el)
+		delete(p.lruByKey, key)
+	}
+	delete(p.entries, key)
+}
+
+func (p *topicProjector) evictIfNeededLocked() {
+	if p.maxEntities <= 0 && p.maxBytes <= 0 {
+		return
+	}
+	evicted := uint64(0)
+	for len(p.entries) > 1 &&
+		((p.maxEntities > 0 && len(p.entries) > p.maxEntities) ||
+			(p.maxBytes > 0 && p.approxBytes > p.maxBytes)) {
+		back := p.lru.Back()
+		if back == nil {
+			break
+		}
+		victimKey := back.Value.(*lruMeta).key
+		p.deleteKeyLocked(victimKey)
+		evicted++
+	}
+	if evicted > 0 {
+		gwReadModelEvictionsTotal.Add(telemetry.Labels{"topic": p.topic}, evicted)
+	}
+}
+
+func (p *topicProjector) applyFetchPartition(fp kgo.FetchTopicPartition, now time.Time) {
+	var notifications []sseEvent
+
+	p.mu.Lock()
 	if now.After(p.lastPollOK) {
 		p.lastPollOK = now
 	}
@@ -569,6 +763,7 @@ func (p *topicProjector) applyFetchPartition(fp kgo.FetchTopicPartition, now tim
 	}
 
 	mutated := false
+	wantNotify := p.activeSSE.Load() > 0
 	for _, rec := range fp.Records {
 		if rec.Offset+1 > pp.nextOffset {
 			pp.nextOffset = rec.Offset + 1
@@ -576,8 +771,12 @@ func (p *topicProjector) applyFetchPartition(fp kgo.FetchTopicPartition, now tim
 		if rec.Attrs.IsControl() {
 			continue
 		}
-		if p.applyRecordLocked(rec) {
+		changed, ev := p.applyRecordLocked(rec, wantNotify)
+		if changed {
 			mutated = true
+			if wantNotify && ev.eventType != "" {
+				notifications = append(notifications, ev)
+			}
 		}
 	}
 	if mutated {
@@ -585,6 +784,11 @@ func (p *topicProjector) applyFetchPartition(fp kgo.FetchTopicPartition, now tim
 	}
 	pp.updateLag(now)
 	p.recomputeInitialCatchUpLocked()
+	p.mu.Unlock()
+
+	if len(notifications) > 0 {
+		p.broadcastSSE(notifications)
+	}
 }
 
 func (p *topicProjector) recomputeInitialCatchUpLocked() {
@@ -600,9 +804,9 @@ func (p *topicProjector) recomputeInitialCatchUpLocked() {
 	p.log.Info("projection initial catch-up complete", "entities", len(p.entries))
 }
 
-func (p *topicProjector) applyRecordLocked(rec *kgo.Record) bool {
+func (p *topicProjector) applyRecordLocked(rec *kgo.Record, buildEvent bool) (bool, sseEvent) {
 	if len(rec.Key) == 0 {
-		return false
+		return false, sseEvent{}
 	}
 	key := string(rec.Key)
 	var ceType, ceTime string
@@ -616,10 +820,15 @@ func (p *topicProjector) applyRecordLocked(rec *kgo.Record) bool {
 	}
 
 	p.appliedOffsets[rec.Partition] = rec.Offset
+	evID := strconv.FormatInt(int64(rec.Partition), 10) + ":" + strconv.FormatInt(rec.Offset, 10)
 
 	if len(rec.Value) == 0 || (ceType != "" && p.tombstoneTypes[ceType]) {
-		delete(p.entries, key)
-		return true
+		p.deleteKeyLocked(key)
+		var ev sseEvent
+		if buildEvent {
+			ev = sseEvent{id: evID, eventType: "delete", key: key, ceType: ceType}
+		}
+		return true, ev
 	}
 
 	val := rec.Value
@@ -641,8 +850,51 @@ func (p *topicProjector) applyRecordLocked(rec *kgo.Record) bool {
 		ts = time.Now().UTC()
 	}
 
-	p.entries[key] = newProjectedRecord(val, rec.Partition, rec.Offset, ts.UTC(), ceType)
-	return true
+	projRec := newProjectedRecord(val, rec.Partition, rec.Offset, ts.UTC(), ceType)
+	approx := entryApproxBytes(key, projRec)
+	idxVals, parsedFields := p.extractIndexedScalarsLocked(val)
+
+	if el, exists := p.lruByKey[key]; exists {
+		meta := el.Value.(*lruMeta)
+		p.approxBytes += approx - meta.approxBytes
+		p.removeIndexForKeyLocked(key, meta.indexedVals)
+		meta.approxBytes = approx
+		meta.indexedVals = idxVals
+		p.lru.MoveToFront(el)
+	} else {
+		p.approxBytes += approx
+		el := p.lru.PushFront(&lruMeta{key: key, approxBytes: approx, indexedVals: idxVals})
+		p.lruByKey[key] = el
+	}
+	for field, sval := range idxVals {
+		byVal, ok := p.secIndex[field]
+		if !ok {
+			byVal = map[string]map[string]struct{}{}
+			p.secIndex[field] = byVal
+		}
+		set, ok := byVal[sval]
+		if !ok {
+			set = map[string]struct{}{}
+			byVal[sval] = set
+		}
+		set[key] = struct{}{}
+	}
+
+	p.entries[key] = projRec
+	p.evictIfNeededLocked()
+
+	var ev sseEvent
+	if buildEvent {
+		ev = sseEvent{
+			id:        evID,
+			eventType: "update",
+			key:       key,
+			ceType:    ceType,
+			rawJSON:   bytes.Clone(bytes.TrimSpace(val)),
+			fields:    parsedFields,
+		}
+	}
+	return true, ev
 }
 
 func (p *topicProjector) isAvailableLocked(maxLag time.Duration, now time.Time) (bool, string) {
@@ -667,12 +919,153 @@ func (p *topicProjector) isAvailableLocked(maxLag time.Duration, now time.Time) 
 
 func (p *topicProjector) lookupEntity(key string, maxLag time.Duration, now time.Time) (rec projectedRecord, found, available bool, reason string) {
 	p.mu.RLock()
-	defer p.mu.RUnlock()
+	bounded := p.maxEntities > 0 || p.maxBytes > 0
+	if !bounded {
+		defer p.mu.RUnlock()
+		if ok, why := p.isAvailableLocked(maxLag, now); !ok {
+			return projectedRecord{}, false, false, why
+		}
+		r, ok := p.entries[key]
+		return r, ok, true, ""
+	}
+	p.mu.RUnlock()
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if ok, why := p.isAvailableLocked(maxLag, now); !ok {
 		return projectedRecord{}, false, false, why
 	}
 	r, ok := p.entries[key]
+	if ok {
+		if el, hasEl := p.lruByKey[key]; hasEl {
+			p.lru.MoveToFront(el)
+		}
+	}
 	return r, ok, true, ""
+}
+
+func (p *topicProjector) selectCandidateItemsLocked(filters map[string][]string) []keyedProjectedRecord {
+	if len(p.entries) == 0 {
+		return nil
+	}
+	if allowedKeys, hasKeyFilter := filters["$key"]; hasKeyFilter {
+		out := make([]keyedProjectedRecord, 0, len(allowedKeys))
+		seen := map[string]bool{}
+		for _, k := range allowedKeys {
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			if rec, ok := p.entries[k]; ok {
+				out = append(out, keyedProjectedRecord{key: k, rec: rec})
+			}
+		}
+		return out
+	}
+
+	var bestKeys map[string]struct{}
+	for fk, allowed := range filters {
+		if !p.indexedFields[fk] {
+			continue
+		}
+		byVal := p.secIndex[fk]
+		cand := map[string]struct{}{}
+		for _, av := range allowed {
+			for k := range byVal[av] {
+				cand[k] = struct{}{}
+			}
+		}
+		if len(cand) == 0 {
+			return nil
+		}
+		if bestKeys == nil || len(cand) < len(bestKeys) {
+			bestKeys = cand
+		}
+	}
+
+	if bestKeys != nil {
+		out := make([]keyedProjectedRecord, 0, len(bestKeys))
+		for k := range bestKeys {
+			if rec, ok := p.entries[k]; ok {
+				out = append(out, keyedProjectedRecord{key: k, rec: rec})
+			}
+		}
+		return out
+	}
+
+	out := make([]keyedProjectedRecord, 0, len(p.entries))
+	for k, v := range p.entries {
+		out = append(out, keyedProjectedRecord{key: k, rec: v})
+	}
+	return out
+}
+
+func (p *topicProjector) subscribeSSE(sub *sseSubscriber) func() {
+	p.subsMu.Lock()
+	p.subs[sub] = struct{}{}
+	n := len(p.subs)
+	p.subsMu.Unlock()
+	p.activeSSE.Store(int64(n))
+	gwReadModelSSEClients.Set(telemetry.Labels{"topic": p.topic}, float64(n))
+
+	return func() {
+		p.subsMu.Lock()
+		delete(p.subs, sub)
+		rem := len(p.subs)
+		p.subsMu.Unlock()
+		p.activeSSE.Store(int64(rem))
+		gwReadModelSSEClients.Set(telemetry.Labels{"topic": p.topic}, float64(rem))
+	}
+}
+
+func matchesCollectionFilters(key string, fields map[string]any, filters map[string][]string) bool {
+	for fk, allowed := range filters {
+		if fk == "$key" {
+			if !slices.Contains(allowed, key) {
+				return false
+			}
+			continue
+		}
+		val, exists := fields[fk]
+		if !exists {
+			return false
+		}
+		sv, scalar := stringifyJSONScalar(val)
+		if !scalar || !slices.Contains(allowed, sv) {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *topicProjector) broadcastSSE(events []sseEvent) {
+	p.subsMu.RLock()
+	defer p.subsMu.RUnlock()
+	if len(p.subs) == 0 {
+		return
+	}
+	for sub := range p.subs {
+		for _, ev := range events {
+			if !sub.collection {
+				if ev.key != sub.targetKey {
+					continue
+				}
+			} else if ev.eventType == "update" && len(sub.filters) > 0 {
+				fields := ev.fields
+				if fields == nil {
+					fields = decodeTopLevelJSONFields(ev.rawJSON)
+				}
+				if !matchesCollectionFilters(ev.key, fields, sub.filters) {
+					continue
+				}
+			}
+			select {
+			case sub.ch <- ev:
+			default:
+				// Slow consumer: never stall the Kafka projector goroutine.
+			}
+		}
+	}
 }
 
 type keyedProjectedRecord struct {
@@ -803,6 +1196,11 @@ func (g *Gateway) serveReadModel(w http.ResponseWriter, r *http.Request, request
 		return
 	}
 
+	if rm.SSE && wantsSSE(r) {
+		g.serveReadModelSSE(w, r, requestID, svcName, opLabel, st, rm, proj, key, now, handleUnavailable)
+		return
+	}
+
 	if !rm.Collection {
 		rec, found, available, reason := proj.lookupEntity(key, rm.MaxLag, now)
 		if !available {
@@ -875,10 +1273,7 @@ func (g *Gateway) serveReadModel(w http.ResponseWriter, r *http.Request, request
 	fast304 := !colQuery.active && etagMatches(r.Header.Values("If-None-Match"), baseETag)
 	var items []keyedProjectedRecord
 	if !fast304 && totalCount > 0 {
-		items = make([]keyedProjectedRecord, 0, totalCount)
-		for k, v := range proj.entries {
-			items = append(items, keyedProjectedRecord{key: k, rec: v})
-		}
+		items = proj.selectCandidateItemsLocked(colQuery.filters)
 	}
 	proj.mu.RUnlock()
 
@@ -927,6 +1322,184 @@ func (g *Gateway) serveReadModel(w http.ResponseWriter, r *http.Request, request
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(body)
+	}
+}
+
+func wantsSSE(r *http.Request) bool {
+	if r.Method != http.MethodGet {
+		return false
+	}
+	for _, hdr := range r.Header.Values("Accept") {
+		if strings.Contains(strings.ToLower(hdr), "text/event-stream") {
+			return true
+		}
+	}
+	return false
+}
+
+func compactOneLineJSON(raw []byte) []byte {
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, raw); err == nil {
+		return buf.Bytes()
+	}
+	return bytes.ReplaceAll(bytes.ReplaceAll(bytes.TrimSpace(raw), []byte("\r"), nil), []byte("\n"), []byte(" "))
+}
+
+func writeSSEFrame(w io.Writer, rc *http.ResponseController, id, event string, data []byte) error {
+	if id != "" {
+		if _, err := fmt.Fprintf(w, "id: %s\n", id); err != nil {
+			return err
+		}
+	}
+	if event != "" {
+		if _, err := fmt.Fprintf(w, "event: %s\n", event); err != nil {
+			return err
+		}
+	}
+	if _, err := fmt.Fprintf(w, "data: %s\n\n", compactOneLineJSON(data)); err != nil {
+		return err
+	}
+	if rc != nil {
+		_ = rc.Flush()
+	}
+	return nil
+}
+
+func (g *Gateway) serveReadModelSSE(
+	w http.ResponseWriter,
+	r *http.Request,
+	requestID, svcName, opLabel string,
+	st *serviceState,
+	rm *apispec.ReadModel,
+	proj *topicProjector,
+	key string,
+	now time.Time,
+	handleUnavailable func(string),
+) {
+	var colQuery collectionQuery
+	if rm.Collection {
+		var err error
+		colQuery, err = parseCollectionQuery(st.Secrets.rawQuery(r.URL.RawQuery))
+		if err != nil {
+			writeProblem(w, requestID, http.StatusBadRequest, ProblemInvalidRequest, "Invalid request", err.Error())
+			return
+		}
+	}
+
+	sub := &sseSubscriber{
+		collection: rm.Collection,
+		targetKey:  key,
+		filters:    colQuery.filters,
+		ch:         make(chan sseEvent, 64),
+	}
+	unsub := proj.subscribeSSE(sub)
+	defer unsub()
+
+	var (
+		snapID   string
+		snapBody []byte
+	)
+	if !rm.Collection {
+		rec, found, available, reason := proj.lookupEntity(key, rm.MaxLag, now)
+		if !available {
+			handleUnavailable(reason)
+			return
+		}
+		if found {
+			payload, err := rec.payload()
+			if err != nil {
+				handleUnavailable("projected entity could not be decompressed")
+				return
+			}
+			snapID = strconv.FormatInt(int64(rec.partition), 10) + ":" + strconv.FormatInt(rec.offset, 10)
+			snapBody = payload
+		} else {
+			snapBody = []byte("null")
+		}
+	} else {
+		proj.mu.RLock()
+		ok, reason := proj.isAvailableLocked(rm.MaxLag, now)
+		var items []keyedProjectedRecord
+		var colETag string
+		if ok {
+			colETag = strings.Trim(proj.collectionETag, `"`)
+			items = proj.selectCandidateItemsLocked(colQuery.filters)
+		}
+		proj.mu.RUnlock()
+		if !ok {
+			handleUnavailable(reason)
+			return
+		}
+		rendered, _, err := renderCollectionItems(items, colQuery)
+		if err != nil {
+			handleUnavailable("projected entity could not be decompressed")
+			return
+		}
+		snapID = colETag
+		snapBody = rendered
+	}
+
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{})
+
+	h := w.Header()
+	h.Set("Content-Type", "text/event-stream; charset=utf-8")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("Connection", "keep-alive")
+	h.Set("X-Accel-Buffering", "no")
+	h.Set(wire.RequestIDHeader, requestID)
+	h.Set("X-Projection-Topic", rm.Topic)
+	h.Set("X-Projection-Status", "sse")
+	w.WriteHeader(http.StatusOK)
+	gwReadModelRequestsTotal.Inc(telemetry.Labels{"service": svcName, "operation": opLabel, "result": "sse"})
+
+	if err := writeSSEFrame(w, rc, snapID, "snapshot", snapBody); err != nil {
+		return
+	}
+
+	keepalive := time.NewTicker(15 * time.Second)
+	defer keepalive.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-keepalive.C:
+			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
+				return
+			}
+			_ = rc.Flush()
+		case ev := <-sub.ch:
+			var payload []byte
+			if !rm.Collection {
+				if ev.eventType == "delete" {
+					payload, _ = json.Marshal(map[string]string{"key": ev.key})
+				} else {
+					payload = ev.rawJSON
+				}
+			} else {
+				if ev.eventType == "delete" {
+					payload, _ = json.Marshal(map[string]string{"key": ev.key})
+				} else {
+					var buf bytes.Buffer
+					buf.WriteString(`{"key":`)
+					kb, _ := json.Marshal(ev.key)
+					buf.Write(kb)
+					if ev.ceType != "" {
+						buf.WriteString(`,"type":`)
+						tb, _ := json.Marshal(ev.ceType)
+						buf.Write(tb)
+					}
+					buf.WriteString(`,"entity":`)
+					buf.Write(compactOneLineJSON(ev.rawJSON))
+					buf.WriteByte('}')
+					payload = buf.Bytes()
+				}
+			}
+			if err := writeSSEFrame(w, rc, ev.id, ev.eventType, payload); err != nil {
+				return
+			}
+		}
 	}
 }
 

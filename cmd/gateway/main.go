@@ -264,19 +264,39 @@ func config(logger *slog.Logger) (gateway.Config, map[string]string, apispec.Loa
 	default:
 		errs = append(errs, fmt.Errorf("HOK_PASSTHROUGH_UNDECLARED %q: want true or false", v))
 	}
+	var rmMaxEntities int
+	if v := strings.TrimSpace(os.Getenv("HOK_READMODEL_MAX_ENTITIES")); v != "" {
+		n, perr := strconv.Atoi(v)
+		if perr != nil || n <= 0 {
+			errs = append(errs, fmt.Errorf("HOK_READMODEL_MAX_ENTITIES %q: want positive integer", v))
+		} else {
+			rmMaxEntities = n
+		}
+	}
+	var rmMaxBytes int64
+	if v := strings.TrimSpace(os.Getenv("HOK_READMODEL_MAX_BYTES")); v != "" {
+		b, perr := apispec.ParseByteSizeField("HOK_READMODEL_MAX_BYTES", v)
+		if perr != nil {
+			errs = append(errs, perr)
+		} else {
+			rmMaxBytes = b
+		}
+	}
 	dynamicDir := strings.TrimSpace(os.Getenv("HOK_DYNAMIC_SPEC_DIR"))
 	cfg := gateway.Config{
-		Instance:           need("HOK_GATEWAY_INSTANCE"),
-		Auth:               auth,
-		Signer:             signer,
-		TrustedGatewayKeys: gatewayKeys,
-		BridgeKeys:         bridgeKeys,
-		Brokers:            brokers,
-		Timeout:            dur("HOK_REQUEST_TIMEOUT", 10*time.Second),
-		CommandTTL:         dur("HOK_COMMAND_TTL", 5*time.Minute),
-		Partitions:         int32(partitions),
-		Logger:             logger,
-		AllowEmptyServices: dynamicDir != "",
+		Instance:             need("HOK_GATEWAY_INSTANCE"),
+		Auth:                 auth,
+		Signer:               signer,
+		TrustedGatewayKeys:   gatewayKeys,
+		BridgeKeys:           bridgeKeys,
+		Brokers:              brokers,
+		Timeout:              dur("HOK_REQUEST_TIMEOUT", 10*time.Second),
+		CommandTTL:           dur("HOK_COMMAND_TTL", 5*time.Minute),
+		Partitions:           int32(partitions),
+		Logger:               logger,
+		AllowEmptyServices:   dynamicDir != "",
+		ReadModelMaxEntities: rmMaxEntities,
+		ReadModelMaxBytes:    rmMaxBytes,
 	}
 	watchInterval, err := apispec.WatchIntervalFromEnv()
 	errs = append(errs, err)

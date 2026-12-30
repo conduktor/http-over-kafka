@@ -21,8 +21,21 @@ import (
 
 	"github.com/conduktor/http-over-kafka/internal/identity"
 	"github.com/conduktor/http-over-kafka/internal/kafkaenv"
+	"github.com/conduktor/http-over-kafka/internal/telemetry"
 	"github.com/conduktor/http-over-kafka/internal/wire"
 	"github.com/twmb/franz-go/pkg/kgo"
+)
+
+const (
+	auditRecordsMetricName     = "hok_audit_records_total"
+	auditRecordsMetricHelp     = "Mutation stream records inspected by the auditor by service, kind, and cryptographic authenticity."
+	auditFetchErrorsMetricName = "hok_audit_fetch_errors_total"
+	auditFetchErrorsMetricHelp = "Kafka fetch errors encountered by the auditor consumer loop."
+)
+
+var (
+	defaultAuditRecordsTotal     = telemetry.RegisterCounter(auditRecordsMetricName, auditRecordsMetricHelp)
+	defaultAuditFetchErrorsTotal = telemetry.RegisterCounter(auditFetchErrorsMetricName, auditFetchErrorsMetricHelp)
 )
 
 // DefaultTopics matches every service's commands and results.
@@ -197,7 +210,8 @@ type Config struct {
 	BridgeKeys  identity.TrustedKeys // zero: results reported Unverified
 	Out         io.Writer            // one JSON entry per line
 	Logger      *slog.Logger
-	Ready       *atomic.Bool // optional readiness flag set while consuming
+	Ready       *atomic.Bool        // optional readiness flag set while consuming
+	Metrics     *telemetry.Registry // nil uses telemetry.DefaultRegistry()
 }
 
 // Run prints entries until ctx is done. Delivery is at-least-once: offsets
@@ -229,6 +243,12 @@ func Run(ctx context.Context, cfg Config) error {
 		cfg.Ready.Store(true)
 		defer cfg.Ready.Store(false)
 	}
+	recordsTotal := defaultAuditRecordsTotal
+	fetchErrorsTotal := defaultAuditFetchErrorsTotal
+	if cfg.Metrics != nil {
+		recordsTotal = cfg.Metrics.Counter(auditRecordsMetricName, auditRecordsMetricHelp)
+		fetchErrorsTotal = cfg.Metrics.Counter(auditFetchErrorsMetricName, auditFetchErrorsMetricHelp)
+	}
 	a := Auditor{GatewayKeys: cfg.GatewayKeys, BridgeKeys: cfg.BridgeKeys}
 	enc := json.NewEncoder(cfg.Out)
 	enc.SetEscapeHTML(false)
@@ -240,6 +260,7 @@ func Run(ctx context.Context, cfg Config) error {
 		}
 		var ferr error
 		fs.EachError(func(t string, p int32, err error) {
+			fetchErrorsTotal.Inc(nil)
 			ferr = errors.Join(ferr, fmt.Errorf("fetch %s[%d]: %w", t, p, err))
 		})
 		if ferr != nil {
@@ -247,9 +268,26 @@ func Run(ctx context.Context, cfg Config) error {
 		}
 		var werr error
 		fs.EachRecord(func(r *kgo.Record) {
-			if werr == nil {
-				werr = enc.Encode(a.Entry(r))
+			if werr != nil {
+				return
 			}
+			entry := a.Entry(r)
+			svcLabel := entry.Service
+			if svcLabel == "" {
+				if s, ok := strings.CutPrefix(r.Topic, "http.requests."); ok && s != "" {
+					svcLabel = s
+				} else if s, ok := strings.CutPrefix(r.Topic, "http.results."); ok && s != "" {
+					svcLabel = s
+				} else {
+					svcLabel = "unknown"
+				}
+			}
+			recordsTotal.Inc(telemetry.Labels{
+				"service":      svcLabel,
+				"kind":         entry.Kind,
+				"authenticity": entry.Authenticity,
+			})
+			werr = enc.Encode(entry)
 		})
 		if werr != nil {
 			return werr

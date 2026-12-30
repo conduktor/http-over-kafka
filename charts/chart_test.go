@@ -411,6 +411,12 @@ bridgeDefaults:
 serviceMonitor:
   enabled: true
   namespace: openshift-user-workload-monitoring
+prometheusRule:
+  enabled: true
+  namespace: openshift-user-workload-monitoring
+grafanaDashboard:
+  enabled: true
+  namespace: openshift-user-workload-monitoring
 networkPolicy:
   enabled: true
 services:
@@ -450,6 +456,8 @@ services:
 		"Deployment/hok-ocp-http-over-kafka-operator",
 		"Role/hok-ocp-http-over-kafka-operator",
 		"RoleBinding/hok-ocp-http-over-kafka-operator",
+		"PrometheusRule/hok-ocp-http-over-kafka-alerts",
+		"ConfigMap/hok-ocp-http-over-kafka-grafana-dashboard",
 	} {
 		if _, ok := docs[want]; !ok {
 			t.Errorf("OpenShift/routing render missing %s (have: %v)", want, keysOf(docs))

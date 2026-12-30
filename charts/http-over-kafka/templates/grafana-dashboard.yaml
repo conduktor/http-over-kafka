@@ -1,0 +1,19 @@
+{{- if .Values.grafanaDashboard.enabled }}
+{{- $fullname := include "http-over-kafka.fullname" . -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-grafana-dashboard
+  {{- if .Values.grafanaDashboard.namespace }}
+  namespace: {{ .Values.grafanaDashboard.namespace }}
+  {{- end }}
+  labels:
+    {{- include "http-over-kafka.labels" . | nindent 4 }}
+    grafana_dashboard: "1"
+    {{- with .Values.grafanaDashboard.additionalLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+data:
+  http-over-kafka.json: |-
+{{ .Files.Get "dashboards/http-over-kafka.json" | indent 4 }}
+{{- end }}

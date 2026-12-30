@@ -114,11 +114,12 @@ type lane struct {
 // attempt is what this process knows about the record a lane is working on.
 // It survives a new store generation, not a restart.
 type attempt struct {
-	offset    int64
-	requestID string
-	id        string // written into "started"; recognizes our own marker
-	called    bool   // B may have received the request
-	resp      *wire.Response
+	offset       int64
+	requestID    string
+	id           string // written into "started"; recognizes our own marker
+	called       bool   // B may have received the request
+	resp         *wire.Response
+	degradeLevel int // 0=full, 1=strip response to FaultResponseTooLarge, 2=also omit Result.Command.Body
 }
 
 func newAttemptID() string {
@@ -1167,7 +1168,7 @@ func (w *partition) process(l *lane, rec *kgo.Record, g uint64) error {
 		// "started": B was, or may have been, called for this very command.
 		if e.Attempt == cur.id {
 			if cur.resp != nil {
-				return w.complete(rec, cmd, *cur.resp, true, g)
+				return w.completeAttempt(rec, cmd, cur, g)
 			}
 			if !cur.called {
 				if op, err := spec.Check(cmd); err == nil {
@@ -1221,7 +1222,7 @@ func (w *partition) process(l *lane, rec *kgo.Record, g uint64) error {
 				"; a request with an Idempotency-Key it has not seen is not executed before then"), false, g)
 	}
 	if cur.resp != nil {
-		return w.complete(rec, cmd, *cur.resp, true, g)
+		return w.completeAttempt(rec, cmd, cur, g)
 	}
 	if cur.called && !op.Replayable() {
 		return w.complete(rec, cmd, wire.FaultResponse(cmd.RequestID, wire.FaultOutcomeUnknown, "dedup entry lost after the call"), true, g)
@@ -1241,6 +1242,9 @@ func (w *partition) execute(rec *kgo.Record, cmd wire.Command, op *apispec.Opera
 
 	t := Timing{RequestID: cmd.RequestID, OperationID: op.ID}
 	t0 := time.Now()
+	if !cmd.IssuedAt.IsZero() {
+		w.b.metrics.queueAge.ObserveDuration(max(0, t0.Sub(cmd.IssuedAt)))
+	}
 	key := cmd.DedupKey()
 	prev := w.entry(key)
 	priorAttempt := prev != nil && prev.RequestID == cmd.RequestID && prev.Phase == started && prev.Attempt != cur.id
@@ -1310,7 +1314,7 @@ func (w *partition) execute(rec *kgo.Record, cmd wire.Command, op *apispec.Opera
 	w.b.cfg.Hooks.afterUpstream(cmd.RequestID)
 
 	t2 := time.Now()
-	if err := w.complete(rec, cmd, resp, true, g); err != nil {
+	if err := w.completeAttempt(rec, cmd, cur, g); err != nil {
 		execSpan.SetError(err.Error())
 		return err
 	}
@@ -1328,23 +1332,112 @@ func (w *partition) execute(rec *kgo.Record, cmd wire.Command, op *apispec.Opera
 	return nil
 }
 
+func approxKafkaRecordBytes(r *kgo.Record) int64 {
+	if r == nil {
+		return 0
+	}
+	n := int64(len(r.Topic) + len(r.Key) + len(r.Value) + 512)
+	for _, h := range r.Headers {
+		n += int64(len(h.Key) + len(h.Value) + 8)
+	}
+	return n
+}
+
+func degradeOversizedResponse(requestID string, orig wire.Response, limit int64) wire.Response {
+	if orig.Fault != "" {
+		return orig
+	}
+	fr := wire.FaultResponse(requestID, wire.FaultResponseTooLarge,
+		fmt.Sprintf("encoded Kafka record exceeds topic max.message.bytes (%d bytes)", limit))
+	fr.UpstreamStatus = orig.Status
+	return fr
+}
+
+func (w *partition) completeAttempt(rec *kgo.Record, cmd wire.Command, cur *attempt, g uint64) error {
+	resp := *cur.resp
+	err := w.completeWithDegrade(rec, cmd, resp, true, g, cur.degradeLevel)
+	if err != nil && errors.Is(err, kerr.MessageTooLarge) && cur.degradeLevel < 2 {
+		cur.degradeLevel++
+		w.b.log.Warn("broker rejected post-execution TX 2 record as MESSAGE_TOO_LARGE; degrading body relay on retry to preserve at-most-once commit",
+			"requestId", cmd.RequestID, "partition", w.id, "degradeLevel", cur.degradeLevel)
+	}
+	return err
+}
+
 // complete publishes the outcome of cmd: Response, Result, and either its
 // dedup entry (ownEntry) or an "answered" marker, in one transaction.
 func (w *partition) complete(rec *kgo.Record, cmd wire.Command, resp wire.Response, ownEntry bool, g uint64) error {
-	res, err := wire.NewResult(cmd, resp, w.b.now())
-	if err != nil {
-		return fmt.Errorf("result: %w", err)
+	return w.completeWithDegrade(rec, cmd, resp, ownEntry, g, 0)
+}
+
+func (w *partition) completeWithDegrade(rec *kgo.Record, cmd wire.Command, resp wire.Response, ownEntry bool, g uint64, degradeLevel int) error {
+	// Capture original command fingerprint BEFORE any Result.Command.Body degradation
+	// so idempotency-key reuse verification in bridge-state remains exact.
+	origFingerprint := cmd.Fingerprint()
+	limit := w.b.resultMaxBytes.Load()
+	if limit <= 0 {
+		limit = kafkaenv.MaxMessageBytes
 	}
-	resultRec, err := wire.EncodeResult(res, w.b.cfg.Signer)
+
+	resCmd := cmd
+	degraded := false
+	if degradeLevel >= 1 && resp.Fault == "" {
+		resp = degradeOversizedResponse(cmd.RequestID, resp, limit)
+		degraded = true
+	}
+	if degradeLevel >= 2 {
+		resCmd.Body = wire.NewBody(nil)
+		degraded = true
+	}
+
+	buildResultAndReply := func(c wire.Command, r wire.Response) (wire.Result, *kgo.Record, *kgo.Record, bool, error) {
+		res, err := wire.NewResult(c, r, w.b.now())
+		if err != nil {
+			return wire.Result{}, nil, nil, false, fmt.Errorf("result: %w", err)
+		}
+		resRec, err := wire.EncodeResult(res, w.b.cfg.Signer)
+		if err != nil {
+			return wire.Result{}, nil, nil, false, err
+		}
+		resRec.Partition = w.id
+		repRec, hasRep := w.responseRecord(r, cmd.ReplyTo)
+		return res, resRec, repRec, hasRep, nil
+	}
+
+	res, resultRec, replyRec, hasReply, err := buildResultAndReply(resCmd, resp)
 	if err != nil {
 		return err
 	}
-	resultRec.Partition = w.id
-	out := []*kgo.Record{resultRec}
-	if r, ok := w.responseRecord(resp, cmd.ReplyTo); ok {
-		out = append(out, r)
+
+	// Proactive size guard when effective topic max.message.bytes was discovered via DescribeTopicConfigs.
+	if (approxKafkaRecordBytes(resultRec) > limit || (hasReply && approxKafkaRecordBytes(replyRec) > limit)) && resp.Fault == "" {
+		resp = degradeOversizedResponse(cmd.RequestID, resp, limit)
+		degraded = true
+		res, resultRec, replyRec, hasReply, err = buildResultAndReply(resCmd, resp)
+		if err != nil {
+			return err
+		}
 	}
-	e := &entry{RequestID: cmd.RequestID, Fingerprint: cmd.Fingerprint(), Phase: done, Outcome: res.Outcome, PurgeAfter: w.purgeAfter(cmd)}
+	if approxKafkaRecordBytes(resultRec) > limit && resCmd.Body.Len() > 0 {
+		if resp.Fault == "" {
+			resp = degradeOversizedResponse(cmd.RequestID, resp, limit)
+		}
+		resCmd.Body = wire.NewBody(nil)
+		degraded = true
+		res, resultRec, replyRec, hasReply, err = buildResultAndReply(resCmd, resp)
+		if err != nil {
+			return err
+		}
+	}
+	if degraded {
+		w.b.metrics.oversizedDegraded.Inc()
+	}
+
+	out := []*kgo.Record{resultRec}
+	if hasReply {
+		out = append(out, replyRec)
+	}
+	e := &entry{RequestID: cmd.RequestID, Fingerprint: origFingerprint, Phase: done, Outcome: res.Outcome, PurgeAfter: w.purgeAfter(cmd)}
 	key := answeredKey(cmd.RequestID)
 	if ownEntry {
 		key = cmd.DedupKey()
@@ -1392,6 +1485,9 @@ func (w *partition) readResponse(key string, e *entry) (wire.Response, error) {
 // replay answers an idempotent retry with the stored outcome. B is not called
 // and no Result is produced: the original already has one.
 func (w *partition) replay(l *lane, rec *kgo.Record, cmd wire.Command, e *entry, g uint64) error {
+	if !cmd.IssuedAt.IsZero() {
+		w.b.metrics.queueAge.ObserveDuration(max(0, time.Since(cmd.IssuedAt)))
+	}
 	w.mu.Lock()
 	l.replaying = true
 	w.mu.Unlock()

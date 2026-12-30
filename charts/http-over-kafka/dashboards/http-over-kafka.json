@@ -1,0 +1,140 @@
+{
+  "annotations": { "list": [] },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "title": "http-over-kafka — Data Plane, SRE & Security Overview",
+  "uid": "hok-enterprise-overview",
+  "version": 1,
+  "schemaVersion": 39,
+  "tags": ["http-over-kafka", "kafka", "conduktor", "sre"],
+  "templating": {
+    "list": [
+      {
+        "name": "service",
+        "type": "query",
+        "query": "label_values(hok_gateway_requests_total, service)",
+        "includeAll": true,
+        "multi": true
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Unauthentic / Forged Records (SecOps Alert)",
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "targets": [
+        {
+          "expr": "sum(increase(hok_audit_records_total{authenticity!=\"authentic\"}[5m])) or vector(0)",
+          "legendFormat": "forged/unverified"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "HTTP Throughput (req/s)",
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "targets": [
+        {
+          "expr": "sum(rate(hok_gateway_requests_total{service=~\"$service\"}[1m]))",
+          "legendFormat": "req/s"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Idempotent Replays Saved",
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "targets": [
+        {
+          "expr": "sum(increase(hok_bridge_replays_total{service=~\"$service\"}[1h]))",
+          "legendFormat": "replays (1h)"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Materialized CQRS Hit Rate",
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "targets": [
+        {
+          "expr": "sum(rate(hok_gateway_readmodel_requests_total{result=~\"hit|304|sse\"}[5m])) / clamp_min(sum(rate(hok_gateway_readmodel_requests_total[5m])), 0.001)",
+          "legendFormat": "hit ratio"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Gateway HTTP Latency P50 / P95 / P99 by Mode",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum by (le, mode) (rate(hok_gateway_request_duration_seconds_bucket{service=~\"$service\"}[1m])))",
+          "legendFormat": "{{mode}} P50"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, mode) (rate(hok_gateway_request_duration_seconds_bucket{service=~\"$service\"}[1m])))",
+          "legendFormat": "{{mode}} P95"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le, mode) (rate(hok_gateway_request_duration_seconds_bucket{service=~\"$service\"}[1m])))",
+          "legendFormat": "{{mode}} P99"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Bridge 2-Phase Execution & Kafka Queue Age (P95)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, service) (rate(hok_bridge_queue_age_seconds_bucket{service=~\"$service\"}[1m])))",
+          "legendFormat": "{{service}} queue age P95"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, phase) (rate(hok_bridge_phase_duration_seconds_bucket{service=~\"$service\"}[1m])))",
+          "legendFormat": "phase {{phase}} P95"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Process RSS Memory & Disk Dedup Store Bytes",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "targets": [
+        {
+          "expr": "hok_process_resident_memory_bytes",
+          "legendFormat": "{{pod}} RSS"
+        },
+        {
+          "expr": "hok_bridge_disk_bytes{service=~\"$service\"}",
+          "legendFormat": "{{service}} HOK_STATE_DIR disk"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "CloudEvents Derived vs Derivation Failures (DLQ)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "targets": [
+        {
+          "expr": "sum by (topic, type) (rate(hok_deriver_events_total{service=~\"$service\"}[1m]))",
+          "legendFormat": "{{topic}} / {{type}}"
+        },
+        {
+          "expr": "sum by (reason) (rate(hok_deriver_failures_total{service=~\"$service\"}[1m]))",
+          "legendFormat": "DLQ: {{reason}}"
+        }
+      ]
+    }
+  ]
+}

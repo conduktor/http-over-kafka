@@ -159,6 +159,12 @@ type Config struct {
 	// when services will be registered dynamically via SyncDynamicServices
 	// (e.g. from HOK_DYNAMIC_SPEC_DIR managed by hok-operator).
 	AllowEmptyServices bool
+	// ReadModelMaxEntities sets a global default entity cap per x-conduktor-read-model
+	// topic projector when the OpenAPI operation leaves maxEntities unset (0 = unbounded).
+	ReadModelMaxEntities int
+	// ReadModelMaxBytes sets a global default compressed memory cap per x-conduktor-read-model
+	// topic projector when the OpenAPI operation leaves maxBytes unset (0 = unbounded).
+	ReadModelMaxBytes int64
 }
 
 // Timing splits a mutation's time in the gateway.
@@ -315,7 +321,7 @@ func New(cfg Config) (*Gateway, error) {
 			projKey := op.ReadModel.ProjectionKey()
 			proj, exists := g.projectors[projKey]
 			if !exists {
-				proj = newTopicProjector(projKey, op.ReadModel, cfg.Brokers, cfg.Logger)
+				proj = newTopicProjector(projKey, op.ReadModel, cfg.Brokers, cfg.Logger, cfg.ReadModelMaxEntities, cfg.ReadModelMaxBytes)
 				g.projectors[projKey] = proj
 			}
 			proj.registerOp(op.ReadModel)
@@ -540,7 +546,7 @@ func (g *Gateway) activateSpecRuntime(name string, newSpec *apispec.Service, ens
 		projKey := op.ReadModel.ProjectionKey()
 		proj, exists := g.projectors[projKey]
 		if !exists {
-			proj = newTopicProjector(projKey, op.ReadModel, g.cfg.Brokers, g.log)
+			proj = newTopicProjector(projKey, op.ReadModel, g.cfg.Brokers, g.log, g.cfg.ReadModelMaxEntities, g.cfg.ReadModelMaxBytes)
 			proj.registerOp(op.ReadModel)
 			g.projectors[projKey] = proj
 			if g.projCtx != nil {
@@ -685,6 +691,18 @@ func (g *Gateway) Run(ctx context.Context) error {
 			return float64(best)
 		})
 		defer unreg()
+		unregBytes := gwReadModelBytes.Func(telemetry.Labels{"topic": t}, func() float64 {
+			g.projMu.RLock()
+			defer g.projMu.RUnlock()
+			best := int64(0)
+			for _, p := range g.projectors {
+				if p.topic == t {
+					best = max(best, p.approxMemoryBytes())
+				}
+			}
+			return float64(best)
+		})
+		defer unregBytes()
 	}
 	defer func() {
 		g.projMu.Lock()
@@ -1137,6 +1155,10 @@ func (sr *statusRecorder) Write(b []byte) (int, error) {
 
 func (sr *statusRecorder) Unwrap() http.ResponseWriter { return sr.ResponseWriter }
 
+func (sr *statusRecorder) Flush() {
+	_ = http.NewResponseController(sr.ResponseWriter).Flush()
+}
+
 // serviceName maps "orders", "orders:8080" or "orders.internal" to "orders":
 // A keeps calling its usual hostname, resolved to the gateway.
 func serviceName(host string) string {
@@ -1260,6 +1282,13 @@ func (g *Gateway) mutate(w http.ResponseWriter, r *http.Request, requestID strin
 			}
 			// The producer is idempotent and never cancels an in-flight
 			// record: an error means the command was not written.
+			if errors.Is(err, kerr.MessageTooLarge) {
+				log.Warn("command rejected by broker max.message.bytes", "err", err)
+				writeProblem(w, requestID, http.StatusRequestEntityTooLarge, ProblemPayloadTooLarge,
+					"Payload too large: the operation was not applied",
+					"the signed command record exceeds the Kafka topic max.message.bytes limit")
+				return
+			}
 			log.Warn("command produce failed", "err", err)
 			writeProblem(w, requestID, http.StatusServiceUnavailable, ProblemTransportUnavailable,
 				"Transport unavailable: the operation was not applied", "the command could not be published; it is safe to retry")

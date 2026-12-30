@@ -3,8 +3,10 @@ package apispec
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -35,6 +37,10 @@ type ReadModel struct {
 	MaxLag        time.Duration
 	OnUnavailable string
 	OnMiss        string
+	MaxEntities   int
+	MaxBytes      int64
+	IndexFields   []string
+	SSE           bool
 }
 
 var readModelFields = []string{
@@ -47,6 +53,10 @@ var readModelFields = []string{
 	"maxLag",
 	"onUnavailable",
 	"onMiss",
+	"maxEntities",
+	"maxBytes",
+	"indexFields",
+	"sse",
 }
 
 // ProjectionKey uniquely identifies the materialized view semantics of rm.
@@ -77,6 +87,7 @@ func parseReadModel(v any, segs []segment, o *openapi3.Operation, secrets Secret
 		Merge:         MergeReplace,
 		OnUnavailable: OnUnavailableFail,
 		OnMiss:        OnMissNotFound,
+		SSE:           true,
 	}
 
 	if rm.Topic, ok = m["topic"].(string); !ok || !topicRe.MatchString(rm.Topic) || rm.Topic == "." || rm.Topic == ".." {
@@ -249,5 +260,133 @@ func parseReadModel(v any, segs []segment, o *openapi3.Operation, secrets Secret
 		return nil, fmt.Errorf("onMiss %q cannot be used with collection: true", OnMissPassthrough)
 	}
 
+	if rawMaxEnt, exists := m["maxEntities"]; exists {
+		n, err := parsePositiveIntField("maxEntities", rawMaxEnt)
+		if err != nil {
+			return nil, err
+		}
+		rm.MaxEntities = n
+	}
+
+	if rawMaxBytes, exists := m["maxBytes"]; exists {
+		b, err := ParseByteSizeField("maxBytes", rawMaxBytes)
+		if err != nil {
+			return nil, err
+		}
+		rm.MaxBytes = b
+	}
+
+	if rawIdx, exists := m["indexFields"]; exists {
+		var fields []string
+		switch xs := rawIdx.(type) {
+		case []any:
+			for _, elem := range xs {
+				s, isStr := elem.(string)
+				s = strings.TrimSpace(s)
+				if !isStr || s == "" || s == "$key" {
+					return nil, fmt.Errorf("indexFields: %v must be a non-empty JSON field name", elem)
+				}
+				if !slices.Contains(fields, s) {
+					fields = append(fields, s)
+				}
+			}
+		case []string:
+			for _, s := range xs {
+				s = strings.TrimSpace(s)
+				if s == "" || s == "$key" {
+					return nil, fmt.Errorf("indexFields: %q must be a non-empty JSON field name", s)
+				}
+				if !slices.Contains(fields, s) {
+					fields = append(fields, s)
+				}
+			}
+		default:
+			return nil, errors.New("indexFields must be an array of JSON field names")
+		}
+		rm.IndexFields = fields
+	}
+
+	if rawSSE, exists := m["sse"]; exists {
+		b, isBool := rawSSE.(bool)
+		if !isBool {
+			return nil, errors.New("sse must be a boolean")
+		}
+		rm.SSE = b
+	}
+
 	return rm, nil
+}
+
+func parsePositiveIntField(name string, raw any) (int, error) {
+	switch x := raw.(type) {
+	case int:
+		if x <= 0 {
+			return 0, fmt.Errorf("%s must be a positive integer", name)
+		}
+		return x, nil
+	case int64:
+		if x <= 0 || x > math.MaxInt {
+			return 0, fmt.Errorf("%s must be a positive integer", name)
+		}
+		return int(x), nil
+	case float64:
+		if x <= 0 || x != math.Trunc(x) || x > math.MaxInt {
+			return 0, fmt.Errorf("%s must be a positive integer", name)
+		}
+		return int(x), nil
+	default:
+		return 0, fmt.Errorf("%s must be a positive integer", name)
+	}
+}
+
+// ParseByteSizeField parses a positive byte size expressed as an integer or
+// a human-readable string with optional KiB/MiB/GiB/KB/MB/GB/B suffix.
+func ParseByteSizeField(name string, raw any) (int64, error) {
+	switch x := raw.(type) {
+	case int:
+		if x <= 0 {
+			return 0, fmt.Errorf("%s must be positive", name)
+		}
+		return int64(x), nil
+	case int64:
+		if x <= 0 {
+			return 0, fmt.Errorf("%s must be positive", name)
+		}
+		return x, nil
+	case float64:
+		if x <= 0 || x != math.Trunc(x) || x > math.MaxInt64 {
+			return 0, fmt.Errorf("%s must be a positive integer or byte size string", name)
+		}
+		return int64(x), nil
+	case string:
+		s := strings.TrimSpace(x)
+		if s == "" {
+			return 0, fmt.Errorf("%s must not be empty", name)
+		}
+		type suffixMul struct {
+			suf string
+			mul int64
+		}
+		for _, sm := range []suffixMul{
+			{"GiB", 1 << 30}, {"MiB", 1 << 20}, {"KiB", 1 << 10},
+			{"GB", 1_000_000_000}, {"MB", 1_000_000}, {"KB", 1_000},
+			{"G", 1 << 30}, {"M", 1 << 20}, {"K", 1 << 10}, {"B", 1},
+		} {
+			if len(s) > len(sm.suf) && strings.EqualFold(s[len(s)-len(sm.suf):], sm.suf) {
+				numStr := strings.TrimSpace(s[:len(s)-len(sm.suf)])
+				n, err := strconv.ParseInt(numStr, 10, 64)
+				if err != nil || n <= 0 || n > math.MaxInt64/sm.mul {
+					return 0, fmt.Errorf("%s %q: invalid byte size", name, x)
+				}
+				return n * sm.mul, nil
+			}
+		}
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil || n <= 0 {
+			return 0, fmt.Errorf("%s %q: invalid byte size", name, x)
+		}
+		return n, nil
+	default:
+		return 0, fmt.Errorf("%s must be a positive integer or byte size string", name)
+	}
 }

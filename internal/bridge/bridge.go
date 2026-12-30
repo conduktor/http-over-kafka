@@ -18,6 +18,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -194,23 +196,27 @@ type Bridge struct {
 	tracer     *telemetry.Tracer
 	ownsTracer bool
 
-	connected   atomic.Bool
-	dropped     atomic.Int64
-	replays     atomic.Int64
-	openDiskFDs atomic.Int64
+	connected      atomic.Bool
+	dropped        atomic.Int64
+	replays        atomic.Int64
+	openDiskFDs    atomic.Int64
+	resultMaxBytes atomic.Int64
 }
 
 type bridgeMetrics struct {
-	reg           *telemetry.Registry
-	commands      *telemetry.CounterVec
-	replays       *telemetry.Counter
-	dropped       *telemetry.Counter
-	diskRestores  *telemetry.CounterVec
-	phaseStarted  *telemetry.Histogram
-	phaseUpstream *telemetry.Histogram
-	phaseComplete *telemetry.Histogram
-	phaseTotal    *telemetry.Histogram
-	dedupEntries  *telemetry.GaugeVec
+	reg               *telemetry.Registry
+	commands          *telemetry.CounterVec
+	replays           *telemetry.Counter
+	dropped           *telemetry.Counter
+	oversizedDegraded *telemetry.Counter
+	diskRestores      *telemetry.CounterVec
+	queueAge          *telemetry.Histogram
+	phaseStarted      *telemetry.Histogram
+	phaseUpstream     *telemetry.Histogram
+	phaseComplete     *telemetry.Histogram
+	phaseTotal        *telemetry.Histogram
+	dedupEntries      *telemetry.GaugeVec
+	diskBytes         *telemetry.GaugeVec
 }
 
 func newBridgeMetrics(reg *telemetry.Registry, service string) bridgeMetrics {
@@ -223,17 +229,25 @@ func newBridgeMetrics(reg *telemetry.Registry, service string) bridgeMetrics {
 		"Bridge command processing phase duration in seconds.",
 		telemetry.DefaultLatencyBuckets,
 	)
+	queueAges := reg.Histogram(
+		"hok_bridge_queue_age_seconds",
+		"Elapsed seconds between gateway command IssuedAt and bridge processing start.",
+		telemetry.DefaultLatencyBuckets,
+	)
 	return bridgeMetrics{
-		reg:           reg,
-		commands:      reg.Counter("hok_bridge_commands_total", "Commands settled by the bridge by service and outcome."),
-		replays:       reg.Counter("hok_bridge_replays_total", "Idempotent retries answered from the dedup store without calling upstream.").With(svcLabel),
-		dropped:       reg.Counter("hok_bridge_dropped_total", "Commands dropped without reply or result.").With(svcLabel),
-		diskRestores:  reg.Counter("hok_bridge_disk_restores_total", "Disk-backed dedup store restores by service and result (incremental, cold, fallback)."),
-		phaseStarted:  phases.With(telemetry.Labels{"service": service, "phase": "started"}),
-		phaseUpstream: phases.With(telemetry.Labels{"service": service, "phase": "upstream"}),
-		phaseComplete: phases.With(telemetry.Labels{"service": service, "phase": "complete"}),
-		phaseTotal:    phases.With(telemetry.Labels{"service": service, "phase": "total"}),
-		dedupEntries:  reg.Gauge("hok_bridge_dedup_entries", "Current in-memory dedup store entries across assigned partitions."),
+		reg:               reg,
+		commands:          reg.Counter("hok_bridge_commands_total", "Commands settled by the bridge by service and outcome."),
+		replays:           reg.Counter("hok_bridge_replays_total", "Idempotent retries answered from the dedup store without calling upstream.").With(svcLabel),
+		dropped:           reg.Counter("hok_bridge_dropped_total", "Commands dropped without reply or result.").With(svcLabel),
+		oversizedDegraded: reg.Counter("hok_bridge_oversized_records_degraded_total", "Post-execution results degraded to response_too_large so TX 2 fits within broker max.message.bytes.").With(svcLabel),
+		diskRestores:      reg.Counter("hok_bridge_disk_restores_total", "Disk-backed dedup store restores by service and result (incremental, cold, fallback)."),
+		queueAge:          queueAges.With(svcLabel),
+		phaseStarted:      phases.With(telemetry.Labels{"service": service, "phase": "started"}),
+		phaseUpstream:     phases.With(telemetry.Labels{"service": service, "phase": "upstream"}),
+		phaseComplete:     phases.With(telemetry.Labels{"service": service, "phase": "complete"}),
+		phaseTotal:        phases.With(telemetry.Labels{"service": service, "phase": "total"}),
+		dedupEntries:      reg.Gauge("hok_bridge_dedup_entries", "Current in-memory dedup store entries across assigned partitions."),
+		diskBytes:         reg.Gauge("hok_bridge_disk_bytes", "Total local disk bytes consumed by HOK_STATE_DIR checkpoints and cold responses across assigned partitions."),
 	}
 }
 
@@ -442,6 +456,29 @@ func (b *Bridge) DedupEntries() int {
 	return total
 }
 
+// DiskBytes returns the total disk footprint in bytes across assigned partitions when StateDir is configured.
+func (b *Bridge) DiskBytes() int64 {
+	if b.cfg.StateDir == "" {
+		return 0
+	}
+	b.mu.Lock()
+	partIDs := make([]int32, 0, len(b.workers))
+	for id := range b.workers {
+		partIDs = append(partIDs, id)
+	}
+	b.mu.Unlock()
+	var total int64
+	for _, id := range partIDs {
+		dir := partitionDiskDir(b.cfg.StateDir, b.cfg.Service, id)
+		for _, fname := range []string{diskSnapFile, diskWALFile, diskRespFile} {
+			if st, err := os.Stat(filepath.Join(dir, fname)); err == nil {
+				total += st.Size()
+			}
+		}
+	}
+	return total
+}
+
 // MetricsHandler returns an http.Handler serving the bridge's Prometheus registry.
 func (b *Bridge) MetricsHandler() http.Handler { return b.metrics.reg.Handler() }
 
@@ -474,6 +511,10 @@ func (b *Bridge) Run(ctx context.Context) error {
 		return float64(b.DedupEntries())
 	})
 	defer unregGauge()
+	unregDisk := b.metrics.diskBytes.Func(telemetry.Labels{"service": b.cfg.Service}, func() float64 {
+		return float64(b.DiskBytes())
+	})
+	defer unregDisk()
 	if b.ownsTracer && b.tracer != nil {
 		defer func() {
 			sctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -622,6 +663,18 @@ func (b *Bridge) prepareTopics(ctx context.Context) error {
 	if err := b.checkLayout(ctx, n); err != nil {
 		return err
 	}
+	maxByTopic := kafkaenv.TopicMaxMessageBytes(ctx, b.admin, resultTopic, b.stateTopic)
+	effMax := int64(kafkaenv.MaxMessageBytes)
+	for t, lim := range maxByTopic {
+		if int64(lim) < effMax {
+			effMax = int64(lim)
+		}
+		if lim < kafkaenv.MaxMessageBytes {
+			b.log.Warn("topic max.message.bytes is smaller than recommended 8 MiB; oversized post-execution results will degrade body relay to preserve TX 2 atomicity",
+				"topic", t, "maxMessageBytes", lim, "recommended", kafkaenv.MaxMessageBytes)
+		}
+	}
+	b.resultMaxBytes.Store(effMax)
 	b.partitions = n
 	return nil
 }
