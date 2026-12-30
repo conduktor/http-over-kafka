@@ -276,6 +276,7 @@ audit:
   enabled: true
 operator:
   enabled: true
+  clusterScoped: true
   reconcileInterval: "1s"
 specsConfigMap:
   files:
@@ -491,14 +492,59 @@ if [[ "$pk_code" != "201" ]] || [[ "$pk_id" != "$order_id" ]] || ! grep -qi '^Id
   exit 1
 fi
 
-echo "==> [6/6] Verifying live BridgedService self-service routing & removal via hok-operator..."
-kubectl -n "$NS" apply -f - >/dev/null <<'YAML'
+echo "==> [6/6] Verifying live multi-namespace BridgedService self-service routing & removal via hok-operator..."
+TEAM_NS="hok-team-warehouse"
+kubectl create namespace "$TEAM_NS" >/dev/null
+
+kubectl -n "$TEAM_NS" apply -f - >/dev/null <<'YAML'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: warehouse
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: warehouse
+  template:
+    metadata:
+      labels:
+        app: warehouse
+    spec:
+      containers:
+        - name: warehouse
+          image: hok-local/orders:e2e
+          imagePullPolicy: Never
+          env:
+            - name: ADDR
+              value: ":8081"
+          ports:
+            - containerPort: 8081
+          readinessProbe:
+            tcpSocket:
+              port: 8081
+            initialDelaySeconds: 1
+            periodSeconds: 2
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: warehouse
+spec:
+  selector:
+    app: warehouse
+  ports:
+    - port: 8081
+      targetPort: 8081
+---
 apiVersion: hok.conduktor.io/v1alpha1
 kind: BridgedService
 metadata:
   name: inventory
 spec:
-  upstream: "http://orders:8081"
+  # Unqualified cross-namespace Service URL -> automatically qualified by hok-operator
+  # to http://warehouse.hok-team-warehouse.svc:8081!
+  upstream: "http://warehouse:8081"
   bridge:
     replicas: 1
   openapiSpec: |
@@ -519,15 +565,17 @@ kind: BridgedService
 metadata:
   name: malformed
 spec:
-  upstream: "http://orders:8081"
+  upstream: "http://warehouse:8081"
   openapiSpec: "invalid: [[["
 YAML
+
+kubectl -n "$TEAM_NS" rollout status deploy/warehouse --timeout=90s >/dev/null
 
 inv_phase=""
 bad_phase=""
 for _ in $(seq 1 30); do
-  inv_phase="$(kubectl -n "$NS" get bridgedservice inventory -o jsonpath='{.status.phase}' 2>/dev/null || true)"
-  bad_phase="$(kubectl -n "$NS" get bridgedservice malformed -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+  inv_phase="$(kubectl -n "$TEAM_NS" get bridgedservice inventory -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+  bad_phase="$(kubectl -n "$TEAM_NS" get bridgedservice malformed -o jsonpath='{.status.phase}' 2>/dev/null || true)"
   if [[ "$inv_phase" == "Ready" && "$bad_phase" == "InvalidContract" ]]; then
     break
   fi
@@ -536,14 +584,13 @@ done
 
 if [[ "$inv_phase" != "Ready" || "$bad_phase" != "InvalidContract" ]]; then
   echo "e2e-k8s: BridgedService status mismatch (inventory=${inv_phase}, malformed=${bad_phase})" >&2
-  kubectl -n "$NS" get bridgedservices -o yaml >&2
+  kubectl -n "$TEAM_NS" get bridgedservices -o yaml >&2
   exit 1
 fi
 
 kubectl -n "$NS" rollout status deploy/hok-bridge-inventory --timeout=90s >/dev/null
 
-# Send a real HTTP mutation through hok-gateway to the dynamically onboarded "inventory" BridgedService
-# (proves zero-restart ConfigMap projection + dynamic Gateway routing + operator-deployed Bridge execution!).
+# Send a real HTTP mutation through hok-gateway to the dynamically onboarded cross-namespace "inventory" BridgedService!
 inv_routed=0
 for _ in $(seq 1 90); do
   icode="$(curl -s --max-time 10 -o "${TMP_DIR}/inv.json" -w '%{http_code}' \
@@ -564,8 +611,8 @@ if [[ "$inv_routed" != "1" ]]; then
   exit 1
 fi
 
-# Delete BridgedService 'inventory' and verify dynamic Gateway route drops to 404 & hok-bridge-inventory is GC'd.
-kubectl -n "$NS" delete bridgedservice inventory --wait=true >/dev/null
+# Delete BridgedService 'inventory' in TEAM_NS and verify dynamic Gateway route drops to 404 & hok-bridge-inventory in NS is GC'd.
+kubectl -n "$TEAM_NS" delete bridgedservice inventory --wait=true >/dev/null
 
 inv_removed=0
 for _ in $(seq 1 90); do

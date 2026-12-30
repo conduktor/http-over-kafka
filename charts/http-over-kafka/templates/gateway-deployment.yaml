@@ -24,6 +24,13 @@
 {{- $tlsMounts := include "http-over-kafka.kafkaTLSVolumeMounts" (dict "root" . "clientSecret" .Values.gateway.kafkaClientSecretName) -}}
 {{- $tlsVolumes := include "http-over-kafka.kafkaTLSVolumes" (dict "root" . "clientSecret" .Values.gateway.kafkaClientSecretName) -}}
 {{- $tlsEnv := include "http-over-kafka.kafkaTLSEnv" (dict "root" . "clientSecret" .Values.gateway.kafkaClientSecretName) -}}
+{{- $upTLSMounts := include "http-over-kafka.upstreamTLSVolumeMounts" . -}}
+{{- $upTLSVolumes := include "http-over-kafka.upstreamTLSVolumes" . -}}
+{{- $upTLSEnv := include "http-over-kafka.upstreamTLSEnv" . -}}
+{{- $gwTLS := .Values.gateway.tls | default dict -}}
+{{- if and $gwTLS.enabled (not $gwTLS.secretName) -}}
+{{- fail "gateway.tls.secretName is required when gateway.tls.enabled is true" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: {{ if $isStateful }}StatefulSet{{ else }}Deployment{{ end }}
 metadata:
@@ -203,6 +210,19 @@ spec:
             {{- if $tlsEnv }}
             {{- $tlsEnv | nindent 12 }}
             {{- end }}
+            {{- if $upTLSEnv }}
+            {{- $upTLSEnv | nindent 12 }}
+            {{- end }}
+            {{- if $gwTLS.enabled }}
+            - name: HOK_TLS_CERT_FILE
+              value: {{ printf "/etc/hok/gateway-tls/%s" ($gwTLS.certKey | default "tls.crt") | quote }}
+            - name: HOK_TLS_KEY_FILE
+              value: {{ printf "/etc/hok/gateway-tls/%s" ($gwTLS.keyKey | default "tls.key") | quote }}
+            {{- if $gwTLS.clientCASecretName }}
+            - name: HOK_TLS_CLIENT_CA_FILE
+              value: {{ printf "/etc/hok/gateway-client-ca/%s" ($gwTLS.clientCAKey | default "ca.crt") | quote }}
+            {{- end }}
+            {{- end }}
             {{- with .Values.kafka.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -227,7 +247,7 @@ spec:
             periodSeconds: 5
           resources:
             {{- toYaml .Values.gateway.resources | nindent 12 }}
-          {{- if or $specsCM .Values.operator.enabled $tlsMounts }}
+          {{- if or $specsCM .Values.operator.enabled $tlsMounts $upTLSMounts $gwTLS.enabled }}
           volumeMounts:
             {{- if $specsCM }}
             - name: openapi-specs
@@ -239,11 +259,24 @@ spec:
               mountPath: /etc/hok/dynamic-specs
               readOnly: true
             {{- end }}
+            {{- if $gwTLS.enabled }}
+            - name: gateway-tls
+              mountPath: /etc/hok/gateway-tls
+              readOnly: true
+            {{- if $gwTLS.clientCASecretName }}
+            - name: gateway-client-ca
+              mountPath: /etc/hok/gateway-client-ca
+              readOnly: true
+            {{- end }}
+            {{- end }}
             {{- if $tlsMounts }}
             {{- $tlsMounts | nindent 12 }}
             {{- end }}
+            {{- if $upTLSMounts }}
+            {{- $upTLSMounts | nindent 12 }}
+            {{- end }}
           {{- end }}
-      {{- if or $specsCM .Values.operator.enabled $tlsVolumes }}
+      {{- if or $specsCM .Values.operator.enabled $tlsVolumes $upTLSVolumes $gwTLS.enabled }}
       volumes:
         {{- if $specsCM }}
         - name: openapi-specs
@@ -256,8 +289,21 @@ spec:
             name: {{ printf "%s-dynamic-specs" $fullname | quote }}
             optional: true
         {{- end }}
+        {{- if $gwTLS.enabled }}
+        - name: gateway-tls
+          secret:
+            secretName: {{ $gwTLS.secretName | quote }}
+        {{- if $gwTLS.clientCASecretName }}
+        - name: gateway-client-ca
+          secret:
+            secretName: {{ $gwTLS.clientCASecretName | quote }}
+        {{- end }}
+        {{- end }}
         {{- if $tlsVolumes }}
         {{- $tlsVolumes | nindent 8 }}
+        {{- end }}
+        {{- if $upTLSVolumes }}
+        {{- $upTLSVolumes | nindent 8 }}
         {{- end }}
       {{- end }}
       {{- with .Values.gateway.nodeSelector }}

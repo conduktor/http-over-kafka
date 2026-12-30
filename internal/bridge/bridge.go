@@ -12,6 +12,7 @@ package bridge
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -56,8 +57,9 @@ type Config struct {
 	// Credentials are B's own credentials for operations whose contract
 	// requires one (D12). Checked at startup against every mutation.
 	Credentials apispec.Credentials
-	Upstream    string // B's base URL, e.g. http://payments:8082
-	Instance    string // for logs and fence records
+	Upstream    string      // B's base URL, e.g. http://payments:8082
+	UpstreamTLS *tls.Config // optional custom CA / live-reloading client mTLS for https:// Upstream
+	Instance    string      // for logs and fence records
 
 	// UpstreamTimeout bounds one call to B. Past it, the outcome is unknown.
 	// Keep it well under the group rebalance timeout (60s): a revoked
@@ -308,7 +310,7 @@ func New(cfg Config) (*Bridge, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	up, err := newUpstream(cfg.Upstream, cfg.UpstreamTimeout)
+	up, err := newUpstream(cfg.Upstream, cfg.UpstreamTimeout, cfg.UpstreamTLS)
 	if err != nil {
 		return nil, err
 	}

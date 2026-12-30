@@ -552,6 +552,45 @@ services:
 		t.Errorf("gateway PDB should be omitted when gateway.replicas=0")
 	}
 
+	// Verify Zero-Trust mTLS (gateway.tls + upstreamTLS + OpenShift reencrypt Route) and multi-namespace ClusterRole operator.
+	renderedMTLS, err := exec.Command(
+		helmBin, "template", "hok-zt", chartDir, "--namespace", "hok-system",
+		"--set", "gateway.tls.enabled=true",
+		"--set", "gateway.tls.secretName=gw-server-tls",
+		"--set", "gateway.tls.clientCASecretName=gw-client-ca",
+		"--set", "gateway.openshiftRoute.enabled=true",
+		"--set", "gateway.openshiftRoute.tls.termination=reencrypt",
+		"--set", "upstreamTLS.caSecretName=up-ca",
+		"--set", "upstreamTLS.clientSecretName=up-mtls-client",
+		"--set", "operator.enabled=true",
+		"--set", "operator.clusterScoped=true",
+	).CombinedOutput()
+	if err != nil {
+		t.Fatalf("Zero-Trust mTLS + ClusterRole operator render failed: %v\n%s", err, renderedMTLS)
+	}
+	mtlsDocs := decodeDocs(t, renderedMTLS)
+	for _, want := range []string{
+		"ClusterRole/hok-zt-http-over-kafka-operator-hok-system",
+		"ClusterRoleBinding/hok-zt-http-over-kafka-operator-hok-system",
+		"Route/hok-zt-http-over-kafka-gateway",
+	} {
+		if _, ok := mtlsDocs[want]; !ok {
+			t.Errorf("Zero-Trust render missing %s (have: %v)", want, keysOf(mtlsDocs))
+		}
+	}
+	for _, snippet := range []string{
+		"name: HOK_TLS_CERT_FILE",
+		"name: HOK_TLS_CLIENT_CA_FILE",
+		"name: HOK_UPSTREAM_TLS_CA_FILE",
+		"name: HOK_UPSTREAM_TLS_CERT_FILE",
+		"name: HOK_WATCH_NAMESPACES",
+		"termination: reencrypt",
+	} {
+		if !bytes.Contains(renderedMTLS, []byte(snippet)) {
+			t.Errorf("Zero-Trust render missing %q", snippet)
+		}
+	}
+
 	// 2. Schema and template fail-fast checks must reject invalid values.
 	for _, badOverride := range []string{
 		"gateway.kind=DaemonSet",

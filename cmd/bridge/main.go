@@ -41,6 +41,7 @@ import (
 	"github.com/conduktor/http-over-kafka/internal/identity"
 	"github.com/conduktor/http-over-kafka/internal/kafkaenv"
 	"github.com/conduktor/http-over-kafka/internal/telemetry"
+	"github.com/conduktor/http-over-kafka/internal/tlsreload"
 )
 
 var embeddedSpecs = map[string][]byte{"orders": api.Orders, "payments": api.Payments}
@@ -217,6 +218,8 @@ func config(logger *slog.Logger) (bridge.Config, string, apispec.LoadOptions, ti
 		creds, err = apispec.ParseCredentials(name, os.Getenv("HOK_UPSTREAM_CREDENTIALS"))
 		errs = append(errs, err)
 	}
+	upstreamTLS, upTLSErr := tlsreload.UpstreamClientTLSFromEnv()
+	errs = append(errs, upTLSErr)
 	return bridge.Config{
 		Service:              name,
 		Brokers:              brokers,
@@ -225,6 +228,7 @@ func config(logger *slog.Logger) (bridge.Config, string, apispec.LoadOptions, ti
 		Signer:               signer,
 		Credentials:          creds,
 		Upstream:             need("HOK_UPSTREAM"),
+		UpstreamTLS:          upstreamTLS,
 		Instance:             instance,
 		UpstreamTimeout:      dur("HOK_UPSTREAM_TIMEOUT", 15*time.Second),
 		IdempotencyRetention: dur("HOK_IDEMPOTENCY_RETENTION", 24*time.Hour),

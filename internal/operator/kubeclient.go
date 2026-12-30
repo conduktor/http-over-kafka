@@ -177,6 +177,59 @@ func (c *KubeClient) ListBridgedServices(ctx context.Context, namespace string) 
 	return list.Items, nil
 }
 
+// ListAllBridgedServices lists BridgedService custom resources across all namespaces
+// in the cluster (requires ClusterRole get/list on bridgedservices).
+func (c *KubeClient) ListAllBridgedServices(ctx context.Context) ([]BridgedService, error) {
+	p := "/apis/" + Group + "/" + Version + "/" + Resource
+	code, data, err := c.do(ctx, http.MethodGet, p, "", nil)
+	if err != nil {
+		return nil, err
+	}
+	if code < 200 || code >= 300 {
+		return nil, fmt.Errorf("list cluster bridgedservices (%d): %s", code, truncateMsg(data))
+	}
+	var list BridgedServiceList
+	if err := json.Unmarshal(data, &list); err != nil {
+		return nil, fmt.Errorf("decode cluster bridgedservice list: %w", err)
+	}
+	return list.Items, nil
+}
+
+// ListBridgedServicesAcross lists BridgedServices across watchNamespaces
+// ("*" for cluster-wide, explicit namespace list, or [defaultNS] when empty).
+func (c *KubeClient) ListBridgedServicesAcross(ctx context.Context, defaultNS string, watchNamespaces []string) ([]BridgedService, error) {
+	var cleaned []string
+	seen := map[string]bool{}
+	for _, raw := range watchNamespaces {
+		ns := strings.TrimSpace(raw)
+		if ns == "" {
+			continue
+		}
+		if ns == "*" {
+			return c.ListAllBridgedServices(ctx)
+		}
+		if !seen[ns] {
+			seen[ns] = true
+			cleaned = append(cleaned, ns)
+		}
+	}
+	if len(cleaned) == 0 {
+		return c.ListBridgedServices(ctx, defaultNS)
+	}
+	if len(cleaned) == 1 {
+		return c.ListBridgedServices(ctx, cleaned[0])
+	}
+	var out []BridgedService
+	for _, ns := range cleaned {
+		items, err := c.ListBridgedServices(ctx, ns)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, items...)
+	}
+	return out, nil
+}
+
 // GetConfigMapData fetches the `.data` map of a Kubernetes ConfigMap.
 func (c *KubeClient) GetConfigMapData(ctx context.Context, namespace, name string) (map[string]string, error) {
 	data, found, err := c.GetConfigMapDataIfExists(ctx, namespace, name)
@@ -250,6 +303,50 @@ func (c *KubeClient) CleanupOwnedExcept(ctx context.Context, collectionAPIPath, 
 		// Defense in depth: verify labels locally even if a test server ignored query parameters.
 		if item.Metadata.Labels["app.kubernetes.io/managed-by"] != FieldManager ||
 			item.Metadata.Labels[LabelCRUID] != crUID {
+			continue
+		}
+		if err := c.DeleteIfExists(ctx, collectionAPIPath+"/"+url.PathEscape(name)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CleanupOrphanedCrossNamespaceResources garbage-collects operator-managed
+// child resources in the platform namespace that were projected from a remote
+// namespace BridgedService CR (marked hok.conduktor.io/cross-namespace=true)
+// whose CR UID is no longer present in activeCRUIDs.
+func (c *KubeClient) CleanupOrphanedCrossNamespaceResources(ctx context.Context, collectionAPIPath string, activeCRUIDs map[string]bool) error {
+	sel := "app.kubernetes.io/managed-by=" + FieldManager + ",hok.conduktor.io/cross-namespace=true"
+	code, data, err := c.do(ctx, http.MethodGet, collectionAPIPath+"?labelSelector="+url.QueryEscape(sel), "", nil)
+	if err != nil {
+		return err
+	}
+	if code == http.StatusNotFound {
+		return nil
+	}
+	if code < 200 || code >= 300 {
+		return fmt.Errorf("list cross-namespace resources %s (%d): %s", collectionAPIPath, code, truncateMsg(data))
+	}
+	var list struct {
+		Items []struct {
+			Metadata struct {
+				Name   string            `json:"name"`
+				Labels map[string]string `json:"labels"`
+			} `json:"metadata"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(data, &list); err != nil {
+		return fmt.Errorf("decode cross-namespace list %s: %w", collectionAPIPath, err)
+	}
+	for _, item := range list.Items {
+		name := strings.TrimSpace(item.Metadata.Name)
+		uid := strings.TrimSpace(item.Metadata.Labels[LabelCRUID])
+		if name == "" || uid == "" || activeCRUIDs[uid] {
+			continue
+		}
+		if item.Metadata.Labels["app.kubernetes.io/managed-by"] != FieldManager ||
+			item.Metadata.Labels["hok.conduktor.io/cross-namespace"] != "true" {
 			continue
 		}
 		if err := c.DeleteIfExists(ctx, collectionAPIPath+"/"+url.PathEscape(name)); err != nil {

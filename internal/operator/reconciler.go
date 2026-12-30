@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -40,6 +41,7 @@ var (
 // Config configures the BridgedService Kubernetes/OpenShift operator.
 type Config struct {
 	Namespace                    string
+	WatchNamespaces              []string
 	ReleaseInstance              string
 	StaticServices               []string
 	ManageStrimzi                bool
@@ -150,15 +152,16 @@ type dynamicGoodEntry struct {
 }
 
 type pendingReadyCR struct {
-	bs          *BridgedService
-	ns          string
-	crUID       string
-	ownerRefs   []OwnerReference
-	svcName     string
-	defaultMode apispec.Mode
-	rawSpec     []byte
-	eventTopics []string
-	hasDeriver  bool
+	bs               *BridgedService
+	ns               string
+	crUID            string
+	ownerRefs        []OwnerReference
+	svcName          string
+	resolvedUpstream string
+	defaultMode      apispec.Mode
+	rawSpec          []byte
+	eventTopics      []string
+	hasDeriver       bool
 }
 
 type strimziClusterGroup struct {
@@ -215,12 +218,12 @@ func (o *Operator) Run(ctx context.Context) error {
 	}
 }
 
-// ReconcileAll reconciles every BridgedService in the configured namespace once.
+// ReconcileAll reconciles every BridgedService across the configured namespace(s) once.
 func (o *Operator) ReconcileAll(ctx context.Context) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
-	items, err := o.kube.ListBridgedServices(ctx, o.cfg.Namespace)
+	items, err := o.kube.ListBridgedServicesAcross(ctx, o.cfg.Namespace, o.cfg.WatchNamespaces)
 	if err != nil {
 		reconcilesTotal.Inc(telemetry.Labels{"result": "list_error"})
 		return err
@@ -238,6 +241,9 @@ func (o *Operator) ReconcileAll(ctx context.Context) error {
 				return pi.Before(pj)
 			}
 			return ti < tj
+		}
+		if items[i].Metadata.Namespace != items[j].Metadata.Namespace {
+			return items[i].Metadata.Namespace < items[j].Metadata.Namespace
 		}
 		return items[i].Metadata.Name < items[j].Metadata.Name
 	})
@@ -373,11 +379,27 @@ func (o *Operator) ReconcileAll(ctx context.Context) error {
 		}
 		o.lastKnownGood[pr.crUID] = dynamicGoodEntry{
 			Service:     pr.svcName,
-			Upstream:    strings.TrimSpace(pr.bs.Spec.Upstream),
+			Upstream:    pr.resolvedUpstream,
 			DefaultMode: string(pr.defaultMode),
 			RawSpec:     pr.rawSpec,
 		}
 		readyCRs = append(readyCRs, pr)
+	}
+
+	// Garbage-collect any cross-namespace child workloads in o.cfg.Namespace
+	// whose remote BridgedService CR was deleted.
+	if len(o.cfg.WatchNamespaces) > 0 {
+		opNS := url.PathEscape(o.cfg.Namespace)
+		for _, colPath := range []string{
+			"/apis/policy/v1/namespaces/" + opNS + "/poddisruptionbudgets",
+			"/apis/apps/v1/namespaces/" + opNS + "/deployments",
+			"/api/v1/namespaces/" + opNS + "/configmaps",
+		} {
+			if gcErr := o.kube.CleanupOrphanedCrossNamespaceResources(ctx, colPath, activeUIDs); gcErr != nil {
+				hadErr = true
+				o.cfg.Logger.Error("cross-namespace orphan cleanup failed", "path", colPath, "err", gcErr)
+			}
+		}
 	}
 
 	// Always project dynamic services + OpenAPI contracts into the dedicated dynamic Gateway ConfigMap
@@ -593,10 +615,14 @@ func (o *Operator) reconcileOneWorkloads(ctx context.Context, ns, svcName string
 		generatedRoutes = gb.Routes
 	}
 
+	resolvedUpstream := qualifyCrossNamespaceUpstream(strings.TrimSpace(bs.Spec.Upstream), ns, o.cfg.Namespace)
+	workloadNS := o.cfg.Namespace
+	crossNS := ns != workloadNS
+
 	crUID := crUIDOf(bs)
-	var ownerRefs []OwnerReference
+	var sameNSOwnerRefs []OwnerReference
 	if bs.Metadata.UID != "" {
-		ownerRefs = append(ownerRefs, OwnerReference{
+		sameNSOwnerRefs = append(sameNSOwnerRefs, OwnerReference{
 			APIVersion:         APIVersion,
 			Kind:               Kind,
 			Name:               bs.Metadata.Name,
@@ -605,14 +631,26 @@ func (o *Operator) reconcileOneWorkloads(ctx context.Context, ns, svcName string
 			BlockOwnerDeletion: false,
 		})
 	}
+	var workloadOwnerRefs []OwnerReference
+	if !crossNS {
+		workloadOwnerRefs = sameNSOwnerRefs
+	}
+	addCrossNSLabels := func(m map[string]string) map[string]string {
+		if crossNS {
+			m["hok.conduktor.io/cross-namespace"] = "true"
+			m["hok.conduktor.io/source-namespace"] = ns
+		}
+		return m
+	}
 
-	// 1. Reconcile per-service OpenAPI ConfigMap & clean up any renamed ConfigMap owned by this CR UID.
+	// 1. Reconcile per-service OpenAPI ConfigMap in the platform namespace & clean up any renamed ConfigMap owned by this CR UID.
 	specCMName := "hok-spec-" + svcName
-	cmBasePath := "/api/v1/namespaces/" + url.PathEscape(ns) + "/configmaps"
+	cmBasePath := "/api/v1/namespaces/" + url.PathEscape(workloadNS) + "/configmaps"
+	specCMLabels := addCrossNSLabels(o.resourceLabels("spec", svcName, crUID))
 	specCM := map[string]any{
 		"apiVersion": "v1",
 		"kind":       "ConfigMap",
-		"metadata":   o.childMeta(ns, specCMName, svcName, "spec", crUID, ownerRefs),
+		"metadata":   childMetaWithLabels(workloadNS, specCMName, specCMLabels, workloadOwnerRefs),
 		"data": map[string]string{
 			svcName + ".openapi.yaml": string(rawSpec),
 		},
@@ -635,9 +673,9 @@ func (o *Operator) reconcileOneWorkloads(ctx context.Context, ns, svcName string
 		}
 	}
 
-	// 3. Reconcile Bridge & Deriver Deployments + PDB, then clean up obsolete owned Deployments/PDBs.
-	deployBasePath := "/apis/apps/v1/namespaces/" + url.PathEscape(ns) + "/deployments"
-	pdbBasePath := "/apis/policy/v1/namespaces/" + url.PathEscape(ns) + "/poddisruptionbudgets"
+	// 3. Reconcile Bridge & Deriver Deployments + PDB in workloadNS, then clean up obsolete owned Deployments/PDBs.
+	deployBasePath := "/apis/apps/v1/namespaces/" + url.PathEscape(workloadNS) + "/deployments"
+	pdbBasePath := "/apis/policy/v1/namespaces/" + url.PathEscape(workloadNS) + "/poddisruptionbudgets"
 	keepDeploys := map[string]bool{}
 	keepPDBs := map[string]bool{}
 
@@ -647,14 +685,14 @@ func (o *Operator) reconcileOneWorkloads(ctx context.Context, ns, svcName string
 		if bs.Spec.Bridge != nil && bs.Spec.Bridge.Replicas != nil {
 			replicas = max(1, *bs.Spec.Bridge.Replicas)
 		}
-		deploy := o.buildBridgeDeployment(ns, svcName, specCMName, replicas, defaultMode, crUID, bs, ownerRefs)
+		deploy := o.buildBridgeDeployment(workloadNS, svcName, resolvedUpstream, specCMName, replicas, defaultMode, crUID, crossNS, ns, bs, workloadOwnerRefs)
 		if err := o.kube.Apply(ctx, deployBasePath+"/"+url.PathEscape(bridgeDeployName), deploy); err != nil {
 			_ = o.reportFailureStatus(ctx, ns, bs, svcName, PhaseError, "BridgeApplyFailed", err.Error())
 			return nil, err
 		}
 		keepDeploys[bridgeDeployName] = true
 		if replicas > 1 {
-			pdb := o.buildBridgePDB(ns, bridgeDeployName, svcName, crUID, ownerRefs)
+			pdb := o.buildBridgePDB(workloadNS, bridgeDeployName, svcName, crUID, crossNS, ns, workloadOwnerRefs)
 			if err := o.kube.Apply(ctx, pdbBasePath+"/"+url.PathEscape(bridgeDeployName), pdb); err != nil {
 				_ = o.reportFailureStatus(ctx, ns, bs, svcName, PhaseError, "PDBApplyFailed", err.Error())
 				return nil, err
@@ -665,7 +703,7 @@ func (o *Operator) reconcileOneWorkloads(ctx context.Context, ns, svcName string
 
 	if deriverEnabled {
 		deriverDeployName := "hok-deriver-" + svcName
-		deploy := o.buildDeriverDeployment(ns, svcName, specCMName, deriverInstID, defaultMode, crUID, bs, ownerRefs)
+		deploy := o.buildDeriverDeployment(workloadNS, svcName, specCMName, deriverInstID, defaultMode, crUID, crossNS, ns, bs, workloadOwnerRefs)
 		if err := o.kube.Apply(ctx, deployBasePath+"/"+url.PathEscape(deriverDeployName), deploy); err != nil {
 			_ = o.reportFailureStatus(ctx, ns, bs, svcName, PhaseError, "DeriverApplyFailed", err.Error())
 			return nil, err
@@ -682,7 +720,7 @@ func (o *Operator) reconcileOneWorkloads(ctx context.Context, ns, svcName string
 		return nil, err
 	}
 
-	// 4. Reconcile Gateway API HTTPRoutes (including all sharded routes) ONLY when ManageGatewayAPI is enabled.
+	// 4. Reconcile Gateway API HTTPRoutes in the CR's own namespace ONLY when ManageGatewayAPI is enabled.
 	if o.cfg.ManageGatewayAPI {
 		routeBasePath := "/apis/gateway.networking.k8s.io/v1/namespaces/" + url.PathEscape(ns) + "/httproutes"
 		keepRoutes := map[string]bool{}
@@ -697,7 +735,7 @@ func (o *Operator) reconcileOneWorkloads(ctx context.Context, ns, svcName string
 			manifest := map[string]any{
 				"apiVersion": rt.APIVersion,
 				"kind":       rt.Kind,
-				"metadata":   childMetaWithLabels(ns, rt.Metadata.Name, labels, ownerRefs),
+				"metadata":   childMetaWithLabels(ns, rt.Metadata.Name, labels, sameNSOwnerRefs),
 				"spec":       rt.Spec,
 			}
 			if err := o.kube.Apply(ctx, routeBasePath+"/"+url.PathEscape(rt.Metadata.Name), manifest); err != nil {
@@ -712,8 +750,7 @@ func (o *Operator) reconcileOneWorkloads(ctx context.Context, ns, svcName string
 		}
 	}
 
-	// If Strimzi is disabled on this CR (while ManageStrimzi=true), clean up any previously owned per-CR KafkaUsers
-	// (KafkaTopics are intentionally retained to prevent accidental topic/data loss).
+	// If Strimzi is disabled on this CR (while ManageStrimzi=true), clean up any previously owned per-CR KafkaUsers.
 	if o.cfg.ManageStrimzi && (bs.Spec.Strimzi == nil || !bs.Spec.Strimzi.Enabled) {
 		userBasePath := "/apis/kafka.strimzi.io/v1/namespaces/" + url.PathEscape(ns) + "/kafkausers"
 		if err := o.kube.CleanupOwnedExcept(ctx, userBasePath, crUID, nil); err != nil {
@@ -723,15 +760,16 @@ func (o *Operator) reconcileOneWorkloads(ctx context.Context, ns, svcName string
 	}
 
 	return &pendingReadyCR{
-		bs:          bs,
-		ns:          ns,
-		crUID:       crUID,
-		ownerRefs:   ownerRefs,
-		svcName:     svcName,
-		defaultMode: defaultMode,
-		rawSpec:     rawSpec,
-		eventTopics: eventTopics,
-		hasDeriver:  deriverEnabled,
+		bs:               bs,
+		ns:               ns,
+		crUID:            crUID,
+		ownerRefs:        sameNSOwnerRefs,
+		svcName:          svcName,
+		resolvedUpstream: resolvedUpstream,
+		defaultMode:      defaultMode,
+		rawSpec:          rawSpec,
+		eventTopics:      eventTopics,
+		hasDeriver:       deriverEnabled,
 	}, nil
 }
 
@@ -912,7 +950,7 @@ func containerSecurityContext() map[string]any {
 	}
 }
 
-func (o *Operator) buildBridgeDeployment(ns, svcName, specCMName string, replicas int, defaultMode apispec.Mode, crUID string, bs *BridgedService, ownerRefs []OwnerReference) map[string]any {
+func (o *Operator) buildBridgeDeployment(ns, svcName, upstreamURL, specCMName string, replicas int, defaultMode apispec.Mode, crUID string, crossNS bool, srcNS string, bs *BridgedService, ownerRefs []OwnerReference) map[string]any {
 	br := bs.Spec.Bridge
 	upTimeout := "15s"
 	retention := "24h"
@@ -942,7 +980,7 @@ func (o *Operator) buildBridgeDeployment(ns, svcName, specCMName string, replica
 		{"name": "HOK_SPEC_WATCH_INTERVAL", "value": o.cfg.SpecWatchInterval},
 		{"name": "KAFKA_BROKERS", "value": o.cfg.KafkaBrokers},
 		{"name": "HOK_SERVICE", "value": svcName},
-		{"name": "HOK_UPSTREAM", "value": strings.TrimSpace(bs.Spec.Upstream)},
+		{"name": "HOK_UPSTREAM", "value": upstreamURL},
 		{"name": "HOK_BRIDGE_INSTANCE", "valueFrom": map[string]any{"fieldRef": map[string]any{"fieldPath": "metadata.name"}}},
 		{"name": "HOK_UPSTREAM_TIMEOUT", "value": upTimeout},
 		{"name": "HOK_IDEMPOTENCY_RETENTION", "value": retention},
@@ -1009,6 +1047,10 @@ func (o *Operator) buildBridgeDeployment(ns, svcName, specCMName string, replica
 
 	podLabels := o.podSelectorLabels("bridge", svcName)
 	metaLabels := o.resourceLabels("bridge", svcName, crUID)
+	if crossNS {
+		metaLabels["hok.conduktor.io/cross-namespace"] = "true"
+		metaLabels["hok.conduktor.io/source-namespace"] = srcNS
+	}
 	podSpec := map[string]any{
 		"automountServiceAccountToken": false,
 		"securityContext":              o.podSecurityContext(),
@@ -1034,7 +1076,7 @@ func (o *Operator) buildBridgeDeployment(ns, svcName, specCMName string, replica
 	}
 }
 
-func (o *Operator) buildDeriverDeployment(ns, svcName, specCMName, instID string, defaultMode apispec.Mode, crUID string, bs *BridgedService, ownerRefs []OwnerReference) map[string]any {
+func (o *Operator) buildDeriverDeployment(ns, svcName, specCMName, instID string, defaultMode apispec.Mode, crUID string, crossNS bool, srcNS string, bs *BridgedService, ownerRefs []OwnerReference) map[string]any {
 	drv := bs.Spec.Deriver
 	sessTimeout := "10s"
 	dedupWin := "168h"
@@ -1113,6 +1155,10 @@ func (o *Operator) buildDeriverDeployment(ns, svcName, specCMName, instID string
 
 	podLabels := o.podSelectorLabels("deriver", svcName)
 	metaLabels := o.resourceLabels("deriver", svcName, crUID)
+	if crossNS {
+		metaLabels["hok.conduktor.io/cross-namespace"] = "true"
+		metaLabels["hok.conduktor.io/source-namespace"] = srcNS
+	}
 	podSpec := map[string]any{
 		"automountServiceAccountToken": false,
 		"securityContext":              o.podSecurityContext(),
@@ -1166,9 +1212,13 @@ func (o *Operator) appendKafkaTLSAndExtra(env, mounts, volumes []map[string]any,
 	return env, mounts, volumes
 }
 
-func (o *Operator) buildBridgePDB(ns, name, svcName, crUID string, ownerRefs []OwnerReference) map[string]any {
+func (o *Operator) buildBridgePDB(ns, name, svcName, crUID string, crossNS bool, srcNS string, ownerRefs []OwnerReference) map[string]any {
 	podLabels := o.podSelectorLabels("bridge", svcName)
 	metaLabels := o.resourceLabels("bridge", svcName, crUID)
+	if crossNS {
+		metaLabels["hok.conduktor.io/cross-namespace"] = "true"
+		metaLabels["hok.conduktor.io/source-namespace"] = srcNS
+	}
 	return map[string]any{
 		"apiVersion": "policy/v1",
 		"kind":       "PodDisruptionBudget",
@@ -1199,10 +1249,6 @@ func (o *Operator) resourceLabels(component, svcName, crUID string) map[string]s
 		m[LabelCRUID] = crUID
 	}
 	return m
-}
-
-func (o *Operator) childMeta(ns, name, svcName, component, crUID string, ownerRefs []OwnerReference) map[string]any {
-	return childMetaWithLabels(ns, name, o.resourceLabels(component, svcName, crUID), ownerRefs)
 }
 
 func childMetaWithLabels(ns, name string, labels map[string]string, ownerRefs []OwnerReference) map[string]any {
@@ -1267,6 +1313,30 @@ func defaultDeriverInstance(svcName string) string {
 	sum := sha256.Sum256([]byte(svcName))
 	prefix := strings.TrimRight(svcName[:30], "-")
 	return "drv-" + prefix + "-" + hex.EncodeToString(sum[:])[:6] + "-1"
+}
+
+// qualifyCrossNamespaceUpstream rewrites an unqualified Kubernetes Service URL
+// (e.g. "http://billing:8085") declared in crNS into "http://billing.<crNS>.svc:8085"
+// when the data-plane pods run in a different namespace (opNS).
+func qualifyCrossNamespaceUpstream(rawURL, crNS, opNS string) string {
+	if rawURL == "" || crNS == "" || crNS == opNS {
+		return rawURL
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Host == "" {
+		return rawURL
+	}
+	host := u.Hostname()
+	if host == "" || host == "localhost" || strings.Contains(host, ".") || net.ParseIP(host) != nil {
+		return rawURL
+	}
+	qualified := host + "." + crNS + ".svc"
+	if port := u.Port(); port != "" {
+		u.Host = net.JoinHostPort(qualified, port)
+	} else {
+		u.Host = qualified
+	}
+	return u.String()
 }
 
 func cloneLabels(in map[string]string) map[string]string {

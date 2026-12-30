@@ -55,6 +55,7 @@ import (
 	"github.com/conduktor/http-over-kafka/internal/identity"
 	"github.com/conduktor/http-over-kafka/internal/kafkaenv"
 	"github.com/conduktor/http-over-kafka/internal/telemetry"
+	"github.com/conduktor/http-over-kafka/internal/tlsreload"
 )
 
 var embeddedSpecs = map[string][]byte{"orders": api.Orders, "payments": api.Payments}
@@ -152,9 +153,14 @@ func run() error {
 		}
 	}
 
+	serverTLS, err := tlsreload.ServerTLSFromEnv()
+	if err != nil {
+		return err
+	}
 	srv := &http.Server{
 		Addr:              envOr("ADDR", ":8080"),
 		Handler:           g,
+		TLSConfig:         serverTLS,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      cfg.Timeout + 30*time.Second,
@@ -162,9 +168,15 @@ func run() error {
 	}
 	admin := &http.Server{Addr: envOr("HOK_ADMIN_ADDR", ":9080"), Handler: adminHandler(g), ReadHeaderTimeout: 5 * time.Second}
 	srvErr := make(chan error, 2)
-	go func() { srvErr <- srv.ListenAndServe() }()
+	go func() {
+		if serverTLS != nil {
+			srvErr <- srv.ListenAndServeTLS("", "")
+			return
+		}
+		srvErr <- srv.ListenAndServe()
+	}()
 	go func() { srvErr <- admin.ListenAndServe() }()
-	logger.Info("gateway listening", "addr", srv.Addr, "admin", admin.Addr, "instance", cfg.Instance)
+	logger.Info("gateway listening", "addr", srv.Addr, "tls", serverTLS != nil, "admin", admin.Addr, "instance", cfg.Instance)
 
 	select {
 	case <-ctx.Done():
@@ -292,6 +304,8 @@ func config(logger *slog.Logger) (gateway.Config, map[string]string, apispec.Loa
 			}
 		}
 	}
+	upstreamTLS, upTLSErr := tlsreload.UpstreamClientTLSFromEnv()
+	errs = append(errs, upTLSErr)
 	dynamicDir := strings.TrimSpace(os.Getenv("HOK_DYNAMIC_SPEC_DIR"))
 	cfg := gateway.Config{
 		Instance:             need("HOK_GATEWAY_INSTANCE"),
@@ -303,6 +317,7 @@ func config(logger *slog.Logger) (gateway.Config, map[string]string, apispec.Loa
 		Timeout:              dur("HOK_REQUEST_TIMEOUT", 10*time.Second),
 		CommandTTL:           dur("HOK_COMMAND_TTL", 5*time.Minute),
 		Partitions:           int32(partitions),
+		UpstreamTLS:          upstreamTLS,
 		Logger:               logger,
 		AllowEmptyServices:   dynamicDir != "",
 		ReadModelMaxEntities: rmMaxEntities,

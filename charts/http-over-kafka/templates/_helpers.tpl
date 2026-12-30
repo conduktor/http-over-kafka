@@ -189,3 +189,52 @@ Kafka TLS / mTLS Secret volumes for a workload.
     secretName: {{ $clientSecret | quote }}
 {{- end -}}
 {{- end }}
+
+{{/*
+Outbound Upstream TLS / mTLS environment variables, volumeMounts, and volumes.
+*/}}
+{{- define "http-over-kafka.upstreamTLSEnv" -}}
+{{- $u := .Values.upstreamTLS | default dict -}}
+{{- if $u.caSecretName }}
+- name: HOK_UPSTREAM_TLS_CA_FILE
+  value: {{ printf "/etc/hok/upstream-ca/%s" ($u.caCertKey | default "ca.crt") | quote }}
+{{- end }}
+{{- if $u.clientSecretName }}
+- name: HOK_UPSTREAM_TLS_CERT_FILE
+  value: {{ printf "/etc/hok/upstream-client/%s" ($u.clientCertKey | default "tls.crt") | quote }}
+- name: HOK_UPSTREAM_TLS_KEY_FILE
+  value: {{ printf "/etc/hok/upstream-client/%s" ($u.clientKeyKey | default "tls.key") | quote }}
+{{- end }}
+{{- if $u.serverName }}
+- name: HOK_UPSTREAM_TLS_SERVER_NAME
+  value: {{ $u.serverName | quote }}
+{{- end -}}
+{{- end }}
+
+{{- define "http-over-kafka.upstreamTLSVolumeMounts" -}}
+{{- $u := .Values.upstreamTLS | default dict -}}
+{{- if $u.caSecretName }}
+- name: upstream-tls-ca
+  mountPath: /etc/hok/upstream-ca
+  readOnly: true
+{{- end }}
+{{- if $u.clientSecretName }}
+- name: upstream-tls-client
+  mountPath: /etc/hok/upstream-client
+  readOnly: true
+{{- end -}}
+{{- end }}
+
+{{- define "http-over-kafka.upstreamTLSVolumes" -}}
+{{- $u := .Values.upstreamTLS | default dict -}}
+{{- if $u.caSecretName }}
+- name: upstream-tls-ca
+  secret:
+    secretName: {{ $u.caSecretName | quote }}
+{{- end }}
+{{- if $u.clientSecretName }}
+- name: upstream-tls-client
+  secret:
+    secretName: {{ $u.clientSecretName | quote }}
+{{- end -}}
+{{- end }}

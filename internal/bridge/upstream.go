@@ -3,6 +3,7 @@ package bridge
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -41,7 +42,7 @@ type upstream struct {
 
 func (u *upstream) setSpec(s *apispec.Service) { u.specPtr.Store(s) }
 
-func newUpstream(base string, timeout time.Duration) (*upstream, error) {
+func newUpstream(base string, timeout time.Duration, tlsCfgs ...*tls.Config) (*upstream, error) {
 	u, err := url.Parse(base)
 	if err != nil {
 		return nil, fmt.Errorf("upstream url: %w", err)
@@ -54,6 +55,9 @@ func newUpstream(base string, timeout time.Duration) (*upstream, error) {
 	// would make Go decompress and strip Content-Encoding behind its back.
 	tr.DisableCompression = true
 	tr.MaxIdleConnsPerHost = 64
+	if len(tlsCfgs) > 0 && tlsCfgs[0] != nil {
+		tr.TLSClientConfig = tlsCfgs[0]
+	}
 	return &upstream{
 		base: u,
 		client: &http.Client{

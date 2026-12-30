@@ -81,6 +81,15 @@ upstreamCredentials:
   existingSecret: ""
   secretKey: "HOK_UPSTREAM_CREDENTIALS"
 
+# Optional end-to-end Zero-Trust outbound HTTPS / mTLS configuration for upstream Service B calls.
+upstreamTLS:
+  caSecretName: ""
+  caCertKey: "ca.crt"
+  clientSecretName: ""
+  clientCertKey: "tls.crt"
+  clientKeyKey: "tls.key"
+  serverName: ""
+
 # Optional Confluent / Conduktor / Apicurio Schema Registry configuration for event derivers.
 schemaRegistry:
   url: ""
@@ -116,6 +125,14 @@ gateway:
   commandTTL: "5m"
   defaultMode: "" # Optional default mode ("sync", "observe", or "async") when x-conduktor-mode is unset
   passthroughUndeclared: false
+  # Optional inbound HTTPS / client mTLS on gateway traffic port (:8080) with live Secret hot-reload.
+  tls:
+    enabled: false
+    secretName: ""
+    certKey: "tls.crt"
+    keyKey: "tls.key"
+    clientCASecretName: ""
+    clientCAKey: "ca.crt"
   auth:
     # Caller authentication mode:
     # - "jwt": verify OIDC/JWT bearer tokens via inline keys or JWKS URL
@@ -330,6 +347,9 @@ operator:
   kafkaClientSecretName: ""
   adminPort: 9080
   reconcileInterval: "5s"
+  # Enable ClusterRole/ClusterRoleBinding to watch BridgedService CRs across multiple (or all "*") namespaces.
+  clusterScoped: false
+  watchNamespaces: []
   manageStrimzi: false
   manageGatewayAPI: false
   podAnnotations: {}

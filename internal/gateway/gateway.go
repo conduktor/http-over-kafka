@@ -11,6 +11,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -139,7 +140,10 @@ type Config struct {
 	Partitions int32
 	// Transport is used for GET/observe passthrough; nil means a pooled default.
 	Transport http.RoundTripper
-	Logger    *slog.Logger
+	// UpstreamTLS optionally configures custom CA trust and/or live-reloading
+	// client mTLS certificates for outbound HTTPS calls to upstream services.
+	UpstreamTLS *tls.Config
+	Logger      *slog.Logger
 	// OnTiming, when set, receives the gateway-side timing of every mutation
 	// that got a response. For latency analysis.
 	OnTiming func(Timing)
@@ -271,6 +275,9 @@ func New(cfg Config) (*Gateway, error) {
 		// As the bridge: the caller's Accept-Encoding is forwarded as is; Go
 		// adding its own would decompress and drop Content-Encoding.
 		t.DisableCompression = true
+		if cfg.UpstreamTLS != nil {
+			t.TLSClientConfig = cfg.UpstreamTLS
+		}
 		cfg.Transport = t
 	}
 	qSize := cfg.ObserveQueueSize

@@ -118,6 +118,12 @@ func run() error {
 			staticServices = append(staticServices, s)
 		}
 	}
+	var watchNamespaces []string
+	for entry := range strings.SplitSeq(os.Getenv("HOK_WATCH_NAMESPACES"), ",") {
+		if s := strings.TrimSpace(entry); s != "" {
+			watchNamespaces = append(watchNamespaces, s)
+		}
+	}
 
 	specsCM := strings.TrimSpace(os.Getenv("HOK_DYNAMIC_SPECS_CONFIGMAP"))
 	if specsCM == "" {
@@ -173,6 +179,7 @@ func run() error {
 
 	op := operator.New(operator.Config{
 		Namespace:                    os.Getenv("HOK_NAMESPACE"),
+		WatchNamespaces:              watchNamespaces,
 		ReleaseInstance:              os.Getenv("HOK_RELEASE_INSTANCE"),
 		StaticServices:               staticServices,
 		ManageStrimzi:                manageStrimzi,

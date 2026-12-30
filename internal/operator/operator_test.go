@@ -51,18 +51,32 @@ func newFakeAPIServer(t *testing.T, items []operator.BridgedService, cms map[str
 		}
 
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/apis/hok.conduktor.io/v1alpha1/namespaces/commerce/bridgedservices":
+		case r.Method == http.MethodGet && r.URL.Path == "/apis/hok.conduktor.io/v1alpha1/bridgedservices":
 			_ = json.NewEncoder(w).Encode(operator.BridgedServiceList{
 				APIVersion: operator.APIVersion,
 				Kind:       "BridgedServiceList",
 				Items:      f.services,
 			})
-		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/namespaces/commerce/configmaps/"):
-			name := strings.TrimPrefix(r.URL.Path, "/api/v1/namespaces/commerce/configmaps/")
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/apis/hok.conduktor.io/v1alpha1/namespaces/") && strings.HasSuffix(r.URL.Path, "/bridgedservices"):
+			ns := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/apis/hok.conduktor.io/v1alpha1/namespaces/"), "/bridgedservices")
+			var filtered []operator.BridgedService
+			for _, it := range f.services {
+				if it.Metadata.Namespace == "" || it.Metadata.Namespace == ns {
+					filtered = append(filtered, it)
+				}
+			}
+			_ = json.NewEncoder(w).Encode(operator.BridgedServiceList{
+				APIVersion: operator.APIVersion,
+				Kind:       "BridgedServiceList",
+				Items:      filtered,
+			})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/namespaces/") && strings.Contains(r.URL.Path, "/configmaps/"):
 			if appliedCM, ok := f.applied[r.URL.Path]; ok {
 				_ = json.NewEncoder(w).Encode(appliedCM)
 				return
 			}
+			idx := strings.Index(r.URL.Path, "/configmaps/")
+			name := r.URL.Path[idx+len("/configmaps/"):]
 			data, ok := f.configMaps[name]
 			if !ok {
 				http.NotFound(w, r)
@@ -396,3 +410,71 @@ func TestOperatorGatesDisabledStrimziAndGatewayAPIRBAC(t *testing.T) {
 }
 
 func boolPtr(b bool) *bool { return &b }
+
+func TestOperatorMultiNamespaceClusterScopedReconcileAndOrphanGC(t *testing.T) {
+	items := []operator.BridgedService{
+		{
+			APIVersion: operator.APIVersion,
+			Kind:       operator.Kind,
+			Metadata:   operator.KubeMeta{Name: "billing", Namespace: "team-billing", UID: "uid-team-billing"},
+			Spec: operator.BridgedServiceSpec{
+				Upstream:    "http://billing:8085",
+				OpenAPISpec: string(api.Payments),
+			},
+		},
+	}
+	fakeSrv, httpSrv := newFakeAPIServer(t, items, nil)
+	kube, err := operator.NewKubeClient(operator.KubeConfig{
+		BaseURL:    httpSrv.URL,
+		Token:      "tok",
+		HTTPClient: httpSrv.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	op := operator.New(operator.Config{
+		Namespace:             "hok-system",
+		WatchNamespaces:       []string{"*"},
+		GatewaySpecsConfigMap: "hok-dynamic-specs",
+		KafkaBrokers:          "kafka:9092",
+	}, kube)
+
+	if err := op.ReconcileAll(context.Background()); err != nil {
+		t.Fatalf("multi-namespace ReconcileAll: %v", err)
+	}
+	if fakeSrv.statusByCR["billing"].Phase != operator.PhaseReady {
+		t.Fatalf("expected billing CR Ready, got %+v", fakeSrv.statusByCR["billing"])
+	}
+
+	// Bridge workload lives in hok-system (protecting D10 private signing keys),
+	// with HOK_UPSTREAM automatically qualified to http://billing.team-billing.svc:8085
+	// and NO illegal cross-namespace ownerReferences!
+	brDeployRaw, _ := json.Marshal(fakeSrv.applied["/apis/apps/v1/namespaces/hok-system/deployments/hok-bridge-billing"])
+	if !strings.Contains(string(brDeployRaw), `"http://billing.team-billing.svc:8085"`) {
+		t.Fatalf("expected qualified cross-namespace upstream URL, got: %s", brDeployRaw)
+	}
+	if strings.Contains(string(brDeployRaw), `"ownerReferences"`) {
+		t.Fatalf("expected no cross-namespace ownerReferences on workload in hok-system: %s", brDeployRaw)
+	}
+
+	dynCMRaw, _ := json.Marshal(fakeSrv.applied["/api/v1/namespaces/hok-system/configmaps/hok-dynamic-specs"])
+	if !strings.Contains(string(dynCMRaw), `billing.team-billing.svc:8085`) {
+		t.Fatalf("expected qualified cross-namespace upstream in _services.json: %s", dynCMRaw)
+	}
+
+	// Delete the BridgedService CR in team-billing -> verify cross-namespace GC removes
+	// hok-bridge-billing, PDB, and hok-spec-billing in hok-system!
+	fakeSrv.mu.Lock()
+	fakeSrv.services = nil
+	fakeSrv.mu.Unlock()
+
+	if err := op.ReconcileAll(context.Background()); err != nil {
+		t.Fatalf("GC ReconcileAll: %v", err)
+	}
+	if _, exists := fakeSrv.applied["/apis/apps/v1/namespaces/hok-system/deployments/hok-bridge-billing"]; exists {
+		t.Fatal("expected orphaned cross-namespace bridge deployment to be garbage-collected")
+	}
+	if _, exists := fakeSrv.applied["/api/v1/namespaces/hok-system/configmaps/hok-spec-billing"]; exists {
+		t.Fatal("expected orphaned cross-namespace spec ConfigMap to be garbage-collected")
+	}
+}

@@ -16,6 +16,8 @@
 {{- $staticSvcs = append $staticSvcs .name -}}
 {{- end -}}
 {{- $tls := .Values.kafka.tls | default dict -}}
+{{- $watchNS := .Values.operator.watchNamespaces | default list -}}
+{{- $clusterScoped := or (.Values.operator.clusterScoped | default false) (gt (len $watchNS) 0) -}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -69,6 +71,47 @@ subjects:
     name: {{ $opSA }}
     namespace: {{ .Release.Namespace }}
 ---
+{{- if $clusterScoped }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $fullname }}-operator-{{ .Release.Namespace }}
+  labels:
+    {{- include "http-over-kafka.labels" . | nindent 4 }}
+    app.kubernetes.io/component: operator
+rules:
+  - apiGroups: ["hok.conduktor.io"]
+    resources: ["bridgedservices"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["hok.conduktor.io"]
+    resources: ["bridgedservices/status"]
+    verbs: ["get", "patch", "update"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list"]
+  {{- if .Values.operator.manageGatewayAPI }}
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["httproutes"]
+    verbs: ["get", "list", "create", "patch", "update", "delete"]
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $fullname }}-operator-{{ .Release.Namespace }}
+  labels:
+    {{- include "http-over-kafka.labels" . | nindent 4 }}
+    app.kubernetes.io/component: operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $fullname }}-operator-{{ .Release.Namespace }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $opSA }}
+    namespace: {{ .Release.Namespace }}
+---
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -130,6 +173,13 @@ spec:
                   fieldPath: metadata.namespace
             - name: HOK_RELEASE_INSTANCE
               value: {{ .Release.Name | quote }}
+            {{- if $watchNS }}
+            - name: HOK_WATCH_NAMESPACES
+              value: {{ join "," $watchNS | quote }}
+            {{- else if $clusterScoped }}
+            - name: HOK_WATCH_NAMESPACES
+              value: "*"
+            {{- end }}
             {{- if $staticSvcs }}
             - name: HOK_STATIC_SERVICES
               value: {{ join "," $staticSvcs | quote }}

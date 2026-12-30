@@ -1,10 +1,11 @@
 {{- if .Values.gateway.openshiftRoute.enabled }}
 {{- $fullname := include "http-over-kafka.fullname" . -}}
 {{- $gwName := printf "%s-gateway" (include "http-over-kafka.name" .) -}}
+{{- $gwTLS := .Values.gateway.tls | default dict -}}
 {{- if .Values.gateway.openshiftRoute.tls.enabled }}
 {{- $term := .Values.gateway.openshiftRoute.tls.termination | default "edge" -}}
-{{- if ne $term "edge" }}
-{{- fail (printf "gateway.openshiftRoute.tls.termination=%q is unsupported because gateway serves plaintext HTTP on :8080; use 'edge'" $term) }}
+{{- if and (ne $term "edge") (not $gwTLS.enabled) }}
+{{- fail (printf "gateway.openshiftRoute.tls.termination=%q requires gateway.tls.enabled=true (otherwise gateway serves plaintext HTTP on :8080; use 'edge')" $term) }}
 {{- end }}
 {{- end }}
 apiVersion: route.openshift.io/v1
@@ -34,7 +35,7 @@ spec:
     targetPort: http
   {{- if .Values.gateway.openshiftRoute.tls.enabled }}
   tls:
-    termination: edge
+    termination: {{ .Values.gateway.openshiftRoute.tls.termination | default "edge" }}
     insecureEdgeTerminationPolicy: {{ .Values.gateway.openshiftRoute.tls.insecureEdgeTerminationPolicy | default "Redirect" }}
     {{- if .Values.gateway.openshiftRoute.tls.certificate }}
     certificate: {{ .Values.gateway.openshiftRoute.tls.certificate | quote }}
@@ -44,6 +45,9 @@ spec:
     {{- end }}
     {{- if .Values.gateway.openshiftRoute.tls.caCertificate }}
     caCertificate: {{ .Values.gateway.openshiftRoute.tls.caCertificate | quote }}
+    {{- end }}
+    {{- if .Values.gateway.openshiftRoute.tls.destinationCACertificate }}
+    destinationCACertificate: {{ .Values.gateway.openshiftRoute.tls.destinationCACertificate | quote }}
     {{- end }}
   {{- end }}
   wildcardPolicy: None

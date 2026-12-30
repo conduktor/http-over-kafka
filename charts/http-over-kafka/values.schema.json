@@ -282,6 +282,18 @@
         "secretKey": { "type": "string" }
       }
     },
+    "upstreamTLS": {
+      "type": "object",
+      "title": "Upstream Outbound HTTPS / mTLS",
+      "properties": {
+        "caSecretName": { "type": "string" },
+        "caCertKey": { "type": "string" },
+        "clientSecretName": { "type": "string" },
+        "clientCertKey": { "type": "string" },
+        "clientKeyKey": { "type": "string" },
+        "serverName": { "type": "string" }
+      }
+    },
     "schemaRegistry": {
       "type": "object",
       "title": "Schema Registry",
@@ -332,6 +344,17 @@
         "commandTTL": { "type": "string", "minLength": 1 },
         "defaultMode": { "type": "string", "enum": ["", "sync", "observe", "async"] },
         "passthroughUndeclared": { "type": "boolean" },
+        "tls": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "secretName": { "type": "string" },
+            "certKey": { "type": "string" },
+            "keyKey": { "type": "string" },
+            "clientCASecretName": { "type": "string" },
+            "clientCAKey": { "type": "string" }
+          }
+        },
         "auth": {
           "type": "object",
           "properties": {
@@ -397,11 +420,12 @@
               "type": "object",
               "properties": {
                 "enabled": { "type": "boolean" },
-                "termination": { "type": "string", "enum": ["edge"] },
+                "termination": { "type": "string", "enum": ["edge", "reencrypt", "passthrough"] },
                 "insecureEdgeTerminationPolicy": { "type": "string", "enum": ["Redirect", "Allow", "None"] },
                 "certificate": { "type": "string" },
                 "key": { "type": "string" },
-                "caCertificate": { "type": "string" }
+                "caCertificate": { "type": "string" },
+                "destinationCACertificate": { "type": "string" }
               }
             }
           }
@@ -534,6 +558,8 @@
         "kafkaClientSecretName": { "type": "string" },
         "adminPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
         "reconcileInterval": { "type": "string", "minLength": 1 },
+        "clusterScoped": { "type": "boolean" },
+        "watchNamespaces": { "type": "array", "items": { "type": "string", "minLength": 1 } },
         "manageStrimzi": { "type": "boolean" },
         "manageGatewayAPI": { "type": "boolean" },
         "podAnnotations": { "$ref": "#/definitions/stringMap" },
