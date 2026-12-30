@@ -94,33 +94,26 @@ kubectl -n hok create secret generic hok-trusted-keys \
   --from-literal=HOK_TRUSTED_BRIDGE_KEYS="br-prod-1:<base64-32B-pub>"
 ```
 
-### Step 2 — Bridge-First Initial Bootstrap & HA Scale-Up (`SPEC D14`)
+### Step 2 — Install & Initial Traffic Cutover (`SPEC D14` & `D15`)
 
-> **Important (`SPEC D14` Genesis Rule):** When Kafka topics are pre-created via GitOps (`hok strimzi` / `hok conduktor`), a brand-new `bridge` establishes its `#genesis` deduplication boundary at startup and refuses to execute non-replayable commands written *before* its genesis memory existed (`502 outcome_unknown`). On the **very first install** of a `sync`/`async` service, let `bridge` reach readiness before opening external traffic to `gateway` (or install with `gateway.replicas=0`, wait for `bridge` rollout, then scale `gateway.replicas=3`).
+> **Initial Traffic Ordering (`SPEC D14` & `D15`):**
+> - **Auto-provisioned Kafka clusters (no Strimzi pre-created topics):** Install with `gateway.replicas=3` and `--wait` *before* attaching external ingress (`HTTPRoute` / `Route` / `Ingress`). `gateway` creates `http.requests.<svc>` (`D15`) while `bridge` establishes `#genesis` at offset `0` (`D14`) in a single atomic Helm rollout.
+> - **Pre-provisioned GitOps clusters (`hok strimzi` / `hok conduktor`) where external ingress already points to `hok-gateway`:** Because `http.requests.<svc>` already exists, install with `gateway.replicas=0` first, wait for `bridge` rollout to record `#genesis`, and then scale `gateway.replicas=3` so zero early commands arrive before genesis memory exists.
 
 ```bash
-# 1. Bootstrap bridges & derivers first on a brand-new cluster
 helm upgrade --install hok oci://ghcr.io/conduktor/charts/http-over-kafka \
-  --version 0.3.0 \
+  --version 0.4.0 \
   --namespace hok \
+  --wait \
   --set fullnameOverride="hok" \
   --set kafka.brokers="amq-streams-kafka-bootstrap.kafka.svc:9092" \
   --set identity.trustedKeys.existingSecret="hok-trusted-keys" \
   --set gateway.jwt.issuer="https://idp.example.com" \
   --set gateway.jwt.audience="http-over-kafka" \
   --set gateway.jwt.jwksUrl="https://idp.example.com/.well-known/jwks.json" \
-  --set gateway.replicas=0 \
-  --set bridgeDefaults.stateDir="/var/lib/hok/state" \
-  --set bridgeDefaults.stateSizeLimit="4Gi"
-
-kubectl -n hok rollout status deploy/hok-bridge-orders deploy/hok-bridge-payments
-
-# 2. Open multi-instance Gateway traffic + KEDA autoscaling + observability
-helm upgrade hok oci://ghcr.io/conduktor/charts/http-over-kafka \
-  --version 0.3.0 \
-  --namespace hok \
-  --reuse-values \
   --set gateway.replicas=3 \
+  --set bridgeDefaults.stateDir="/var/lib/hok/state" \
+  --set bridgeDefaults.stateSizeLimit="4Gi" \
   --set bridgeDefaults.keda.enabled=true \
   --set serviceMonitor.enabled=true \
   --set networkPolicy.enabled=true
@@ -151,7 +144,7 @@ openshift:
 image:
   repositoryPrefix: ghcr.io/conduktor/http-over-kafka
   separator: "/"
-  tag: "0.3.0-ubi9"
+  tag: "0.4.0-ubi9"
 
 kafka:
   brokers: "amq-streams-kafka-bootstrap.kafka.svc:9093"
@@ -230,11 +223,11 @@ networkPolicy:
 Passing `--build-arg GOFIPS140=v1.0.0` to [`Dockerfile.ubi`](../Dockerfile.ubi) embeds Go's validated FIPS 140-3 cryptographic module and enables FIPS 140-3 mode by default at startup without needing `GODEBUG=fips140=on` (ensure cluster manifests do not set `GODEBUG=fips140=off`):
 
 ```bash
-for cmd in gateway bridge deriver audit hok; do
+for cmd in gateway bridge deriver audit operator hok; do
   docker build -f Dockerfile.ubi \
     --build-arg CMD="$cmd" \
     --build-arg GOFIPS140=v1.0.0 \
-    -t "quay.io/my-org/http-over-kafka/${cmd}:0.3.0-ubi9-fips" .
+    -t "quay.io/my-org/http-over-kafka/${cmd}:0.4.0-ubi9-fips" .
 done
 ```
 
@@ -332,3 +325,44 @@ gateway:
     trustedHeader: "X-Authenticated-Caller" # Required when mode="trusted-header"
     trustedInstanceHeader: "X-Authenticated-Instance"
 ```
+
+---
+
+## 6. Self-Service `BridgedService` Kubernetes Operator (`hok.conduktor.io/v1alpha1`)
+
+When 20+ product squads share a cluster and you want application teams to onboard HTTP microservices without editing the central Helm `values.yaml`, enable the namespace-scoped **`hok-operator`** (`--set operator.enabled=true`; add `--set operator.manageStrimzi=true --set operator.manageGatewayAPI=true` when delegating Strimzi and Gateway API CR generation to the operator).
+
+The chart installs the [`BridgedService` CRD](../charts/http-over-kafka/crds/bridgedservices.hok.conduktor.io.yaml) (`kubectl get hoksvc`) and a pure-Go (`CGO_ENABLED=0`, OpenShift `restricted-v2` compliant) Server-Side Apply controller that reconciles child workloads and projects live routing metadata (`_services.json` + `<svc>.openapi.yaml`) into `<fullname>-dynamic-specs` (`HOK_DYNAMIC_SPEC_DIR`) for zero-restart Gateway onboarding:
+
+```yaml
+apiVersion: hok.conduktor.io/v1alpha1
+kind: BridgedService
+metadata:
+  name: orders
+  namespace: hok
+spec:
+  upstream: "http://orders.commerce.svc:8081"
+  openapiConfigMap:
+    name: orders-contract
+    key: orders.openapi.yaml
+  bridge:
+    replicas: 2
+    stateDir: "/var/lib/hok/state"
+    stateSizeLimit: "2Gi"
+  deriver:
+    enabled: true
+  strimzi:
+    enabled: true
+    cluster: amq-streams
+    partitions: 6
+    replicationFactor: 3
+  httpRoute:
+    enabled: true
+    parentName: openshift-default
+    parentNamespace: openshift-ingress
+    hostnames:
+      - orders.apps.ocp-prod.example.com
+```
+
+- **Fail-safe OpenAPI gate:** If a squad pushes an invalid OpenAPI contract, `hok-operator` sets `.status.phase = "InvalidContract"` (`Ready=False`) and preserves the last-known-good service contract in `<fullname>-dynamic-specs` while leaving running Bridge/Deriver pods untouched.
+- **Multi-CR Strimzi union & safe cleanup:** Across all Strimzi-enabled `BridgedService` CRs targeting the same cluster, `hok-operator` reconciles a unified `KafkaUser/hok-gateway` holding the union of service ACLs. Child `Deployment`s, `PodDisruptionBudget`s, per-service `KafkaUser`s, and `HTTPRoute`s carry controller `ownerReferences` and CR-UID labels for automatic cleanup on rename or `kubectl delete hoksvc orders` (Strimzi `KafkaTopic`s are retained when toggling `strimzi.enabled: false` to prevent accidental topic/data loss).

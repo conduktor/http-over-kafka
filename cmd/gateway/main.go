@@ -11,6 +11,7 @@
 //	HOK_UPSTREAM_CREDENTIALS  service.scheme=value,...  B's own credential for
 //	                     passthrough operations whose contract requires one (D12)
 //	HOK_SPEC_DIR          optional: <dir>/<name>.openapi.yaml; else the embedded demo specs
+//	HOK_DYNAMIC_SPEC_DIR  optional: <dir>/_services.json + <dir>/<name>.openapi.yaml (live BridgedService onboarding)
 //	HOK_DEFAULT_MODE      optional: sync|observe|async default mode when x-conduktor-mode is unset
 //	HOK_PASSTHROUGH_UNDECLARED  optional: true|false to proxy undeclared paths/methods directly to B
 //	HOK_AUTH_MODE         jwt (default), trusted-header, or anonymous
@@ -31,6 +32,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -40,6 +43,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -76,6 +80,20 @@ func run() error {
 	}
 	defer func() { _ = g.Close() }()
 
+	dynamicDir := strings.TrimSpace(os.Getenv("HOK_DYNAMIC_SPEC_DIR"))
+	passthroughUndeclared := strings.TrimSpace(os.Getenv("HOK_PASSTHROUGH_UNDECLARED")) == "true"
+	rawCreds := os.Getenv("HOK_UPSTREAM_CREDENTIALS")
+	var lastDynamicDigest [32]byte
+	var hasDynamicDigest bool
+	if dynamicDir != "" {
+		if digest, changed, syncErr := syncDynamicDir(g, dynamicDir, loadOpts, passthroughUndeclared, rawCreds, lastDynamicDigest, false); syncErr != nil {
+			logger.Warn("initial dynamic spec sync had errors", "dir", dynamicDir, "err", syncErr)
+		} else if changed {
+			lastDynamicDigest = digest
+			hasDynamicDigest = true
+		}
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	kafkaCtx, stopKafka := context.WithCancel(context.Background())
@@ -83,20 +101,55 @@ func run() error {
 	runErr := make(chan error, 1)
 	go func() { runErr <- g.Run(kafkaCtx) }()
 
-	if len(specFiles) > 0 {
+	if len(specFiles) > 0 || dynamicDir != "" {
 		hupCh := make(chan os.Signal, 1)
 		signal.Notify(hupCh, syscall.SIGHUP)
 		defer signal.Stop(hupCh)
-		go apispec.WatchFiles(kafkaCtx, apispec.WatchConfig{
-			Files:       specFiles,
-			LoadOptions: loadOpts,
-			Interval:    watchInterval,
-			SignalCh:    hupCh,
-			Logger:      logger,
-			Apply: func(svcName string, newSpec *apispec.Service, _ []byte) error {
-				return g.UpdateServiceSpec(svcName, newSpec)
-			},
-		})
+
+		var staticHup chan os.Signal
+		var dynHup chan os.Signal
+		switch {
+		case len(specFiles) > 0 && dynamicDir != "":
+			staticHup = make(chan os.Signal, 1)
+			dynHup = make(chan os.Signal, 1)
+			go func() {
+				for {
+					select {
+					case <-kafkaCtx.Done():
+						return
+					case sig := <-hupCh:
+						select {
+						case staticHup <- sig:
+						default:
+						}
+						select {
+						case dynHup <- sig:
+						default:
+						}
+					}
+				}
+			}()
+		case len(specFiles) > 0:
+			staticHup = hupCh
+		default:
+			dynHup = hupCh
+		}
+
+		if len(specFiles) > 0 {
+			go apispec.WatchFiles(kafkaCtx, apispec.WatchConfig{
+				Files:       specFiles,
+				LoadOptions: loadOpts,
+				Interval:    watchInterval,
+				SignalCh:    staticHup,
+				Logger:      logger,
+				Apply: func(svcName string, newSpec *apispec.Service, _ []byte) error {
+					return g.UpdateServiceSpec(svcName, newSpec)
+				},
+			})
+		}
+		if dynamicDir != "" {
+			go watchDynamicDir(kafkaCtx, g, dynamicDir, loadOpts, passthroughUndeclared, rawCreds, watchInterval, dynHup, logger, lastDynamicDigest, hasDynamicDigest)
+		}
 	}
 
 	srv := &http.Server{
@@ -211,6 +264,7 @@ func config(logger *slog.Logger) (gateway.Config, map[string]string, apispec.Loa
 	default:
 		errs = append(errs, fmt.Errorf("HOK_PASSTHROUGH_UNDECLARED %q: want true or false", v))
 	}
+	dynamicDir := strings.TrimSpace(os.Getenv("HOK_DYNAMIC_SPEC_DIR"))
 	cfg := gateway.Config{
 		Instance:           need("HOK_GATEWAY_INSTANCE"),
 		Auth:               auth,
@@ -222,14 +276,19 @@ func config(logger *slog.Logger) (gateway.Config, map[string]string, apispec.Loa
 		CommandTTL:         dur("HOK_COMMAND_TTL", 5*time.Minute),
 		Partitions:         int32(partitions),
 		Logger:             logger,
+		AllowEmptyServices: dynamicDir != "",
 	}
 	watchInterval, err := apispec.WatchIntervalFromEnv()
 	errs = append(errs, err)
 	loadOpts := apispec.LoadOptions{DefaultMode: defaultMode}
 	specFiles := map[string]string{}
 	specDir := os.Getenv("HOK_SPEC_DIR")
-	for entry := range strings.SplitSeq(need("HOK_SERVICES"), ",") {
-		if entry == "" {
+	rawServices := os.Getenv("HOK_SERVICES")
+	if strings.TrimSpace(rawServices) == "" && dynamicDir == "" {
+		errs = append(errs, errors.New("HOK_SERVICES is not set"))
+	}
+	for entry := range strings.SplitSeq(rawServices, ",") {
+		if strings.TrimSpace(entry) == "" {
 			continue
 		}
 		svc, specPath, err := service(strings.TrimSpace(entry), specDir, loadOpts)
@@ -280,4 +339,150 @@ func envOr(k, def string) string {
 		return v
 	}
 	return def
+}
+
+type dynamicServiceEntry struct {
+	Upstream    string `json:"upstream"`
+	DefaultMode string `json:"defaultMode,omitempty"`
+}
+
+func watchDynamicDir(
+	ctx context.Context,
+	g *gateway.Gateway,
+	dir string,
+	baseOpts apispec.LoadOptions,
+	passthroughUndeclared bool,
+	rawCreds string,
+	interval time.Duration,
+	sigCh <-chan os.Signal,
+	logger *slog.Logger,
+	lastDigest [32]byte,
+	hasDigest bool,
+) {
+	var tickerC <-chan time.Time
+	if interval > 0 {
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		tickerC = t.C
+	}
+	for {
+		var force bool
+		select {
+		case <-ctx.Done():
+			return
+		case <-tickerC:
+		case <-sigCh:
+			force = true
+		}
+		digest, changed, err := syncDynamicDir(g, dir, baseOpts, passthroughUndeclared, rawCreds, lastDigest, hasDigest && !force)
+		if err != nil {
+			logger.Warn("dynamic service sync failed; keeping previous routes", "dir", dir, "err", err)
+			continue
+		}
+		if changed {
+			lastDigest = digest
+			hasDigest = true
+			logger.Info("dynamic services reconciled", "dir", dir)
+		}
+	}
+}
+
+func syncDynamicDir(
+	g *gateway.Gateway,
+	dir string,
+	baseOpts apispec.LoadOptions,
+	passthroughUndeclared bool,
+	rawCreds string,
+	prevDigest [32]byte,
+	skipIfUnchanged bool,
+) ([32]byte, bool, error) {
+	indexPath := filepath.Join(dir, "_services.json")
+	//nolint:gosec // G304: operator-configured dynamic spec mount directory.
+	indexRaw, err := os.ReadFile(indexPath)
+	if errors.Is(err, os.ErrNotExist) {
+		var emptyDigest [32]byte
+		if skipIfUnchanged && prevDigest == emptyDigest {
+			return emptyDigest, false, nil
+		}
+		return emptyDigest, true, g.SyncDynamicServices(nil)
+	}
+	if err != nil {
+		return prevDigest, false, err
+	}
+
+	var entries map[string]dynamicServiceEntry
+	if err := json.Unmarshal(indexRaw, &entries); err != nil {
+		return prevDigest, false, fmt.Errorf("parse _services.json: %w", err)
+	}
+
+	names := make([]string, 0, len(entries))
+	for name := range entries {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	h := sha256.New()
+	_, _ = h.Write(indexRaw)
+	rawSpecs := make(map[string][]byte, len(names))
+	for _, name := range names {
+		specPath := filepath.Join(dir, name+".openapi.yaml")
+		//nolint:gosec // G304: service file inside configured dynamic spec mount directory.
+		raw, rerr := os.ReadFile(specPath)
+		if rerr != nil {
+			return prevDigest, false, fmt.Errorf("read dynamic spec %s: %w", name, rerr)
+		}
+		rawSpecs[name] = raw
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(name))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write(raw)
+	}
+	var digest [32]byte
+	copy(digest[:], h.Sum(nil))
+	if skipIfUnchanged && digest == prevDigest {
+		return digest, false, nil
+	}
+
+	svcs := make([]gateway.Service, 0, len(names))
+	var errs []error
+	for _, name := range names {
+		meta := entries[name]
+		opts := baseOpts
+		if dm := strings.TrimSpace(meta.DefaultMode); dm != "" {
+			parsed, perr := apispec.ParseMode(dm)
+			if perr != nil {
+				errs = append(errs, fmt.Errorf("dynamic service %s defaultMode: %w", name, perr))
+				continue
+			}
+			opts.DefaultMode = parsed
+		}
+		spec, lerr := apispec.LoadWithOptions(name, rawSpecs[name], opts)
+		if lerr != nil {
+			errs = append(errs, fmt.Errorf("dynamic service %s spec: %w", name, lerr))
+			continue
+		}
+		u, uerr := url.Parse(strings.TrimSpace(meta.Upstream))
+		if uerr != nil {
+			errs = append(errs, fmt.Errorf("dynamic service %s upstream: %w", name, uerr))
+			continue
+		}
+		creds, cerr := apispec.ParseCredentials(name, rawCreds)
+		if cerr != nil {
+			errs = append(errs, cerr)
+			continue
+		}
+		svcs = append(svcs, gateway.Service{
+			Spec:                  spec,
+			Upstream:              u,
+			Credentials:           creds,
+			PassthroughUndeclared: passthroughUndeclared,
+		})
+	}
+	if syncErr := g.SyncDynamicServices(svcs); syncErr != nil {
+		errs = append(errs, syncErr)
+	}
+	if err := errors.Join(errs...); err != nil {
+		return prevDigest, false, err
+	}
+	return digest, true, nil
 }

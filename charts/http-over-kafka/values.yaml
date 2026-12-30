@@ -319,6 +319,31 @@ audit:
   affinity: {}
   extraEnv: []
 
+# Optional self-service BridgedService (hok.conduktor.io/v1alpha1) Kubernetes/OpenShift Operator.
+# Reconciles namespace-scoped BridgedService CRs into per-service Bridge & Deriver Deployments, PDBs,
+# Strimzi KafkaTopics/KafkaUsers, Gateway API HTTPRoutes, and live Gateway OpenAPI ConfigMaps.
+operator:
+  enabled: false
+  imageRepository: "" # Overrides <image.repositoryPrefix><separator>operator
+  serviceAccountAnnotations: {}
+  # Optional dedicated Strimzi KafkaUser TLS Secret for operator topic-existence checks.
+  kafkaClientSecretName: ""
+  adminPort: 9080
+  reconcileInterval: "5s"
+  manageStrimzi: false
+  manageGatewayAPI: false
+  podAnnotations: {}
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
 serviceMonitor:
   enabled: false
   namespace: ""

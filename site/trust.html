@@ -38,6 +38,7 @@
       <a href="#performance">Footprint &amp; Speed</a>
       <a href="#determinism">Determinism</a>
       <a href="#kubernetes">K8s &amp; OpenShift</a>
+      <a href="blog.html">Blog</a>
     </div>
 
     <div class="nav-actions">
@@ -246,7 +247,7 @@ Content-Type: application/problem+json
                 <pre><code>First execution (TX 2 atomic batch):
   ├─ http.responses.gateway-0   ◀── response.v1 (Ed25519 RoleBridge)
   ├─ http.results.payments      ◀── result.v1   (triggers 1 CloudEvent)
-  ├─ http.bridge-state.payments ◀── phase="done" + zstd(response)
+  ├─ http.bridge-state.payments ◀── phase="done" + zstd(response) + #offset
   └─ __consumer_offsets         ◀── command offset committed in TX
 
 Retry 6 hours later (same Idempotency-Key + SHA-256 fingerprint):
@@ -537,9 +538,9 @@ Retry 6 hours later (same Idempotency-Key + SHA-256 fingerprint):
               <li>
                 <div>
                   <strong>Static binary size (<code>gateway</code>)</strong>
-                  <span><code>CGO_ENABLED=0</code> stripped distroless image</span>
+                  <span><code>CGO_ENABLED=0</code> stripped distroless image (<code>arm64</code> / <code>amd64</code>)</span>
                 </div>
-                <code>13.2 MiB</code>
+                <code>13.2–14.5 MiB</code>
               </li>
               <li>
                 <div>
@@ -618,7 +619,7 @@ Retry 6 hours later (same Idempotency-Key + SHA-256 fingerprint):
   <section class="band band-sky" id="kubernetes">
     <div class="wrap">
       <div class="section-head reveal">
-        <span class="tag tag-sky">Kubernetes &amp; Red Hat OpenShift · OCI Helm Chart v0.3</span>
+        <span class="tag tag-sky">Kubernetes &amp; Red Hat OpenShift · OCI Helm Chart v0.4</span>
         <h2>First-class on Kubernetes, OpenShift, Strimzi &amp; Service Mesh.</h2>
         <p>Built for multi-instance production clusters — including locked-down Red Hat OpenShift 4.x (<code>restricted-v2</code> SCC without <code>anyuid</code>, UBI&nbsp;9 Micro images, Go native <strong>FIPS&nbsp;140-3</strong>), Red Hat AMQ Streams / Strimzi GitOps, and Kubernetes Gateway API. Read the full <a href="https://github.com/conduktor/http-over-kafka/blob/main/docs/KUBERNETES_OPENSHIFT.md">Kubernetes &amp; OpenShift Deployment Guide</a>.</p>
       </div>
@@ -732,14 +733,15 @@ Retry 6 hours later (same Idempotency-Key + SHA-256 fingerprint):
             </div>
             <pre><code># 1. Generate Strimzi / Red Hat AMQ Streams KafkaTopics + least-privilege KafkaUsers &amp; Gateway API HTTPRoutes
 hok strimzi -cluster amq-prod -namespace kafka -strict-observe-acl orders.openapi.yaml -out strimzi.yaml
-hok gateway-api -namespace hok -parent openshift-default -hostnames orders.apps.ocp.example.com \
-  -direct-reads -upstream-service orders:8081 orders.openapi.yaml -out httproute.yaml
+hok gateway-api -namespace hok -parent openshift-default -gateway-service hok-gateway \
+  -hostnames orders.apps.ocp.example.com -direct-reads -upstream-service orders:8081 orders.openapi.yaml -out httproute.yaml
 
-# 2. Deploy multi-instance HA OCI chart (add --set openshift.enabled=true --set image.tag=0.3.0-ubi9 on OpenShift)
+# 2. Deploy multi-instance HA OCI chart (add --set openshift.enabled=true --set image.tag=0.4.0-ubi9 on OpenShift)
 helm upgrade --install hok oci://ghcr.io/conduktor/charts/http-over-kafka \
-  --version 0.3.0 --namespace hok --create-namespace \
+  --version 0.4.0 --namespace hok --create-namespace \
   --set fullnameOverride=hok \
   --set kafka.brokers="amq-prod-kafka-bootstrap.kafka.svc:9093" \
+  --set kafka.tls.enabled=true --set kafka.tls.caSecretName="amq-prod-cluster-ca-cert" \
   --set identity.trustedKeys.existingSecret="hok-trusted-keys" \
   --set gateway.jwt.jwksUrl="https://idp.example.com/.well-known/jwks.json" \
   --set gateway.replicas=3 \
@@ -817,6 +819,7 @@ helm upgrade --install hok oci://ghcr.io/conduktor/charts/http-over-kafka \
     <nav aria-label="Project links">
       <a href="index.html">Overview</a>
       <a href="trust.html" aria-current="page">Engineering &amp; Trust</a>
+      <a href="blog.html">Blog</a>
       <a href="https://github.com/conduktor/http-over-kafka">GitHub</a>
       <a href="https://github.com/conduktor/http-over-kafka/blob/main/docs/SPEC.md">SPEC.md</a>
       <a href="https://conduktor.github.io/http-over-kafka/quickstart.yml">quickstart.yml</a>

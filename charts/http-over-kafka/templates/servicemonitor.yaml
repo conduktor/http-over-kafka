@@ -61,6 +61,7 @@ spec:
           - bridge
           - deriver
           - audit
+          - operator
   podMetricsEndpoints:
     - port: {{ .Values.serviceMonitor.port }}
       path: {{ .Values.serviceMonitor.path }}

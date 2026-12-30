@@ -58,6 +58,7 @@ spec:
           - bridge
           - deriver
           - audit
+          - operator
   policyTypes:
     - Ingress
   ingress:

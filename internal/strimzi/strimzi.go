@@ -56,11 +56,17 @@ var (
 	kafkaGroupRe       = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,249}$`)
 )
 
-// ServiceInput pairs an optional service identifier with its raw OpenAPI YAML/JSON.
+// ServiceInput pairs an optional service identifier with its raw OpenAPI YAML/JSON
+// and optional per-service overrides (used when reconciling multiple BridgedService CRs).
 type ServiceInput struct {
-	Service  string
-	Filename string
-	Raw      []byte
+	Service           string
+	Filename          string
+	Raw               []byte
+	DefaultMode       apispec.Mode
+	Partitions        int
+	ReplicationFactor int
+	IncludeUsers      *bool
+	HasDeriver        *bool
 }
 
 // Options configures Strimzi / Red Hat AMQ Streams manifest generation.
@@ -284,13 +290,16 @@ func (b *Bundle) EncodeYAML() ([]byte, error) {
 }
 
 type loadedService struct {
-	name            string
-	svc             *apispec.Service
-	derived         []asyncapi.DerivedEvent
-	eventTopics     []string
-	readModelTopics []string
-	hasObserve      bool
-	hasDeriver      bool
+	name              string
+	svc               *apispec.Service
+	derived           []asyncapi.DerivedEvent
+	eventTopics       []string
+	readModelTopics   []string
+	hasObserve        bool
+	hasDeriver        bool
+	partitions        int
+	replicationFactor int
+	includeUsers      bool
 }
 
 // Generate validates all input OpenAPI specs and produces Strimzi KafkaTopic
@@ -326,13 +335,30 @@ func Generate(opts Options, inputs ...ServiceInput) (*Bundle, error) {
 		}
 		seenServices[svcName] = true
 
-		svc, err := apispec.LoadWithOptions(svcName, in.Raw, loadOpts)
+		inLoadOpts := loadOpts
+		if in.DefaultMode != "" {
+			inLoadOpts.DefaultMode = in.DefaultMode
+		}
+		svc, err := apispec.LoadWithOptions(svcName, in.Raw, inLoadOpts)
 		if err != nil {
 			return nil, fmt.Errorf("strimzi: %s: %w", svcName, err)
 		}
 		derived, err := asyncapi.DeriveEventSchemas(svc, in.Raw)
 		if err != nil {
 			return nil, fmt.Errorf("strimzi: %s: %w", svcName, err)
+		}
+
+		svcParts := cfg.Partitions
+		if in.Partitions > 0 {
+			svcParts = in.Partitions
+		}
+		svcRF := cfg.ReplicationFactor
+		if in.ReplicationFactor > 0 {
+			svcRF = in.ReplicationFactor
+		}
+		svcUsers := cfg.IncludeUsers
+		if in.IncludeUsers != nil {
+			svcUsers = *in.IncludeUsers
 		}
 
 		for _, t := range []string{
@@ -357,6 +383,9 @@ func Generate(opts Options, inputs ...ServiceInput) (*Bundle, error) {
 		}
 		sort.Strings(evTopics)
 		hasDeriver := len(evTopics) > 0 || cfg.ProvisionAllDerivers
+		if in.HasDeriver != nil {
+			hasDeriver = *in.HasDeriver
+		}
 		if hasDeriver {
 			for _, t := range []string{events.FailureTopic(svcName), events.DedupTopic(svcName)} {
 				if err := claimTopic(t, svcName); err != nil {
@@ -378,13 +407,16 @@ func Generate(opts Options, inputs ...ServiceInput) (*Bundle, error) {
 		sort.Strings(rmTopics)
 
 		loaded = append(loaded, loadedService{
-			name:            svcName,
-			svc:             svc,
-			derived:         derived,
-			eventTopics:     evTopics,
-			readModelTopics: rmTopics,
-			hasObserve:      hasObserve,
-			hasDeriver:      hasDeriver,
+			name:              svcName,
+			svc:               svc,
+			derived:           derived,
+			eventTopics:       evTopics,
+			readModelTopics:   rmTopics,
+			hasObserve:        hasObserve,
+			hasDeriver:        hasDeriver,
+			partitions:        svcParts,
+			replicationFactor: svcRF,
+			includeUsers:      svcUsers,
 		})
 	}
 	slices.SortFunc(loaded, func(a, b loadedService) int {
@@ -394,14 +426,14 @@ func Generate(opts Options, inputs ...ServiceInput) (*Bundle, error) {
 	maxBytes := strconv.Itoa(kafkaenv.MaxMessageBytes)
 	dedupRetentionMs := strconv.FormatInt((cfg.DedupWindow + 24*time.Hour).Milliseconds(), 10)
 
-	mkTopicConfig := func(cleanupPolicy string, durableState bool, extra map[string]string) map[string]string {
+	mkTopicConfigForRF := func(rf int, cleanupPolicy string, durableState bool, extra map[string]string) map[string]string {
 		c := map[string]string{
 			"cleanup.policy":    cleanupPolicy,
 			"max.message.bytes": maxBytes,
 		}
 		// D14: bridge.durabilityProblem enforces min.insync.replicas >= 2 and
 		// unclean.leader.election.enable=false on any multi-broker cluster (RF >= 2).
-		if cfg.ReplicationFactor >= 2 {
+		if rf >= 2 {
 			c["min.insync.replicas"] = "2"
 			c["unclean.leader.election.enable"] = "false"
 		} else if durableState {
@@ -411,6 +443,9 @@ func Generate(opts Options, inputs ...ServiceInput) (*Bundle, error) {
 			c[k] = v
 		}
 		return c
+	}
+	mkTopicConfig := func(cleanupPolicy string, durableState bool, extra map[string]string) map[string]string {
+		return mkTopicConfigForRF(cfg.ReplicationFactor, cleanupPolicy, durableState, extra)
 	}
 
 	mkMeta := func(name, role, svcName string) ObjectMeta {
@@ -488,9 +523,9 @@ func Generate(opts Options, inputs ...ServiceInput) (*Bundle, error) {
 				Metadata:   mkMeta(stableK8sTopicName(cmdT), "commands", ls.name),
 				Spec: KafkaTopicSpec{
 					TopicName:  cmdT,
-					Partitions: cfg.Partitions,
-					Replicas:   cfg.ReplicationFactor,
-					Config:     mkTopicConfig("delete", false, nil),
+					Partitions: ls.partitions,
+					Replicas:   ls.replicationFactor,
+					Config:     mkTopicConfigForRF(ls.replicationFactor, "delete", false, nil),
 				},
 			},
 			{
@@ -499,9 +534,9 @@ func Generate(opts Options, inputs ...ServiceInput) (*Bundle, error) {
 				Metadata:   mkMeta(stableK8sTopicName(resT), "results", ls.name),
 				Spec: KafkaTopicSpec{
 					TopicName:  resT,
-					Partitions: cfg.Partitions,
-					Replicas:   cfg.ReplicationFactor,
-					Config:     mkTopicConfig("delete", false, nil),
+					Partitions: ls.partitions,
+					Replicas:   ls.replicationFactor,
+					Config:     mkTopicConfigForRF(ls.replicationFactor, "delete", false, nil),
 				},
 			},
 			{
@@ -510,10 +545,10 @@ func Generate(opts Options, inputs ...ServiceInput) (*Bundle, error) {
 				Metadata:   mkMeta(stableK8sTopicName(stT), "bridge-state", ls.name),
 				Spec: KafkaTopicSpec{
 					TopicName:  stT,
-					Partitions: cfg.Partitions,
-					Replicas:   cfg.ReplicationFactor,
+					Partitions: ls.partitions,
+					Replicas:   ls.replicationFactor,
 					// D14: bridge.checkStateConfig enforces pure compact policy without retention.ms/bytes.
-					Config: mkTopicConfig("compact", true, nil),
+					Config: mkTopicConfigForRF(ls.replicationFactor, "compact", true, nil),
 				},
 			},
 			{
@@ -523,8 +558,8 @@ func Generate(opts Options, inputs ...ServiceInput) (*Bundle, error) {
 				Spec: KafkaTopicSpec{
 					TopicName:  layT,
 					Partitions: 1,
-					Replicas:   cfg.ReplicationFactor,
-					Config:     mkTopicConfig("compact", true, nil),
+					Replicas:   ls.replicationFactor,
+					Config:     mkTopicConfigForRF(ls.replicationFactor, "compact", true, nil),
 				},
 			},
 		} {
@@ -543,9 +578,9 @@ func Generate(opts Options, inputs ...ServiceInput) (*Bundle, error) {
 					Metadata:   mkMeta(stableK8sTopicName(failT), "event-failures", ls.name),
 					Spec: KafkaTopicSpec{
 						TopicName:  failT,
-						Partitions: cfg.Partitions,
-						Replicas:   cfg.ReplicationFactor,
-						Config:     mkTopicConfig("delete", false, nil),
+						Partitions: ls.partitions,
+						Replicas:   ls.replicationFactor,
+						Config:     mkTopicConfigForRF(ls.replicationFactor, "delete", false, nil),
 					},
 				},
 				{
@@ -555,8 +590,8 @@ func Generate(opts Options, inputs ...ServiceInput) (*Bundle, error) {
 					Spec: KafkaTopicSpec{
 						TopicName:  dedupT,
 						Partitions: 1,
-						Replicas:   cfg.ReplicationFactor,
-						Config:     mkTopicConfig("compact,delete", false, map[string]string{"retention.ms": dedupRetentionMs}),
+						Replicas:   ls.replicationFactor,
+						Config:     mkTopicConfigForRF(ls.replicationFactor, "compact,delete", false, map[string]string{"retention.ms": dedupRetentionMs}),
 					},
 				},
 			} {
@@ -571,9 +606,9 @@ func Generate(opts Options, inputs ...ServiceInput) (*Bundle, error) {
 					Metadata:   mkMeta(stableK8sTopicName(et), "domain-events", ls.name),
 					Spec: KafkaTopicSpec{
 						TopicName:  et,
-						Partitions: cfg.Partitions,
-						Replicas:   cfg.ReplicationFactor,
-						Config:     mkTopicConfig("delete", false, nil),
+						Partitions: ls.partitions,
+						Replicas:   ls.replicationFactor,
+						Config:     mkTopicConfigForRF(ls.replicationFactor, "delete", false, nil),
 					},
 				}); err != nil {
 					return nil, err
@@ -583,7 +618,7 @@ func Generate(opts Options, inputs ...ServiceInput) (*Bundle, error) {
 	}
 
 	var users []KafkaUserManifest
-	if cfg.IncludeUsers {
+	if cfg.IncludeUsers || slices.ContainsFunc(loaded, func(s loadedService) bool { return s.includeUsers }) {
 		var uErr error
 		users, uErr = buildKafkaUsers(cfg, loaded, preprovisionedReplies, mkMeta)
 		if uErr != nil {
@@ -687,6 +722,9 @@ func buildKafkaUsers(
 
 	// 2. Per-service Bridge & Deriver KafkaUsers (strict per-service blast-radius isolation).
 	for _, ls := range loaded {
+		if !ls.includeUsers {
+			continue
+		}
 		brACLs := maybeLegacyClusterACL()
 		brACLs = append(brACLs, ACLRule{
 			Resource:   ACLResource{Type: "topic", Name: wire.CommandTopic(ls.name), PatternType: "literal"},

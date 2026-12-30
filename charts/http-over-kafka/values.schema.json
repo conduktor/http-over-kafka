@@ -463,7 +463,7 @@
               "enabled": { "type": "boolean" },
               "replicas": { "type": "integer", "minimum": 1, "maximum": 1 },
               "kafkaClientSecretName": { "type": "string" },
-              "instanceId": { "type": "string", "pattern": "^(|[a-zA-Z0-9._-]{1,64})$" },
+              "instanceId": { "type": "string", "pattern": "^(|[a-z][a-z0-9-]{0,47})$" },
               "sessionTimeout": { "type": "string" },
               "dedupWindow": { "type": "string" },
               "resources": { "$ref": "#/definitions/resourceRequirements" }
@@ -522,6 +522,25 @@
         "tolerations": { "type": "array", "items": { "$ref": "#/definitions/toleration" } },
         "affinity": { "type": "object" },
         "extraEnv": { "type": "array", "items": { "$ref": "#/definitions/envVar" } }
+      }
+    },
+    "operator": {
+      "type": "object",
+      "title": "BridgedService Self-Service Operator",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "imageRepository": { "type": "string" },
+        "serviceAccountAnnotations": { "$ref": "#/definitions/stringMap" },
+        "kafkaClientSecretName": { "type": "string" },
+        "adminPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "reconcileInterval": { "type": "string", "minLength": 1 },
+        "manageStrimzi": { "type": "boolean" },
+        "manageGatewayAPI": { "type": "boolean" },
+        "podAnnotations": { "$ref": "#/definitions/stringMap" },
+        "resources": { "$ref": "#/definitions/resourceRequirements" },
+        "nodeSelector": { "$ref": "#/definitions/stringMap" },
+        "tolerations": { "type": "array", "items": { "$ref": "#/definitions/toleration" } },
+        "affinity": { "type": "object" }
       }
     },
     "serviceMonitor": {

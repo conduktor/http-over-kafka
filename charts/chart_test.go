@@ -21,8 +21,10 @@ func TestHelmChartStructure(t *testing.T) {
 		"values.yaml",
 		"values.schema.json",
 		"README.md",
+		"crds/bridgedservices.hok.conduktor.io.yaml",
 		"templates/_helpers.tpl",
 		"templates/serviceaccount.yaml",
+		"templates/operator.yaml",
 		"templates/gateway-deployment.yaml",
 		"templates/gateway-service.yaml",
 		"templates/httproute.yaml",
@@ -219,8 +221,8 @@ func TestHelmLintAndCloudNativeMultiInstanceRendering(t *testing.T) {
 	if gw.Spec.ServiceName != "hok-prod-http-over-kafka-gateway-headless" {
 		t.Errorf("gateway StatefulSet serviceName = %q", gw.Spec.ServiceName)
 	}
-	if got := gw.Spec.Template.Spec.Containers[0].Image; got != "ghcr.io/conduktor/http-over-kafka/gateway:0.3.0" {
-		t.Errorf("gateway default image = %q, want ghcr.io/conduktor/http-over-kafka/gateway:0.3.0", got)
+	if got := gw.Spec.Template.Spec.Containers[0].Image; got != "ghcr.io/conduktor/http-over-kafka/gateway:0.4.0" {
+		t.Errorf("gateway default image = %q, want ghcr.io/conduktor/http-over-kafka/gateway:0.4.0", got)
 	}
 	if gw.Spec.Template.Spec.ServiceAccountName != "hok-prod-http-over-kafka-gateway" ||
 		gw.Spec.Template.Spec.AutomountServiceAccountToken == nil ||
@@ -372,6 +374,10 @@ kafka:
 audit:
   enabled: true
   kafkaClientSecretName: hok-audit
+operator:
+  enabled: true
+  manageStrimzi: true
+  manageGatewayAPI: true
 gateway:
   defaultMode: observe
   kafkaClientSecretName: hok-gateway
@@ -441,6 +447,9 @@ services:
 		"ScaledObject/hok-ocp-http-over-kafka-bridge-orders",
 		"Deployment/hok-ocp-http-over-kafka-deriver-orders",
 		"Deployment/hok-ocp-http-over-kafka-deriver-payments",
+		"Deployment/hok-ocp-http-over-kafka-operator",
+		"Role/hok-ocp-http-over-kafka-operator",
+		"RoleBinding/hok-ocp-http-over-kafka-operator",
 	} {
 		if _, ok := docs[want]; !ok {
 			t.Errorf("OpenShift/routing render missing %s (have: %v)", want, keysOf(docs))
@@ -463,8 +472,8 @@ services:
 			saCount++
 		}
 	}
-	if saCount != 4 {
-		t.Errorf("expected 4 distinct ServiceAccounts for 63-char base name, got %d (%s)", saCount, keysOf(docs))
+	if saCount != 5 {
+		t.Errorf("expected 5 distinct ServiceAccounts for 63-char base name (gateway, bridge, deriver, audit, operator), got %d (%s)", saCount, keysOf(docs))
 	}
 
 	// Verify H1 (empty upstream renders "payments="), H2 (per-role Kafka TLS mounts), H10 (HOK_DEFAULT_MODE propagated),
@@ -494,6 +503,9 @@ services:
 	if !bytes.Contains(renderedOCP, []byte("hok.conduktor.io/service-role: traffic")) || !bytes.Contains(renderedOCP, []byte(`- "hok-ns"`)) {
 		t.Errorf("expected ServiceMonitor service-role: traffic and namespaceSelector hok-ns")
 	}
+	if !bytes.Contains(renderedOCP, []byte("name: HOK_DYNAMIC_SPEC_DIR")) || !bytes.Contains(renderedOCP, []byte("name: HOK_DYNAMIC_SPECS_CONFIGMAP")) {
+		t.Errorf("expected gateway HOK_DYNAMIC_SPEC_DIR and operator HOK_DYNAMIC_SPECS_CONFIGMAP when operator.enabled=true")
+	}
 
 	// Verify OpenShift restricted-v2 compliance across every workload PodSpec AND Container securityContext:
 	// no runAsUser, no runAsGroup, no fsGroup, while runAsNonRoot=true remains enforced.
@@ -503,6 +515,7 @@ services:
 		"Deployment/hok-ocp-http-over-kafka-deriver-orders",
 		"Deployment/hok-ocp-http-over-kafka-deriver-payments",
 		"Deployment/hok-ocp-http-over-kafka-audit",
+		"Deployment/hok-ocp-http-over-kafka-operator",
 	} {
 		psc := docs[workload].Spec.Template.Spec.SecurityContext
 		for _, forbidden := range []string{"runAsUser", "runAsGroup", "fsGroup"} {

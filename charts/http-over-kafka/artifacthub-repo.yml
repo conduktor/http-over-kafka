@@ -1,0 +1,5 @@
+# Artifact Hub repository metadata file.
+# Publish alongside the OCI Helm chart at oci://ghcr.io/conduktor/charts/http-over-kafka
+owners:
+  - name: Conduktor Open Source
+    email: opensource@conduktor.io

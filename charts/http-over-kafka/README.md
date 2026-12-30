@@ -33,7 +33,7 @@ kubectl -n hok create secret generic hok-trusted-keys \
 
 ```bash
 helm upgrade --install hok oci://ghcr.io/conduktor/charts/http-over-kafka \
-  --version 0.3.0 \
+  --version 0.4.0 \
   --namespace hok \
   --set fullnameOverride="hok" \
   --set kafka.brokers="kafka.kafka.svc.cluster.local:9092" \
@@ -52,7 +52,7 @@ openshift:
   enabled: true
 
 image:
-  tag: "0.3.0-ubi9"
+  tag: "0.4.0-ubi9"
 
 kafka:
   brokers: "amq-streams-kafka-bootstrap.kafka.svc:9093"

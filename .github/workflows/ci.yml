@@ -30,7 +30,7 @@ jobs:
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
       - name: shellcheck
-        run: shellcheck scripts/*.sh examples/conduktor-gateway/demo.sh
+        run: shellcheck scripts/*.sh site/install.sh examples/conduktor-gateway/demo.sh
       - name: helm lint (strict)
         run: helm lint --strict charts/http-over-kafka
       - name: actionlint
@@ -60,3 +60,18 @@ jobs:
       # (Docker is available on GitHub-hosted Ubuntu runners) under -race.
       - name: test (-race)
         run: go test -race ./... -count=1
+
+  e2e-k8s:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: helm/kind-action@v1.12.0
+        with:
+          version: v0.27.0
+          install_only: true
+      - name: Kubernetes kind E2E (Helm HA + Bridge Failover + BridgedService Operator)
+        run: ./scripts/e2e-k8s.sh

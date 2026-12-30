@@ -377,7 +377,7 @@ func (g *Gateway) applyAsyncStatusRecord(rec *kgo.Record, skipOrigin string, now
 		} `json:"status"`
 	}
 	if json.Unmarshal(rec.Value, &peek) == nil && peek.Status.Service != "" {
-		if _, serves := g.services[peek.Status.Service]; !serves {
+		if _, serves := g.lookupService(peek.Status.Service); !serves {
 			return
 		}
 	}
@@ -856,7 +856,7 @@ func (g *Gateway) lookupAsyncStatusFromKafka(ctx context.Context, targetID strin
 				if err != nil {
 					continue
 				}
-				if _, serves := g.services[ar.Status.Service]; !serves {
+				if _, serves := g.lookupService(ar.Status.Service); !serves {
 					continue
 				}
 				if latest == nil || latest.Status.Status != "completed" || ar.Status.Status == "completed" {

@@ -6,7 +6,9 @@
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 [![Go](https://img.shields.io/badge/go-1.27-00ADD8.svg)](go.mod)
 
-**Website:** https://conduktor.github.io/http-over-kafka/ · **Open Source by [Conduktor](https://www.conduktor.io)**
+**Website:** https://conduktor.github.io/http-over-kafka/ · **[Launch Blog Post](https://conduktor.github.io/http-over-kafka/blog.html)** · **[Engineering & Trust Proofs](https://conduktor.github.io/http-over-kafka/trust.html)** · **Open Source by [Conduktor](https://www.conduktor.io)**
+
+![Live End-to-End HTTP-over-Kafka Flow](docs/live-demo.svg)
 
 `http-over-kafka` sits between your HTTP callers and your HTTP services. Callers still send `POST /orders` and still receive the service's exact `201 Created`. The service still receives a plain HTTP request. Neither imports a Kafka client. Underneath, every mutation (`POST`, `PUT`, `PATCH`, `DELETE`) becomes a cryptographically signed, durable record in Kafka, and the business events declared in your OpenAPI 3.0/3.1 contract (`OrderCreated`) stream out as CloudEvents in real time.
 
@@ -92,7 +94,8 @@ docker compose -p http-over-kafka-quickstart down -v
 | **`bridge`** | Transactional Kafka consumer per service (for `sync` and `async` modes). Calls upstream over plain HTTP at most once per request, maintains zstd-compressed 24h idempotency state (in-memory or disk-backed via `HOK_STATE_DIR` with signed incremental checkpoints), and commits `Response` + `Result` + state atomically. |
 | **`deriver`** | Consumes `http.results.<svc>` in `read_committed` transactions, optionally registers event JSON Schemas in Schema Registry, and emits binary-mode CloudEvents where `x-conduktor-event` matches. |
 | **`audit`** | Independent consumer of `http.requests.*` and `http.results.*`: verifies Ed25519 signatures and outputs who called what, with which outcome and authenticity verdict, without logging bodies or PII. |
-| **`hok`** | Unified developer & GitOps CLI: `validate`, `suggest` (`--ai`), `asyncapi`, `schemas` (`--register`), `conduktor` (Console & Gateway Protect manifests), `strimzi` (Strimzi / Red Hat AMQ Streams `KafkaTopic` & least-privilege `KafkaUser` CRDs), `gateway-api` (Kubernetes Gateway API `HTTPRoute` rules), `keygen`, and `devtoken`. |
+| **`operator`** | Optional namespace-scoped Kubernetes & OpenShift controller (`BridgedService` CRD `hok.conduktor.io/v1alpha1`) reconciling self-service OpenAPI contracts into Bridge/Deriver Deployments, Strimzi CRDs, and Gateway API `HTTPRoute`s via Server-Side Apply. |
+| **`hok`** | Unified developer & GitOps CLI (`curl -fsSL https://conduktor.github.io/http-over-kafka/install.sh \| sh`): `validate`, `suggest` (`--ai`), `asyncapi`, `schemas` (`--register`), `conduktor`, `strimzi`, `httproute` (`gateway-api`), `keygen`, `devtoken`, and `version`. |
 
 ![Sequence](docs/sequence.svg)
 

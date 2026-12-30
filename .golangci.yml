@@ -75,6 +75,8 @@ linters:
               desc: "runtime data-plane packages must remain vendor-neutral and must not import Strimzi CLI generators"
             - pkg: "github.com/conduktor/http-over-kafka/internal/gatewayapi"
               desc: "runtime data-plane packages must remain vendor-neutral and must not import Gateway API CLI generators"
+            - pkg: "github.com/conduktor/http-over-kafka/internal/operator"
+              desc: "runtime data-plane packages must remain vendor-neutral and must not import Kubernetes operator packages"
         demo-zero-kafka:
           files:
             - "**/internal/demo/**"

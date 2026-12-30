@@ -1,0 +1,264 @@
+{{- if .Values.operator.enabled }}
+{{- $fullname := include "http-over-kafka.fullname" . -}}
+{{- $chartName := include "http-over-kafka.name" . -}}
+{{- $opSA := include "http-over-kafka.serviceAccountName" (dict "root" . "component" "operator") -}}
+{{- $bridgeSA := include "http-over-kafka.serviceAccountName" (dict "root" . "component" "bridge") -}}
+{{- $deriverSA := include "http-over-kafka.serviceAccountName" (dict "root" . "component" "deriver") -}}
+{{- $adminPort := .Values.operator.adminPort | default 9080 -}}
+{{- $dynamicSpecsCM := printf "%s-dynamic-specs" $fullname -}}
+{{- $bridgeImage := include "http-over-kafka.image" (dict "root" . "component" "bridge" "override" .Values.bridgeDefaults.imageRepository) -}}
+{{- $deriverImage := include "http-over-kafka.image" (dict "root" . "component" "deriver" "override" .Values.deriverDefaults.imageRepository) -}}
+{{- $opTLSMounts := include "http-over-kafka.kafkaTLSVolumeMounts" (dict "root" . "clientSecret" .Values.operator.kafkaClientSecretName) -}}
+{{- $opTLSVolumes := include "http-over-kafka.kafkaTLSVolumes" (dict "root" . "clientSecret" .Values.operator.kafkaClientSecretName) -}}
+{{- $opTLSEnv := include "http-over-kafka.kafkaTLSEnv" (dict "root" . "clientSecret" .Values.operator.kafkaClientSecretName) -}}
+{{- $staticSvcs := list -}}
+{{- range .Values.services -}}
+{{- $staticSvcs = append $staticSvcs .name -}}
+{{- end -}}
+{{- $tls := .Values.kafka.tls | default dict -}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $fullname }}-operator
+  labels:
+    {{- include "http-over-kafka.labels" . | nindent 4 }}
+    app.kubernetes.io/component: operator
+rules:
+  - apiGroups: ["hok.conduktor.io"]
+    resources: ["bridgedservices"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["hok.conduktor.io"]
+    resources: ["bridgedservices/status"]
+    verbs: ["get", "patch", "update"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "create", "patch", "update", "delete"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "create", "patch", "update", "delete"]
+  - apiGroups: ["policy"]
+    resources: ["poddisruptionbudgets"]
+    verbs: ["get", "list", "create", "patch", "update", "delete"]
+  {{- if .Values.operator.manageStrimzi }}
+  - apiGroups: ["kafka.strimzi.io"]
+    resources: ["kafkatopics"]
+    verbs: ["get", "list", "create", "patch", "update"]
+  - apiGroups: ["kafka.strimzi.io"]
+    resources: ["kafkausers"]
+    verbs: ["get", "list", "create", "patch", "update", "delete"]
+  {{- end }}
+  {{- if .Values.operator.manageGatewayAPI }}
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["httproutes"]
+    verbs: ["get", "list", "create", "patch", "update", "delete"]
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $fullname }}-operator
+  labels:
+    {{- include "http-over-kafka.labels" . | nindent 4 }}
+    app.kubernetes.io/component: operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $fullname }}-operator
+subjects:
+  - kind: ServiceAccount
+    name: {{ $opSA }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-operator
+  labels:
+    {{- include "http-over-kafka.labels" . | nindent 4 }}
+    app.kubernetes.io/name: {{ $chartName }}-operator
+    app.kubernetes.io/component: operator
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $chartName }}-operator
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: operator
+  template:
+    metadata:
+      {{- with .Values.operator.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- include "http-over-kafka.labels" . | nindent 8 }}
+        app.kubernetes.io/name: {{ $chartName }}-operator
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: operator
+    spec:
+      serviceAccountName: {{ $opSA }}
+      automountServiceAccountToken: true
+      terminationGracePeriodSeconds: 15
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- include "http-over-kafka.podSecurityContext" . | nindent 8 }}
+      containers:
+        - name: operator
+          image: {{ include "http-over-kafka.image" (dict "root" . "component" "operator" "override" .Values.operator.imageRepository) | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- include "http-over-kafka.containerSecurityContext" . | nindent 12 }}
+          ports:
+            - name: admin
+              containerPort: {{ $adminPort }}
+              protocol: TCP
+          env:
+            - name: HOK_ADMIN_ADDR
+              value: {{ printf ":%v" $adminPort | quote }}
+            - name: HOK_LOG_FORMAT
+              value: {{ (.Values.logging.format | default "json") | quote }}
+            - name: HOK_LOG_LEVEL
+              value: {{ (.Values.logging.level | default "info") | quote }}
+            - name: HOK_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: HOK_RELEASE_INSTANCE
+              value: {{ .Release.Name | quote }}
+            {{- if $staticSvcs }}
+            - name: HOK_STATIC_SERVICES
+              value: {{ join "," $staticSvcs | quote }}
+            {{- end }}
+            - name: HOK_MANAGE_STRIMZI
+              value: {{ (.Values.operator.manageStrimzi | default false) | toString | quote }}
+            - name: HOK_MANAGE_GATEWAY_API
+              value: {{ (.Values.operator.manageGatewayAPI | default false) | toString | quote }}
+            - name: KAFKA_BROKERS
+              value: {{ .Values.kafka.brokers | quote }}
+            - name: HOK_PARTITIONS
+              value: {{ .Values.kafka.partitions | toString | quote }}
+            - name: HOK_BRIDGE_IMAGE
+              value: {{ $bridgeImage | quote }}
+            - name: HOK_DERIVER_IMAGE
+              value: {{ $deriverImage | quote }}
+            - name: HOK_BRIDGE_SIGNING_SECRET
+              value: {{ .Values.identity.bridgeSigning.existingSecret | quote }}
+            - name: HOK_BRIDGE_SIGNING_SECRET_KEY
+              value: {{ .Values.identity.bridgeSigning.secretKey | quote }}
+            {{- if .Values.identity.trustedKeys.existingSecret }}
+            - name: HOK_TRUSTED_KEYS_SECRET
+              value: {{ .Values.identity.trustedKeys.existingSecret | quote }}
+            {{- else }}
+            {{- if .Values.identity.trustedKeys.gatewayPublicKeys }}
+            - name: HOK_TRUSTED_GATEWAY_PUBLIC_KEYS
+              value: {{ .Values.identity.trustedKeys.gatewayPublicKeys | quote }}
+            {{- end }}
+            {{- if .Values.identity.trustedKeys.bridgePublicKeys }}
+            - name: HOK_TRUSTED_BRIDGE_PUBLIC_KEYS
+              value: {{ .Values.identity.trustedKeys.bridgePublicKeys | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.upstreamCredentials.existingSecret }}
+            - name: HOK_UPSTREAM_CREDENTIALS_SECRET
+              value: {{ .Values.upstreamCredentials.existingSecret | quote }}
+            - name: HOK_UPSTREAM_CREDENTIALS_SECRET_KEY
+              value: {{ (.Values.upstreamCredentials.secretKey | default "HOK_UPSTREAM_CREDENTIALS") | quote }}
+            {{- end }}
+            - name: HOK_GATEWAY_SERVICE
+              value: {{ printf "%s-gateway" $fullname | quote }}
+            - name: HOK_GATEWAY_PORT
+              value: {{ (.Values.gateway.service.port | default 8080) | toString | quote }}
+            - name: HOK_DYNAMIC_SPECS_CONFIGMAP
+              value: {{ $dynamicSpecsCM | quote }}
+            - name: HOK_BRIDGE_SERVICE_ACCOUNT
+              value: {{ $bridgeSA | quote }}
+            - name: HOK_DERIVER_SERVICE_ACCOUNT
+              value: {{ $deriverSA | quote }}
+            {{- if or $tls.enabled $tls.caSecretName $tls.clientSecretName }}
+            - name: HOK_KAFKA_CHILD_TLS
+              value: "true"
+            {{- end }}
+            {{- if $tls.caSecretName }}
+            - name: HOK_KAFKA_CA_SECRET
+              value: {{ $tls.caSecretName | quote }}
+            - name: HOK_KAFKA_CA_KEY
+              value: {{ ($tls.caCertKey | default "ca.crt") | quote }}
+            {{- end }}
+            {{- if $tls.clientSecretName }}
+            - name: HOK_KAFKA_CLIENT_SECRET
+              value: {{ $tls.clientSecretName | quote }}
+            {{- end }}
+            {{- if $tls.clientCertKey }}
+            - name: HOK_KAFKA_CLIENT_CERT_KEY
+              value: {{ $tls.clientCertKey | quote }}
+            {{- end }}
+            {{- if $tls.clientKeyKey }}
+            - name: HOK_KAFKA_CLIENT_KEY_KEY
+              value: {{ $tls.clientKeyKey | quote }}
+            {{- end }}
+            {{- if .Values.kafka.extraEnv }}
+            - name: HOK_KAFKA_EXTRA_ENV_JSON
+              value: {{ toJson .Values.kafka.extraEnv | quote }}
+            {{- end }}
+            {{- if .Values.kafka.extraEnvFrom }}
+            - name: HOK_KAFKA_EXTRA_ENV_FROM_JSON
+              value: {{ toJson .Values.kafka.extraEnvFrom | quote }}
+            {{- end }}
+            {{- if and .Values.openshift .Values.openshift.enabled }}
+            - name: HOK_OPENSHIFT_RESTRICTED
+              value: "true"
+            {{- end }}
+            - name: HOK_SPEC_WATCH_INTERVAL
+              value: {{ (.Values.specWatchInterval | default "2s") | quote }}
+            - name: HOK_OPERATOR_INTERVAL
+              value: {{ (.Values.operator.reconcileInterval | default "5s") | quote }}
+            {{- if $opTLSEnv }}
+            {{- $opTLSEnv | nindent 12 }}
+            {{- end }}
+            {{- with .Values.kafka.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.kafka.extraEnvFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: admin
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.operator.resources | nindent 12 }}
+          {{- if $opTLSMounts }}
+          volumeMounts:
+            {{- $opTLSMounts | nindent 12 }}
+          {{- end }}
+      {{- if $opTLSVolumes }}
+      volumes:
+        {{- $opTLSVolumes | nindent 8 }}
+      {{- end }}
+      {{- with .Values.operator.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.operator.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.operator.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

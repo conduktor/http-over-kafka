@@ -1,0 +1,335 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Why 80% of Business Events Never Reach Kafka — http-over-kafka Engineering Blog</title>
+  <meta name="description" content="How we turned synchronous HTTP microservices into an Ed25519-signed, chaos-verified Apache Kafka CloudEvent backbone with zero service code changes and zero double charges.">
+  <meta property="og:title" content="Why 80% of Business Events Never Reach Kafka — and How We Bridged HTTP Without a Single Double Charge">
+  <meta property="og:description" content="Kafka exactly-once is not HTTP side-effect exactly-once. Inside the 2-phase transactional protocol, 6 chaos-uncovered bugs, and 41 MiB Go data plane behind http-over-kafka.">
+  <meta property="og:type" content="article">
+  <meta property="og:url" content="https://conduktor.github.io/http-over-kafka/blog.html">
+  <meta property="og:image" content="https://conduktor.github.io/http-over-kafka/og.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700;800&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+  <script>document.documentElement.classList.add("js")</script>
+</head>
+<body>
+
+<header class="nav-wrap">
+  <nav class="nav" aria-label="Main">
+    <div class="brand-group">
+      <a class="brand" href="index.html" aria-label="http-over-kafka home">
+        <img src="favicon.svg" alt="" width="24" height="24">
+        <span>http-over-kafka</span>
+      </a>
+      <a class="brand-by" href="https://www.conduktor.io" target="_blank" rel="noopener">by Conduktor</a>
+    </div>
+
+    <div class="nav-links" id="nav-links">
+      <a href="index.html">← Overview</a>
+      <a href="#the-trap">The HTTP Trap</a>
+      <a href="#two-phase">2-Phase Protocol</a>
+      <a href="#six-bugs">6 Chaos Lessons</a>
+      <a href="#adoption">Day-1 Adoption</a>
+      <a href="#multipoint">Multipoint &amp; AI</a>
+      <a href="trust.html">Engineering &amp; Trust</a>
+      <a class="nav-trust is-active" href="blog.html" aria-current="page">Blog</a>
+    </div>
+
+    <div class="nav-actions">
+      <a class="gh-pill" href="https://github.com/conduktor/http-over-kafka" aria-label="Star conduktor/http-over-kafka on GitHub">
+        <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M8 .2a8 8 0 0 0-2.5 15.6c.4 0 .5-.2.5-.4v-1.5c-2.2.5-2.7-1-2.7-1-.4-.9-.9-1.2-.9-1.2-.7-.5.1-.5.1-.5.8.1 1.2.8 1.2.8.7 1.3 1.9.9 2.4.7 0-.5.3-.9.5-1.1-1.8-.2-3.6-.9-3.6-4 0-.9.3-1.6.8-2.1-.1-.2-.4-1 .1-2.1 0 0 .7-.2 2.2.8a7.5 7.5 0 0 1 4 0c1.5-1 2.2-.8 2.2-.8.4 1.1.2 1.9.1 2.1.5.6.8 1.3.8 2.1 0 3.1-1.9 3.8-3.7 4 .3.3.6.8.6 1.5v2.2c0 .2.1.5.6.4A8 8 0 0 0 8 .2Z"/></svg>
+        <span>Star</span>
+        <span class="gh-count" data-gh="stars">–</span>
+      </a>
+      <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="nav-links" aria-label="Toggle navigation menu">
+        <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M3 5.5h14M3 10h14M3 14.5h14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+  </nav>
+</header>
+
+<main id="top">
+
+  <!-- ARTICLE HERO -->
+  <article class="blog-article">
+    <header class="hero blog-hero">
+      <div class="hero-glow" aria-hidden="true"></div>
+      <div class="blog-head-wrap">
+        <div class="hero-badge reveal">
+          <span class="dot" aria-hidden="true"></span>
+          <span>Engineering Launch Post · Apache 2.0 Open Source · 10 min read</span>
+        </div>
+
+        <h1 class="blog-title reveal">
+          Why 80% of Business Events Never Reach Kafka —
+          <span class="hero-accent">and How We Bridged HTTP Microservices Without a Single Double Charge.</span>
+        </h1>
+
+        <p class="blog-lead reveal">
+          Every enterprise we meet runs Apache Kafka. Yet inside those same companies, 80% of core business mutations — orders placed, cards charged, inventory reserved, AI agent tool calls — still happen as synchronous point-to-point HTTP calls and vanish the millisecond the TCP response returns. We built <code>http-over-kafka</code> to unlock those streams without touching a line of service code. Here is the distributed-systems engineering it actually took.
+        </p>
+
+        <div class="blog-meta reveal">
+          <span><strong>Conduktor Engineering</strong></span>
+          <span>·</span>
+          <span>Pure Go 1.27.5 (<code>CGO_ENABLED=0</code>)</span>
+          <span>·</span>
+          <span>Verified on Apache Kafka 4.4.0</span>
+          <span>·</span>
+          <a href="https://github.com/conduktor/http-over-kafka">github.com/conduktor/http-over-kafka</a>
+        </div>
+      </div>
+
+      <div class="wrap">
+        <figure class="bezel blog-demo-bezel reveal">
+          <div class="bezel-core diagram-core">
+            <img class="diagram" src="live-demo.svg" alt="Animated flow diagram of http-over-kafka turning a plain POST /orders HTTP call into a signed Kafka command, two-phase transactional execution, OrderCreated CloudEvent, and PII-masked consumer streams.">
+          </div>
+        </figure>
+      </div>
+    </header>
+
+    <!-- PROSE BODY -->
+    <div class="blog-prose">
+
+      <section id="the-trap">
+        <h2>1. The Enterprise Paradox: Half-Empty Kafka, Trapped HTTP Reality</h2>
+        <p>
+          Walk into almost any large bank, retailer, logistics provider, or SaaS platform today and you will see two worlds living side by side. On one side sits a well-operated Apache Kafka (or Red Hat AMQ Streams / Confluent) cluster powering analytics, fraud scoring, and newer event-driven services. On the other side sit 150 synchronous REST microservices where the real business still executes: <code>POST /orders</code>, <code>POST /charges</code>, <code>PUT /customers/{id}/address</code>.
+        </p>
+        <p>
+          Now every team — and every new real-time AI agent initiative — wants live business facts from those 150 HTTP services. Historically, platform architects had three options, and all three hurt:
+        </p>
+        <ul>
+          <li><strong>Option A — Rewrite services + Transactional Outbox:</strong> Ask 40 product squads to embed Kafka producers, outbox tables, relay workers, and Schema Registry serializers. It produces clean events when squads finish, which takes 12 to 18 months and stalls at 20% coverage because shipping product features always beats plumbing rewrites.</li>
+          <li><strong>Option B — Database CDC (Debezium):</strong> Tail Postgres or MySQL WAL logs underneath each service’s private database. Zero app code changes, but you leak internal SQL table layouts as brittle public contracts, lose <em>who called</em> (authenticated caller identity) and <em>API intent</em> (<code>operationId</code>), and stay completely blind to failed <code>4xx</code> attempts that fraud and security teams care deeply about.</li>
+          <li><strong>Option C — API Gateway Kafka logging plugins:</strong> Flip on an asynchronous HTTP-to-Kafka logger at the edge. Easy checkbox, lossy under broker backpressure, zero deduplication, and fundamentally confused about semantics: a <code>POST /orders</code> that returns <code>400 Out of Stock</code> is an attempted command, <em>never</em> an <code>OrderCreated</code> fact.</li>
+        </ul>
+
+        <blockquote class="blog-quote">
+          We asked a simple question: can we sit transparently at the OpenAPI contract boundary — where callers and services already agree on HTTP routes, schemas, and status codes — make Kafka completely invisible to both sides, and get a cryptographically signed stream of commands, outcomes, and CloudEvents for free?
+        </blockquote>
+      </section>
+
+      <section id="commands-results-events">
+        <h2>2. Commands ≠ Results ≠ Business Events</h2>
+        <p>
+          The first rule of <code>http-over-kafka</code> (<a href="https://github.com/conduktor/http-over-kafka/blob/main/docs/SPEC.md"><code>SPEC D7</code></a>) is keeping three distinct concepts in three distinct streams:
+        </p>
+        <ol>
+          <li><strong>Command (<code>http.requests.&lt;service&gt;</code>):</strong> <code>POST /orders</code> arrived from authenticated caller <code>checkout</code>. Caller secrets (<code>Authorization</code>, cookies, and every header or query key declared in OpenAPI <code>securitySchemes</code>) are stripped before a single byte touches Kafka.</li>
+          <li><strong>Result (<code>http.results.&lt;service&gt;</code>):</strong> Infrastructure fact produced atomically with the HTTP response — <code>Succeeded (201)</code>, <code>Failed (400/409/500)</code>, or <code>OutcomeUnknown (502)</code>. Fraud and security audit consumers see every rejected <code>4xx</code> attempt without polluting domain topics.</li>
+          <li><strong>Domain Event (<code>orders.events</code>):</strong> Emitted as a standard binary-mode Kafka CloudEvent (payload in value, <code>ce_*</code> headers) <em>only</em> when an explicit OpenAPI mapping matches the upstream HTTP status code:</li>
+        </ol>
+
+        <div class="code-card blog-code">
+          <div class="code-head">
+            <span>orders.openapi.yaml — 8 lines turn HTTP 201 into CloudEvents + AsyncAPI 3.0</span>
+            <button class="copy" type="button">Copy</button>
+          </div>
+          <pre><code>paths:
+  /orders:
+    post:
+      operationId: createOrder
+      x-conduktor-event:
+        on: 201
+        topic: orders.events
+        type: OrderCreated
+        key: $.response.body.id
+        value:
+          id: $.response.body.id
+          customerId: $.request.body.customerId
+          items: $.request.body.items</code></pre>
+        </div>
+
+        <p>
+          Don’t want to write mappings by hand across 100 endpoints? Run <code>hok suggest orders.openapi.yaml --write</code> at build time to propose schema-validated mappings, then <code>hok asyncapi orders.openapi.yaml</code> to generate downstream AsyncAPI&nbsp;3.0 + JSON Schemas for consumers. AI or heuristics can propose contracts in Git PRs; they never guess business semantics at runtime.
+        </p>
+      </section>
+
+      <section id="two-phase">
+        <h2>3. Why Kafka Exactly-Once Is Not HTTP Side-Effect Exactly-Once</h2>
+        <p>
+          Putting a queue between two HTTP services looks trivial on a whiteboard until you test crashes on <code>POST /charges</code>. Kafka transactions guarantee atomic writes <em>across Kafka partitions</em>, but your payment microservice is an external HTTP server that does not participate in Kafka’s transaction coordinator.
+        </p>
+        <p>
+          Suppose a worker reads a payment command from Kafka, calls <code>POST http://payments/charges</code> (charging the customer’s card), and suffers <code>kill -9</code> or a kernel panic one millisecond before committing its Kafka offset. When another replica takes over the partition and replays the uncommitted command, a naive bridge calls <code>POST /charges</code> a second time. <strong>A silent double debit is the worst failure mode a proxy can have.</strong>
+        </p>
+        <p>
+          To eliminate silent double execution without modifying Service&nbsp;B, the <code>bridge</code> executes a <strong>two-phase transactional protocol</strong> over a co-partitioned compacted state topic (<code>http.bridge-state.&lt;service&gt;</code>):
+        </p>
+
+        <div class="code-card blog-code">
+          <div class="code-head"><span>Two-phase transactional bridge execution (SPEC D3, D9, D13)</span></div>
+          <pre><code>Phase 1 — Pre-flight claim (Kafka TX 1):
+  1. Re-verify Ed25519 command signature &amp; check command expiresAt deadline.
+  2. Look up DedupKey = (service, caller.app, operationId, Idempotency-Key | requestId).
+     • Same key + different SHA-256 payload fingerprint ──▶ 422 idempotency_key_reused
+     • Same key + phase="done"                          ──▶ replay cached Response (0 HTTP calls, 0 new Results)
+     • Same key + phase="started" from crashed attempt  ──▶ 502 outcome_unknown (unless PUT/DELETE/retry-safe)
+  3. Commit TX 1: write signed {phase: "started", attempt: ulid} to http.bridge-state.&lt;svc&gt;[p].
+
+External HTTP Side Effect (at most once):
+  4. Plain HTTP call to Service B ──▶ 201 Created (Location: /orders/ord_7Q2K).
+
+Phase 2 — Atomic outcome commit (Kafka TX 2):
+  5. In a single Kafka transaction, atomically commit:
+     ├─ response.v1 ──▶ http.responses.&lt;gateway-pod&gt;  (wakes waiting HTTP caller)
+     ├─ result.v1   ──▶ http.results.&lt;svc&gt;[p]         (triggers exactly 1 CloudEvent)
+     ├─ phase="done" + zstd(response) + #offset ──▶ http.bridge-state.&lt;svc&gt;[p]
+     └─ consumer offset ──▶ __consumer_offsets</code></pre>
+        </div>
+
+        <p>
+          Notice what happens if <code>kill -9</code> strikes between step&nbsp;4 and step&nbsp;5: the surviving bridge replica recovers the committed <code>started</code> marker and returns an honest RFC&nbsp;9457 <code>502 outcome_unknown</code> (reserving the <code>Idempotency-Key</code> and emitting <strong>zero</strong> bogus business events) instead of silently charging twice. Meanwhile, operations that are idempotent by HTTP contract (<code>PUT</code>, <code>DELETE</code>) or annotated <code>x-conduktor-retry-safe: true</code> replay automatically.
+        </p>
+      </section>
+
+      <section id="six-bugs">
+        <h2>4. Six Subtle Traps Uncovered by Adversarial Chaos Testing</h2>
+        <p>
+          We refused to test <code>http-over-kafka</code> with mocked brokers. Every test package boots real Apache Kafka&nbsp;4.4 containers under Go’s race detector (<code>go test -race ./...</code>), and we ran multi-wave adversarial fault-injection campaigns with a ground-truth payment ledger oracle (killing pods mid-debit, pausing brokers, evicting caches, and mutating cluster configs). Six real failure paths surfaced and shaped the architecture:
+        </p>
+        <ol>
+          <li>
+            <strong>Forged Kafka records fabricating domain events (<code>D10</code>):</strong> An adversarial probe wrote an unsigned JSON result directly to <code>http.results.orders</code>, tricking an early deriver into emitting a fake <code>OrderCreated</code>. Today, every wire record, compacted state entry, and local disk WAL frame is signed with <strong>Ed25519 across 7 isolated domain strings</strong>. <code>gateway</code> holds only <code>RoleGateway</code>; <code>bridge</code> holds only <code>RoleBridge</code>. Neither can forge the other’s records, and state signatures bind <code>topic ‖ partition ‖ key ‖ value</code> (including empty tombstones) to block cross-partition replay.
+          </li>
+          <li>
+            <strong>Adding partitions to a live topic remapping dedup hashes (<code>D14</code>):</strong> Growing <code>http.requests.payments</code> from 6 to 12 partitions changes <code>murmur2(DedupKey) % P</code>, routing a retry to a partition that never saw the original <code>started</code> marker. Bridges now pin partition counts and topic UUIDs in <code>http.bridge-layout.&lt;svc&gt;</code> and fail closed immediately if partition counts drift.
+          </li>
+          <li>
+            <strong>Time retention on compacted state topics (<code>D14</code>):</strong> Setting <code>cleanup.policy=compact,delete</code> on <code>http.bridge-state.*</code> allows Kafka to age out a <code>started</code> claim before a delayed retry expires. Bridges now inspect broker configs via <code>DescribeTopicConfigs</code> at startup and refuse non-pure-compacted state topics (and enforce <code>min.insync.replicas &gt;= 2</code> on multi-broker clusters).
+          </li>
+          <li>
+            <strong>Custom credentials leaking via query parameters (<code>D12</code>):</strong> Static header blocklists missed <code>?access_token=</code> and bespoke <code>X-Partner-Key</code> headers. Secret stripping is now compiled directly from OpenAPI <code>securitySchemes</code> across headers, cookies, and URL query strings.
+          </li>
+          <li>
+            <strong>Double debit during live <code>observe → sync</code> promotion (<code>D21</code>):</strong> Our Wave&nbsp;2 chaos campaign caught a subtle race: a payment observed in Day-1 <code>observe</code> mode was retried with the same <code>Idempotency-Key</code> two seconds after hot-reloading the endpoint to transactional <code>sync</code> mode. Bridges now track transported operations in <code>#ops</code> and automatically seed 24-hour idempotency claims from authentic <code>observed-result.v1</code> records on both cold startup and live <code>ConfigMap</code> hot-reload.
+          </li>
+          <li>
+            <strong>24-hour heap retention under heavy payloads (<code>D18</code>, <code>D19</code>):</strong> Keeping tens of thousands of 24-hour replay responses in Go heap inflated RSS. Payloads &gt;512&nbsp;B are now zstd-compressed on wire and offloaded to a pure-Go segment file (<code>responses.dat</code>) backed by Ed25519-signed incremental <code>snapshot.dat</code> / <code>wal.dat</code> checkpoints (<code>HOK_STATE_DIR</code>), keeping steady-state RAM <code>O(key metadata)</code> and partition recovery <code>O(changelog tail)</code>.
+          </li>
+        </ol>
+      </section>
+
+      <section id="adoption">
+        <h2>5. Start Out-of-Band in 10 Minutes. Scale to OpenShift &amp; Kubernetes.</h2>
+        <p>
+          Nobody puts a new proxy in the synchronous critical path of Tier-1 checkout on Day&nbsp;1. That is why delivery mode is selectable per service or per OpenAPI operation (<code>x-conduktor-mode</code>):
+        </p>
+
+        <div class="bezel blog-table-bezel">
+          <div class="bezel-core table-core">
+            <table class="outcomes">
+              <thead>
+                <tr>
+                  <th scope="col">Mode / Capability</th>
+                  <th scope="col">Measured Performance (Go 1.27.5 · Kafka 4.4.0)</th>
+                  <th scope="col">When to Use</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>observe</code> (Day-1 Tap)</td>
+                  <td><strong>9,137 req/s</strong> · <strong>1.02 ms P50</strong> (3.83 ms P95) · <strong>41.3 MiB</strong> RSS</td>
+                  <td>Zero-risk onboarding. Direct HTTP proxy; if Kafka goes down, HTTP traffic is unaffected.</td>
+                </tr>
+                <tr>
+                  <td><code>sync</code> (2-Phase TX)</td>
+                  <td><strong>481 req/s</strong> · <strong>16.3 ms P50</strong> · <strong>64.1 MiB</strong> Bridge RSS</td>
+                  <td>Payments, orders, and AI agent tool calls needing 24h <code>Idempotency-Key</code> &amp; at-most-once side effects.</td>
+                </tr>
+                <tr>
+                  <td><code>async</code> (<code>202 Accepted</code>)</td>
+                  <td>Single <code>acks=all</code> write + replicated <code>http.async-status</code></td>
+                  <td>Burst absorption &amp; zero-inbound-port DMZ-to-private-VPC traversal.</td>
+                </tr>
+                <tr>
+                  <td><code>x-conduktor-read-model</code></td>
+                  <td><strong>&lt;0.15 ms P50</strong> in-gateway RAM + <code>ETag</code> <code>304</code></td>
+                  <td>Zero-DB CQRS: serve single keys &amp; filtered/paginated collections straight from Kafka.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <p>
+          For platform teams running <strong>Kubernetes</strong> and <strong>Red Hat OpenShift 4.x</strong>, the <code>0.4.0</code> OCI Helm chart (<code>oci://ghcr.io/conduktor/charts/http-over-kafka</code>) runs multi-replica <code>StatefulSet</code> Gateways, KEDA lag-autoscaled Bridges, Red Hat <strong>UBI&nbsp;9 Micro</strong> images under <code>restricted-v2</code> arbitrary UIDs (zero <code>anyuid</code> exceptions) with native Go <strong>FIPS&nbsp;140-3</strong> (<code>GODEBUG=fips140=on</code>), <code>hok strimzi</code> CRDs for Red Hat AMQ Streams, <code>hok httproute</code> for Gateway API service meshes, and an optional self-service <strong><code>BridgedService</code> Kubernetes Operator</strong> with live zero-restart Gateway route onboarding.
+        </p>
+      </section>
+
+      <section id="multipoint">
+        <h2>6. Point-to-Point HTTP Was Private. Multipoint Kafka Needs Governance.</h2>
+        <p>
+          Why did we build and open-source <code>http-over-kafka</code> under Apache&nbsp;2.0 at <a href="https://www.conduktor.io" target="_blank" rel="noopener">Conduktor</a>?
+        </p>
+        <p>
+          Because an HTTP request between <code>checkout</code> and <code>orders</code> was only ever seen by one upstream team. The moment you unlock those mutations into Kafka topics, ten consumer groups — real-time analytics, fraud models, external logistics partners, and autonomous AI agents — subscribe to the same stream.
+        </p>
+        <p>
+          <code>http-over-kafka</code>’s runtime binaries are 100% vendor-neutral and run on any Apache Kafka cluster. When ten teams and AI agents subscribe to your newly unlocked streams, running <code>hok conduktor orders.openapi.yaml</code> generates declarative <strong>Conduktor Console</strong> catalog ownership and <strong>Conduktor Gateway Protect</strong> interceptors — enforcing <code>DataQualityPlugin</code> JSON Schemas on write and dynamically applying <code>FieldLevelDataMaskingPlugin</code> (<code>MASK_ALL</code>) PII redaction for AI agents while finance continues reading clear records (and where Conduktor Gateway Protect can also layer field-level encryption at rest), still with zero application code changes.
+        </p>
+
+        <div class="term-block blog-code">
+          <div class="term-cmd">
+            <div class="term-bar">
+              <span class="term-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+              <span class="term-label">Try the full stack in 2 minutes &amp; install the hok CLI</span>
+              <button class="copy" type="button">Copy</button>
+            </div>
+            <pre><code># 1. Spin up Kafka, unmodified HTTP services, http-over-kafka, Playground &amp; Conduktor Console
+curl -fsSL https://conduktor.github.io/http-over-kafka/quickstart.yml \
+  | docker compose -f - up -d --wait
+
+# 2. Install the verified static `hok` CLI binary (macOS / Linux, amd64 / arm64)
+curl -fsSL https://conduktor.github.io/http-over-kafka/install.sh | sh</code></pre>
+          </div>
+        </div>
+
+        <div class="blog-cta-row">
+          <a class="btn btn-ink" href="trust.html">
+            <span>Inspect Engineering &amp; Trust Proofs</span>
+            <span class="btn-icon" aria-hidden="true"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M4 12 12 4M6 4h6v6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          </a>
+          <a class="btn btn-ghost" href="https://github.com/conduktor/http-over-kafka">
+            <span>Star &amp; Contribute on GitHub</span>
+            <span class="btn-icon" aria-hidden="true"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M4 12 12 4M6 4h6v6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          </a>
+        </div>
+      </section>
+
+    </div>
+  </article>
+
+</main>
+
+<footer class="footer">
+  <div class="wrap footer-inner">
+    <div class="footer-brand">
+      <img src="favicon.svg" alt="" width="22" height="22">
+      <span>http-over-kafka</span>
+      <span class="footer-by">by <a href="https://www.conduktor.io" target="_blank" rel="noopener">Conduktor</a></span>
+    </div>
+    <p>Open source under the Apache License 2.0.</p>
+    <nav aria-label="Project links">
+      <a href="index.html">Overview</a>
+      <a href="trust.html">Engineering &amp; Trust</a>
+      <a href="blog.html" aria-current="page">Blog</a>
+      <a href="https://github.com/conduktor/http-over-kafka">GitHub</a>
+      <a href="https://github.com/conduktor/http-over-kafka/blob/main/docs/SPEC.md">SPEC.md</a>
+      <a href="https://github.com/conduktor/http-over-kafka/blob/main/docs/KUBERNETES_OPENSHIFT.md">K8s &amp; OpenShift</a>
+      <a href="https://www.conduktor.io" target="_blank" rel="noopener">Conduktor.io</a>
+    </nav>
+  </div>
+</footer>
+
+<script src="app.js" defer></script>
+</body>
+</html>

@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/ed25519"
+	"crypto/fips140"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -35,6 +37,9 @@ const (
 	exitUsage = 2
 )
 
+// version is stamped at release build time via -ldflags="-X main.version=v0.4.0".
+var version = "dev"
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
@@ -50,6 +55,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "-h", "--help", "help":
 		printUsage(stdout)
+		return exitOK
+	case "-v", "--version", "version":
+		fipsState := "off"
+		if fips140.Enabled() {
+			fipsState = "on"
+		}
+		fmt.Fprintf(stdout, "hok %s (%s, %s/%s, fips140=%s)\n", version, runtime.Version(), runtime.GOOS, runtime.GOARCH, fipsState)
 		return exitOK
 	case "validate":
 		return cmdValidate(args[1:], stdout, stderr)
@@ -67,7 +79,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return cmdConduktor(args[1:], stdout, stderr)
 	case "strimzi":
 		return cmdStrimzi(args[1:], stdout, stderr)
-	case "gateway-api":
+	case "httproute", "gateway-api":
 		return cmdGatewayAPI(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "hok: unknown command %q\n\n", args[0])
@@ -88,7 +100,8 @@ Commands:
   devtoken     Mint a local development caller JWT
   conduktor    Generate Conduktor Self-Service GitOps and Gateway Interceptor manifests
   strimzi      Generate Strimzi / Red Hat AMQ Streams KafkaTopic and least-privilege KafkaUser CRDs
-  gateway-api  Generate Kubernetes Gateway API HTTPRoute manifests from OpenAPI contracts
+  httproute    Generate Kubernetes Gateway API HTTPRoute manifests from OpenAPI contracts (alias: gateway-api)
+  version      Print hok CLI version, Go toolchain, and FIPS 140-3 status
 
 Run "hok <command> --help" for command-specific flags.
 `)

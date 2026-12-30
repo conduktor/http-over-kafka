@@ -249,9 +249,13 @@ spec:
 
 {{- $deriverCfg := $svc.deriver | default dict }}
 {{- if $deriverCfg.enabled }}
-{{- $deriverInstance := ($deriverCfg.instanceId | default (printf "deriver-%s-1" $svc.name)) }}
-{{- if not (regexMatch "^[a-zA-Z0-9._-]{1,64}$" $deriverInstance) }}
-{{- fail (printf "services[%s].deriver.instanceId %q must match ^[a-zA-Z0-9._-]{1,64}$" $svc.name $deriverInstance) }}
+{{- $defaultDeriverInst := printf "deriver-%s-1" $svc.name }}
+{{- if gt (len $defaultDeriverInst) 48 }}
+{{- $defaultDeriverInst = printf "drv-%s-%s-1" ($svc.name | trunc 30 | trimSuffix "-") (sha256sum $svc.name | trunc 6) }}
+{{- end }}
+{{- $deriverInstance := ($deriverCfg.instanceId | default $defaultDeriverInst) }}
+{{- if not (regexMatch "^[a-z][a-z0-9-]{0,47}$" $deriverInstance) }}
+{{- fail (printf "services[%s].deriver.instanceId %q must match ^[a-z][a-z0-9-]{0,47}$" $svc.name $deriverInstance) }}
 {{- end }}
 {{- $drvTLSMounts := include "http-over-kafka.kafkaTLSVolumeMounts" (dict "root" $root "clientSecret" $deriverCfg.kafkaClientSecretName) }}
 {{- $drvTLSVolumes := include "http-over-kafka.kafkaTLSVolumes" (dict "root" $root "clientSecret" $deriverCfg.kafkaClientSecretName) }}

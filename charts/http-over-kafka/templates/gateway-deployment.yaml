@@ -196,6 +196,10 @@ spec:
             - name: HOK_SPEC_DIR
               value: /etc/hok/specs
             {{- end }}
+            {{- if .Values.operator.enabled }}
+            - name: HOK_DYNAMIC_SPEC_DIR
+              value: /etc/hok/dynamic-specs
+            {{- end }}
             {{- if $tlsEnv }}
             {{- $tlsEnv | nindent 12 }}
             {{- end }}
@@ -223,23 +227,34 @@ spec:
             periodSeconds: 5
           resources:
             {{- toYaml .Values.gateway.resources | nindent 12 }}
-          {{- if or $specsCM $tlsMounts }}
+          {{- if or $specsCM .Values.operator.enabled $tlsMounts }}
           volumeMounts:
             {{- if $specsCM }}
             - name: openapi-specs
               mountPath: /etc/hok/specs
               readOnly: true
             {{- end }}
+            {{- if .Values.operator.enabled }}
+            - name: dynamic-openapi-specs
+              mountPath: /etc/hok/dynamic-specs
+              readOnly: true
+            {{- end }}
             {{- if $tlsMounts }}
             {{- $tlsMounts | nindent 12 }}
             {{- end }}
           {{- end }}
-      {{- if or $specsCM $tlsVolumes }}
+      {{- if or $specsCM .Values.operator.enabled $tlsVolumes }}
       volumes:
         {{- if $specsCM }}
         - name: openapi-specs
           configMap:
             name: {{ $specsCM | quote }}
+        {{- end }}
+        {{- if .Values.operator.enabled }}
+        - name: dynamic-openapi-specs
+          configMap:
+            name: {{ printf "%s-dynamic-specs" $fullname | quote }}
+            optional: true
         {{- end }}
         {{- if $tlsVolumes }}
         {{- $tlsVolumes | nindent 8 }}

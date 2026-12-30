@@ -155,6 +155,10 @@ type Config struct {
 	// AsyncCacheTTL is how long ModeAsync status entries remain queryable
 	// (0 means 1h).
 	AsyncCacheTTL time.Duration
+	// AllowEmptyServices permits starting a Gateway with zero static Services
+	// when services will be registered dynamically via SyncDynamicServices
+	// (e.g. from HOK_DYNAMIC_SPEC_DIR managed by hok-operator).
+	AllowEmptyServices bool
 }
 
 // Timing splits a mutation's time in the gateway.
@@ -170,7 +174,9 @@ type Timing struct {
 type Gateway struct {
 	cfg                    Config
 	log                    *slog.Logger
-	services               map[string]*service
+	servicesMu             sync.Mutex
+	servicesSnap           atomic.Pointer[map[string]*service]
+	staticServices         map[string]bool
 	projMu                 sync.RWMutex
 	projCtx                context.Context
 	projWG                 sync.WaitGroup
@@ -219,7 +225,7 @@ func New(cfg Config) (*Gateway, error) {
 	if err := wire.ValidateName("gateway instance", cfg.Instance); err != nil {
 		errs = append(errs, err)
 	}
-	if cfg.Auth == nil || cfg.Signer == nil || len(cfg.Brokers) == 0 || len(cfg.Services) == 0 {
+	if cfg.Auth == nil || cfg.Signer == nil || len(cfg.Brokers) == 0 || (len(cfg.Services) == 0 && !cfg.AllowEmptyServices) {
 		errs = append(errs, errors.New("auth, signer, brokers and at least one service are required"))
 	}
 	if cfg.Signer != nil && cfg.Signer.Role() != identity.RoleGateway {
@@ -259,13 +265,15 @@ func New(cfg Config) (*Gateway, error) {
 	if qBytes <= 0 {
 		qBytes = defaultObserveMaxQueueBytes
 	}
+	initialServices := make(map[string]*service, len(cfg.Services))
+	staticServices := make(map[string]bool, len(cfg.Services))
 	g := &Gateway{
-		cfg:           cfg,
-		log:           cfg.Logger,
-		services:      map[string]*service{},
-		projectors:    map[string]*topicProjector{},
-		replies:       newReplies(),
-		asyncStatuses: newAsyncCache(cfg.AsyncCacheSize, cfg.AsyncCacheTTL),
+		cfg:            cfg,
+		log:            cfg.Logger,
+		staticServices: staticServices,
+		projectors:     map[string]*topicProjector{},
+		replies:        newReplies(),
+		asyncStatuses:  newAsyncCache(cfg.AsyncCacheSize, cfg.AsyncCacheTTL),
 		observeClient: &http.Client{
 			Transport:     cfg.Transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -274,29 +282,21 @@ func New(cfg Config) (*Gateway, error) {
 		obsMaxQueueBytes: qBytes,
 	}
 	g.asyncProgressCond = sync.NewCond(&g.asyncProgressMu)
+	if cfg.AllowEmptyServices && len(cfg.Services) == 0 {
+		g.kafkaRequired.Store(true)
+	}
 
 	for _, s := range cfg.Services {
 		name := s.Spec.Name()
-		if _, dup := g.services[name]; dup {
+		if _, dup := initialServices[name]; dup {
 			return nil, fmt.Errorf("gateway config: service %q configured twice", name)
 		}
-		hasUpstream := s.Upstream != nil && s.Upstream.Scheme != "" && s.Upstream.Host != ""
-		hasMalformedUpstream := s.Upstream != nil && s.Upstream.String() != "" && !hasUpstream
-		if hasMalformedUpstream || (serviceNeedsUpstream(s) && !hasUpstream) {
-			return nil, fmt.Errorf("gateway config: service %q needs an absolute upstream URL", name)
-		}
-		// The gateway calls B directly only for operations with a direct HTTP
-		// path (unmaterialized reads, read-model passthrough fallbacks, and
-		// observe-mode mutations); the bridge checks sync/async mutations.
-		if err := s.Credentials.Check(s.Spec, opCallsUpstream); err != nil {
+		svc, err := g.buildService(s)
+		if err != nil {
 			return nil, fmt.Errorf("gateway config: %w", err)
 		}
-		svc := &service{Service: s}
-		svc.state.Store(&serviceState{Spec: s.Spec, Secrets: newSecretFilter(s.Spec.Secrets())})
-		if hasUpstream {
-			svc.proxy = g.newPassthrough(svc)
-		}
-		g.services[name] = svc
+		initialServices[name] = svc
+		staticServices[name] = true
 		for _, op := range s.Spec.Operations() {
 			if op.Transported() {
 				if op.Mode == apispec.ModeSync || op.Mode == apispec.ModeAsync {
@@ -321,10 +321,52 @@ func New(cfg Config) (*Gateway, error) {
 			proj.registerOp(op.ReadModel)
 		}
 	}
+	g.servicesSnap.Store(&initialServices)
 	// Start the OTLP exporter only after all validation succeeds so a rejected
 	// config never leaks a background loop.
 	g.tracer = telemetry.TracerFromEnv("hok-gateway")
 	return g, nil
+}
+
+func (g *Gateway) currentServices() map[string]*service {
+	m := g.servicesSnap.Load()
+	if m == nil {
+		return nil
+	}
+	return *m
+}
+
+func (g *Gateway) lookupService(name string) (*service, bool) {
+	m := g.servicesSnap.Load()
+	if m == nil {
+		return nil, false
+	}
+	svc, ok := (*m)[name]
+	return svc, ok
+}
+
+func (g *Gateway) buildService(s Service) (*service, error) {
+	if s.Spec == nil {
+		return nil, errors.New("service spec is nil")
+	}
+	name := s.Spec.Name()
+	hasUpstream := s.Upstream != nil && s.Upstream.Scheme != "" && s.Upstream.Host != ""
+	hasMalformedUpstream := s.Upstream != nil && s.Upstream.String() != "" && !hasUpstream
+	if hasMalformedUpstream || (serviceNeedsUpstream(s) && !hasUpstream) {
+		return nil, fmt.Errorf("service %q needs an absolute upstream URL", name)
+	}
+	// The gateway calls B directly only for operations with a direct HTTP
+	// path (unmaterialized reads, read-model passthrough fallbacks, and
+	// observe-mode mutations); the bridge checks sync/async mutations.
+	if err := s.Credentials.Check(s.Spec, opCallsUpstream); err != nil {
+		return nil, err
+	}
+	svc := &service{Service: s}
+	svc.state.Store(&serviceState{Spec: s.Spec, Secrets: newSecretFilter(s.Spec.Secrets())})
+	if hasUpstream {
+		svc.proxy = g.newPassthrough(svc)
+	}
+	return svc, nil
 }
 
 // Close flushes and stops the gateway's background telemetry exporter. Run
@@ -361,7 +403,10 @@ func (g *Gateway) needsKafka() bool { return g.kafkaRequired.Load() }
 // invalid contract or unsatisfied credential check fails closed while leaving
 // the previous contract active.
 func (g *Gateway) UpdateServiceSpec(name string, newSpec *apispec.Service) error {
-	svc, ok := g.services[name]
+	g.servicesMu.Lock()
+	defer g.servicesMu.Unlock()
+
+	svc, ok := g.currentServices()[name]
 	if !ok {
 		return fmt.Errorf("gateway reload: unknown service %q", name)
 	}
@@ -377,13 +422,92 @@ func (g *Gateway) UpdateServiceSpec(name string, newSpec *apispec.Service) error
 		return fmt.Errorf("gateway reload: %w", err)
 	}
 
-	producer := g.producer.Load()
-	if producer != nil && serviceHasMode(newSpec, apispec.ModeObserve) {
-		tctx, cancel := context.WithTimeout(context.Background(), prepareTimeout)
-		err := kafkaenv.EnsureTopics(tctx, kadm.NewClient(producer), kafkaenv.ResultTopic(name, g.cfg.Partitions))
-		cancel()
+	if err := g.activateSpecRuntime(name, newSpec, false); err != nil {
+		return fmt.Errorf("gateway reload: %w", err)
+	}
+
+	svc.state.Store(&serviceState{
+		Spec:    newSpec,
+		Secrets: newSecretFilter(newSpec.Secrets()),
+	})
+	return nil
+}
+
+// SyncDynamicServices atomically reconciles the set of dynamically onboarded
+// services (for example from BridgedService CRs projected by hok-operator)
+// without dropping active HTTP connections or altering static startup services.
+// Dynamic services omitted from dynamic are removed; invalid entries preserve
+// any previously active dynamic route while returning a joined error.
+func (g *Gateway) SyncDynamicServices(dynamic []Service) error {
+	g.servicesMu.Lock()
+	defer g.servicesMu.Unlock()
+
+	prev := g.currentServices()
+	next := make(map[string]*service, len(g.staticServices)+len(dynamic))
+	for name := range g.staticServices {
+		if svc, ok := prev[name]; ok {
+			next[name] = svc
+		}
+	}
+
+	seenDynamic := make(map[string]bool, len(dynamic))
+	var errs []error
+	for _, s := range dynamic {
+		if s.Spec == nil {
+			errs = append(errs, errors.New("dynamic service has nil spec"))
+			continue
+		}
+		name := s.Spec.Name()
+		if g.staticServices[name] {
+			errs = append(errs, fmt.Errorf("dynamic service %q conflicts with static service", name))
+			continue
+		}
+		if seenDynamic[name] {
+			errs = append(errs, fmt.Errorf("dynamic service %q configured twice", name))
+			continue
+		}
+		seenDynamic[name] = true
+
+		svc, err := g.buildService(s)
 		if err != nil {
-			return fmt.Errorf("gateway reload: ensure observe result topic: %w", err)
+			if oldSvc, wasActive := prev[name]; wasActive {
+				next[name] = oldSvc
+			}
+			errs = append(errs, fmt.Errorf("dynamic service %q: %w", name, err))
+			continue
+		}
+		_, existed := prev[name]
+		if err := g.activateSpecRuntime(name, s.Spec, !existed); err != nil {
+			if oldSvc, wasActive := prev[name]; wasActive {
+				next[name] = oldSvc
+			}
+			errs = append(errs, fmt.Errorf("dynamic service %q: %w", name, err))
+			continue
+		}
+		next[name] = svc
+	}
+
+	g.servicesSnap.Store(&next)
+	return errors.Join(errs...)
+}
+
+func (g *Gateway) activateSpecRuntime(name string, newSpec *apispec.Service, ensureCmdTopic bool) error {
+	producer := g.producer.Load()
+	if producer != nil {
+		var topics []kafkaenv.Topic
+		if ensureCmdTopic {
+			topics = append(topics, kafkaenv.CommandTopic(name, g.cfg.Partitions))
+		}
+		if serviceHasMode(newSpec, apispec.ModeObserve) {
+			topics = append(topics, kafkaenv.ResultTopic(name, g.cfg.Partitions))
+		}
+		if len(topics) > 0 {
+			tctx, cancel := context.WithTimeout(context.Background(), prepareTimeout)
+			err := kafkaenv.EnsureTopics(tctx, kadm.NewClient(producer), topics...)
+			cancel()
+			if err != nil {
+				return fmt.Errorf("ensure service topics: %w", err)
+			}
 		}
 	}
 
@@ -404,7 +528,7 @@ func (g *Gateway) UpdateServiceSpec(name string, newSpec *apispec.Service) error
 	}
 	if needAsync && producer != nil {
 		if err := g.ensureAsyncRuntime(producer); err != nil {
-			return fmt.Errorf("gateway reload: start async status consumer: %w", err)
+			return fmt.Errorf("start async status consumer: %w", err)
 		}
 	}
 
@@ -432,11 +556,6 @@ func (g *Gateway) UpdateServiceSpec(name string, newSpec *apispec.Service) error
 		proj.registerOp(op.ReadModel)
 	}
 	g.projMu.Unlock()
-
-	svc.state.Store(&serviceState{
-		Spec:    newSpec,
-		Secrets: newSecretFilter(newSpec.Secrets()),
-	})
 	return nil
 }
 
@@ -665,6 +784,16 @@ func (g *Gateway) Run(ctx context.Context) error {
 
 	g.producer.Store(producer)
 	producerClosed = true
+	// Reconcile any dynamic service registered between prepare() and producer publication.
+	g.servicesMu.Lock()
+	for name, svc := range g.currentServices() {
+		if !g.staticServices[name] {
+			if err := g.activateSpecRuntime(name, svc.current().Spec, true); err != nil {
+				g.log.Warn("ensure dynamic service topics after connect failed", "service", name, "err", err)
+			}
+		}
+	}
+	g.servicesMu.Unlock()
 	defer func() {
 		g.producer.Store(nil)
 		g.wakeAsyncWaiters()
@@ -806,7 +935,7 @@ func (g *Gateway) prepare(ctx context.Context, adm *kadm.Client, replyTopic stri
 	// http.async-status when any service declares at least one ModeAsync
 	// operation.
 	topics := []kafkaenv.Topic{kafkaenv.ReplyTopic(g.cfg.Instance)}
-	for name, svc := range g.services {
+	for name, svc := range g.currentServices() {
 		topics = append(topics, kafkaenv.CommandTopic(name, g.cfg.Partitions))
 		if serviceHasMode(svc.current().Spec, apispec.ModeObserve) {
 			topics = append(topics, kafkaenv.ResultTopic(name, g.cfg.Partitions))
@@ -888,7 +1017,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	svc, ok := g.services[serviceName(r.Host)]
+	svc, ok := g.lookupService(serviceName(r.Host))
 	if !ok {
 		writeProblem(w, requestID, http.StatusNotFound, ProblemUnknownService, "Unknown service",
 			fmt.Sprintf("no service is routed for host %q", r.Host))

@@ -49,7 +49,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cmd: [gateway, bridge, deriver, audit, orders, payments, playground, hok]
+        cmd: [gateway, bridge, deriver, audit, operator, orders, payments, playground, hok]
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
@@ -91,7 +91,7 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.cmd }}
           cache-to: type=gha,mode=max,scope=${{ matrix.cmd }}
       - name: Build and push Red Hat UBI 9 Micro image (runtime & CLI)
-        if: contains(fromJSON('["gateway","bridge","deriver","audit","hok"]'), matrix.cmd)
+        if: contains(fromJSON('["gateway","bridge","deriver","audit","operator","hok"]'), matrix.cmd)
         uses: docker/build-push-action@v7
         with:
           context: .
