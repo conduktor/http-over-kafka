@@ -23,7 +23,7 @@ func TestCLIHelpAndUnknownCommand(t *testing.T) {
 		t.Fatalf("help exit = %d, want 0", code)
 	}
 	rootHelp := out.String()
-	for _, sub := range []string{"validate", "suggest", "asyncapi", "schemas", "keygen", "devtoken", "conduktor"} {
+	for _, sub := range []string{"validate", "suggest", "asyncapi", "schemas", "keygen", "devtoken", "conduktor", "dlq"} {
 		if !strings.Contains(rootHelp, sub) {
 			t.Errorf("root help missing subcommand %q", sub)
 		}

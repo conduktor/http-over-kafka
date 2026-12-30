@@ -68,6 +68,44 @@ func (s dedupSet) prune(cutoff time.Time) {
 	}
 }
 
+// DedupEntry records one derived event in http.event-dedup.<service>.
+type DedupEntry = dedupEntry
+
+// NewDedupRecord builds a http.event-dedup.<service> changelog record for
+// transactional event derivation and operator DLQ replay.
+func NewDedupRecord(service, requestID string, completedAt time.Time, eventTopic string, pos Position) *kgo.Record {
+	return dedupRecord(service, dedupEntry{
+		V:           wire.Version,
+		RequestID:   requestID,
+		CompletedAt: completedAt,
+		Event:       eventTopic,
+		Result:      pos,
+	})
+}
+
+// LoadDedupRequestIDs reads all committed requestIds from http.event-dedup.<service>
+// within cutoff. If the dedup topic does not exist yet, an empty map is returned.
+func LoadDedupRequestIDs(ctx context.Context, brokers []string, service string, cutoff time.Time) (map[string]DedupEntry, error) {
+	cl, err := kgo.NewClient(kafkaenv.ClientOpts(brokers)...)
+	if err != nil {
+		return nil, err
+	}
+	defer cl.Close()
+	topic := DedupTopic(service)
+	td, err := kadm.NewClient(cl).ListTopics(ctx, topic)
+	if err != nil {
+		return nil, err
+	}
+	if d, ok := td[topic]; !ok || d.Err != nil {
+		return map[string]DedupEntry{}, nil
+	}
+	set, err := loadDedup(ctx, brokers, service, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]DedupEntry(set), nil
+}
+
 func dedupRecord(service string, e dedupEntry) *kgo.Record {
 	v, err := json.Marshal(e)
 	if err != nil {

@@ -81,6 +81,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return cmdStrimzi(args[1:], stdout, stderr)
 	case "httproute", "gateway-api":
 		return cmdGatewayAPI(args[1:], stdout, stderr)
+	case "dlq":
+		return cmdDLQ(ctx, args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "hok: unknown command %q\n\n", args[0])
 		printUsage(stderr)
@@ -101,6 +103,7 @@ Commands:
   conduktor    Generate Conduktor Self-Service GitOps and Gateway Interceptor manifests
   strimzi      Generate Strimzi / Red Hat AMQ Streams KafkaTopic and least-privilege KafkaUser CRDs
   httproute    Generate Kubernetes Gateway API HTTPRoute manifests from OpenAPI contracts (alias: gateway-api)
+  dlq          List, inspect, and idempotently replay event-failures and async dead-letter queues
   version      Print hok CLI version, Go toolchain, and FIPS 140-3 status
 
 Run "hok <command> --help" for command-specific flags.
